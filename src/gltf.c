@@ -98,8 +98,34 @@ static int add_indices(writer *w, const unsigned *indices, int count, int vertex
 static cJSON *part_primitive(writer *w, const g3d_part *part, const int *material_map)
 {
     cJSON *primitive = cJSON_CreateObject(), *attributes = cJSON_AddObjectToObject(primitive, "attributes");
-    int view = add_view(w, part->vertices, (size_t)part->vertex_count * sizeof *part->vertices,
-                        sizeof *part->vertices, 34962);
+    /* Only what this part uses: tangents need a normal map, colours a shadow. */
+    bool tangents = false, shaded = false;
+    for (int i = 0; i < part->vertex_count; i++) {
+        tangents = tangents || part->vertices[i].tangent[3] != 0;
+        shaded = shaded || part->vertices[i].shade < 1;
+    }
+    size_t tangent_at = 32, color_at = tangents ? 48 : 32, stride = color_at + (shaded ? 4 : 0);
+    uint8_t *packed = g3d_alloc((size_t)part->vertex_count, stride);
+    for (int i = 0; i < part->vertex_count; i++) {
+        const g3d_vertex *v = &part->vertices[i];
+        uint8_t *out = packed + (size_t)i * stride;
+        memcpy(out, v, 32);
+        if (tangents) {
+            float t[4] = { v->tangent[0], v->tangent[1], v->tangent[2], v->tangent[3] < 0 ? -1.0f : 1.0f };
+            g3d_vec3 unit = g3d_normalize(g3d_v3(t[0], t[1], t[2]));
+            if (g3d_dot(unit, unit) < 0.5f)
+                unit = g3d_normalize(g3d_cross(v->normal, fabsf(v->normal.y) < 0.9f ? g3d_v3(0, 1, 0) : g3d_v3(1, 0, 0)));
+            memcpy(t, &unit, sizeof unit);
+            memcpy(out + tangent_at, t, sizeof t);
+        }
+        if (shaded) {
+            uint8_t shade = (uint8_t)(255 * g3d_clamp(v->shade, 0, 1) + 0.5f);
+            const uint8_t color[4] = { shade, shade, shade, 255 };
+            memcpy(out + color_at, color, sizeof color);
+        }
+    }
+    int view = add_view(w, packed, (size_t)part->vertex_count * stride, (int)stride, 34962);
+    free(packed);
     g3d_bounds bounds = g3d_bounds_empty();
     for (int i = 0; i < part->vertex_count; i++)
         g3d_bounds_add(&bounds, part->vertices[i].position);
@@ -109,6 +135,14 @@ static cJSON *part_primitive(writer *w, const g3d_part *part, const int *materia
     cJSON_AddNumberToObject(attributes, "NORMAL", last_accessor(w));
     add_accessor(w, view, offsetof(g3d_vertex, uv), 5126, part->vertex_count, "VEC2");
     cJSON_AddNumberToObject(attributes, "TEXCOORD_0", last_accessor(w));
+    if (tangents) {
+        add_accessor(w, view, tangent_at, 5126, part->vertex_count, "VEC4");
+        cJSON_AddNumberToObject(attributes, "TANGENT", last_accessor(w));
+    }
+    if (shaded) {
+        cJSON_AddBoolToObject(add_accessor(w, view, color_at, 5121, part->vertex_count, "VEC4"), "normalized", true);
+        cJSON_AddNumberToObject(attributes, "COLOR_0", last_accessor(w));
+    }
     cJSON_AddNumberToObject(primitive, "indices", add_indices(w, part->indices, part->index_count, part->vertex_count));
     if (part->material >= 0)
         cJSON_AddNumberToObject(primitive, "material", material_map[part->material]);

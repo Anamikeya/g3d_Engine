@@ -34,6 +34,7 @@
   {"op": "array", "object": "stud", "count": 2, "move": [0.6, 0, 0]},
   {"op": "assign", "object": ["lock", "ring", "stud"], "material": "treasure", "strip": "brass"},
 
+  {"op": "shadow", "reach": 0.15},
   {"op": "render", "file": "chest.png", "size": 1024, "azimuth": 28, "elevation": 20},
   {"op": "render", "file": "chest_views.png", "size": 480, "view": ["front", "right", "iso_back", "top"]},
   {"op": "render", "file": "chest_far.png", "size": 480, "lod": 2, "collision": true},

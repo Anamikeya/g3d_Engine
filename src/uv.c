@@ -57,6 +57,7 @@ static float pack(chart *charts, int count, float width, float gap)
 static void unwrap_smart(g3d_mesh *mesh)
 {
     int faces = mesh->face_count, count = 0;
+    float limit = fmaxf(0.5f, cosf(g3d_radians(mesh->smooth_angle)) - 1e-5f);
     g3d_edges edges = g3d_edges_new(mesh);
     int *side = g3d_alloc((size_t)faces, sizeof *side), *id = g3d_alloc((size_t)faces, sizeof *id);
     int *stack = g3d_alloc((size_t)faces, sizeof *stack);
@@ -87,10 +88,11 @@ static void unwrap_smart(g3d_mesh *mesh)
                 if (twin < 0)
                     continue;
                 /* Curved-in surfaces can overlap when projected, so only join
-                   faces across edges that bend gently. */
+                   faces across edges that bend gently. Edges that look hard
+                   are split too, or a baked pixel would sit on both sides. */
                 int g = edges.corner_face[twin];
                 if (id[g] == -1 && side[g] == side[seed] &&
-                    g3d_dot(g3d_face_normal(mesh, f), g3d_face_normal(mesh, g)) > 0.5f) {
+                    g3d_dot(g3d_face_normal(mesh, f), g3d_face_normal(mesh, g)) > limit) {
                     id[g] = count;
                     stack[depth++] = g;
                 }

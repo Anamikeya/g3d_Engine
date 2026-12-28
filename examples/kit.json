@@ -30,6 +30,7 @@
   {"op": "surface", "name": "rock_face", "pattern": "rough", "color": "#8f8c84", "color2": "#45423c", "roughness": 0.9, "bump": 1, "repeat": 4},
   {"op": "assign", "object": "rock", "material": "rock_face"},
 
+  {"op": "shadow", "reach": 0.3},
   {"op": "render", "file": "kit.png", "size": 1024, "azimuth": 20, "elevation": 22},
   {"op": "render", "file": "barrel_lod2.png", "object": ["barrel", "hoops", "hoops_top"], "lod": 2, "size": 400, "collision": true},
   {"op": "render", "file": "kit_modes.png", "size": 400, "azimuth": 20, "elevation": 22, "mode": "uv"},

@@ -42,6 +42,8 @@ enum { G3D_SET_COLOR, G3D_SET_NORMAL, G3D_SET_SURFACE, G3D_SET_COUNT };
 #define G3D_STRIP_PADDING (1.0f / 128.0f)
 
 bool g3d_image_decode(const uint8_t *data, size_t size, const char *name, g3d_image **out);
+/* Three empty images, named after the set. */
+void g3d_image_set(const char *name, int size, g3d_image *out[G3D_SET_COUNT]);
 /* Draws the surfaces below each other as matching colour, normal and
    occlusion-roughness-metallic images. One surface fills and tiles the sheet;
    several tile along U only. */

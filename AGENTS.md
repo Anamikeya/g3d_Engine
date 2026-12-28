@@ -142,6 +142,8 @@ Dependencies point downwards only. `src/` is C11, in this order:
 | `commands.c` | Command table, checking input, running lists of commands, undo |
 | `gltf.c` | Reading and writing glTF |
 | `render.c` | Software renderer |
+| `bake.c` | Casting rays: baked textures, soft shadows, wear and dirt |
+| `surface.c` | Reading a material and its normal map at a point |
 | `model.c` | Turning the scene into triangles; LODs; collision hull |
 | `scene.c` | Objects, materials, images, trim sheet strips |
 | `texture.c` | Loading, resizing, generating and encoding images |
@@ -157,6 +159,11 @@ method and recomputed after an edit, so they never go stale. A face can instead
 belong to a trim sheet strip. A scene can hold several assets: `export` takes the
 objects that make up one asset, and can write textures as shared files.
 
+Tangents are made with MikkTSpace for every part with a normal map, and are used
+the same way in baking, previews and export, so all three agree. Soft shadows from
+the `shadow` command are settings on the scene: they are worked out again for
+each preview and export, and written as vertex colours.
+
 LODs are made from the bare shape, and materials and UVs are then put back on it.
 Imported models with painted textures are the exception: their finished triangles
 are simplified, because their UV seams cannot be worked out again.
@@ -165,13 +172,17 @@ are simplified, because their UV seams cannot be worked out again.
 
 - Extruding two face groups that touch at a single point leaves an edge shared by
   four faces. The result reports it as `bad_edges`.
-- Meshes have no tangents yet, so viewers work them out for normal maps (prompt 8).
+- `bake` freezes the UVs. Later edits that add faces leave the new ones without
+  sensible texture coordinates, so baking comes last.
+- `bake` fills one object at a time. Detail of a neighbouring piece within
+  `distance` can be picked up; use a smaller distance or bake the pieces apart.
+- Wear needs edges thicker than `edge`. Large rounded edges show little of it.
 - Imported normals are replaced by ones worked out from a 60 degree angle.
 
 ### Libraries
 
 All are in `third_party/`, unmodified, so a build needs no download:
-cJSON (JSON), cgltf (reading glTF), stb_image and stb_image_write (images), and
+cJSON (JSON), cgltf (reading glTF), MikkTSpace (tangents), stb_image and stb_image_write (images), and
 meshoptimizer (LODs; C++ inside, called through its C interface). Ask before
 adding another. Never add one with a GPL licence.
 

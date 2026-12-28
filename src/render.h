@@ -4,7 +4,7 @@
 
 #include "model.h"
 
-typedef enum { G3D_SHADED, G3D_WIREFRAME, G3D_UV_CHECKER, G3D_NORMALS } g3d_render_mode;
+typedef enum { G3D_SHADED, G3D_WIREFRAME, G3D_UV_CHECKER, G3D_NORMALS, G3D_DENSITY } g3d_render_mode;
 
 typedef struct {
     int size; /* width and height in pixels */

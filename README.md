@@ -9,6 +9,12 @@ images of its work, and exports a file for a game engine.
 This chest is one material and 996 triangles, with lighter versions of 450 and
 232. The script that makes it is [examples/chest.json](examples/chest.json).
 
+![An ammo box as a plain shape, as a detailed model, and baked](docs/images/ammo_box.png)
+
+Baking moves detail into textures. Left: 156 triangles without textures. Middle: a
+detailed model of 4,976 triangles. Right: the 156 triangles again, with the detail, shadows,
+worn edges and dirt baked on ([examples/ammo_box.json](examples/ammo_box.json)).
+
 ## What works now
 
 - **Modelling:** boxes, round shapes, lathe, tube, outlines with depth and custom
@@ -16,12 +22,15 @@ This chest is one material and 996 triangles, with lighter versions of 450 and
 - **Materials:** generated wood, brick, stone and metal, each with matching color,
   normal, roughness and occlusion maps; your own PNG and JPEG files.
 - **Trim sheets:** one material and one set of images for a whole kit of assets.
+- **Baking:** the detail of a heavy model on a light one, all materials combined into
+  one, soft shadows, worn edges and dirt.
+- **Soft shadows without textures:** stored in the vertices, for trim sheet assets.
 - **UVs:** worked out automatically, and again after every edit.
-- **Preview images:** from any side, with wireframe, UV and normal views.
+- **Preview images:** from any side, with wireframe, UV, normal and texture sharpness views.
 - **Export:** GLB with LODs, a collision shape, and a report against mobile limits.
 - **Import:** GLB and glTF models, without their skeleton and animation.
 
-Not there yet: baking, edge wear, cutting shapes out of each other, decals, leaf
+Not there yet: cutting shapes out of each other, decals, leaf
 cards, skeletons, animation and texture compression. [docs/PROMPTS.md](docs/PROMPTS.md)
 has the plan and a prompt for each.
 
@@ -83,7 +92,8 @@ sheet, written once to `out/kit/textures`.
 
 In `third_party/`, unmodified: [cJSON](https://github.com/DaveGamble/cJSON),
 [cgltf](https://github.com/jkuhlmann/cgltf) and
-[meshoptimizer](https://github.com/zeux/meshoptimizer) (MIT), and
-[stb](https://github.com/nothings/stb) (MIT or public domain).
+[meshoptimizer](https://github.com/zeux/meshoptimizer) (MIT),
+[stb](https://github.com/nothings/stb) (MIT or public domain), and
+[MikkTSpace](https://github.com/mmikk/MikkTSpace) (zlib).
 
 Coding agents should read [AGENTS.md](AGENTS.md) before changing the engine.

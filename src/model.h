@@ -4,7 +4,12 @@
 
 #include "scene.h"
 
-typedef struct { g3d_vec3 position, normal; g3d_vec2 uv; } g3d_vertex;
+typedef struct {
+    g3d_vec3 position, normal;
+    g3d_vec2 uv;
+    float tangent[4]; /* zero unless the material has a normal map */
+    float shade;      /* baked soft shadow, 1 where there is none */
+} g3d_vertex;
 
 enum { G3D_EDGE_AB = 1, G3D_EDGE_BC = 2, G3D_EDGE_CA = 4, G3D_TRI_SELECTED = 8 };
 
@@ -28,6 +33,9 @@ void g3d_model_free(g3d_model *model);
 int g3d_model_triangles(const g3d_model *model);
 int g3d_model_vertices(const g3d_model *model);
 g3d_bounds g3d_model_bounds(const g3d_model *model);
+/* Works out tangents the way every normal map tool does (MikkTSpace). Needs a
+   model straight from g3d_model_new. */
+void g3d_part_tangents(g3d_part *part);
 /* Shares equal vertices and orders the data for the graphics chip. */
 void g3d_model_optimize(g3d_model *model);
 /* A version with fewer triangles, optimised. May stop above the target when

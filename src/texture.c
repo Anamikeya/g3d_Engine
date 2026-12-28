@@ -127,8 +127,7 @@ static sample pattern_at(const g3d_surface *s, float u, float v, float aspect, f
     return out;
 }
 
-void g3d_surface_images(const char *name, const g3d_surface *surfaces, int count, int size,
-                        g3d_image *out[G3D_SET_COUNT])
+void g3d_image_set(const char *name, int size, g3d_image *out[G3D_SET_COUNT])
 {
     static const char *suffix[G3D_SET_COUNT] = { "color", "normal", "surface" };
     size_t side = (size_t)size;
@@ -140,6 +139,13 @@ void g3d_surface_images(const char *name, const g3d_surface *surfaces, int count
         for (size_t p = 0; p < side * side; p++)
             out[i]->pixels[4 * p + 3] = 255;
     }
+}
+
+void g3d_surface_images(const char *name, const g3d_surface *surfaces, int count, int size,
+                        g3d_image *out[G3D_SET_COUNT])
+{
+    size_t side = (size_t)size;
+    g3d_image_set(name, size, out);
     float *height = g3d_alloc(side * side, sizeof *height), *bump = g3d_alloc(side, sizeof *bump);
     float total = 0, top = 0;
     for (int i = 0; i < count; i++)

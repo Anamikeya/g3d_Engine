@@ -5,7 +5,7 @@ repository so that it reads [AGENTS.md](../AGENTS.md). Check the "Done when"
 line before moving on. Prompts 1 to 7 make the first usable version. 8 to 15 add
 the remaining realism, animation and compression.
 
-**Status:** 1 to 7 are built. Continue with 8.
+**Status:** 1 to 9 are built. Continue with 10.
 
 Start every session with:
 
@@ -122,6 +122,9 @@ root is refused, and an agent builds an asset using only the server.
 **Done when:** a flat plane baked from a sculpted one looks the same when lit from
 four directions, with no visible seams.
 
+*As built:* `bake` works on one object at a time with a distance limit, instead of
+matching parts by name. Occlusion for vertex colors is the separate `shadow` command.
+
 ### 9. Texel density, wear and atlasing
 
 > Add a texel density check in pixels per metre, shown as colours in `render`, and
@@ -132,6 +135,10 @@ four directions, with no visible seams.
 
 **Done when:** a prop with four materials exports as one draw call, looks the same in
 the preview, and shows wear only on its outer edges.
+
+*As built:* density is shown by `inspect` and by `render` with mode `density`; a command
+that sets it is not there yet. Wear, dirt and atlasing are part of `bake`. A height
+mask is not there yet.
 
 ### 10. Cutting and joining shapes
 

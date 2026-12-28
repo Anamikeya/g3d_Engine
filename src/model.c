@@ -1,6 +1,8 @@
 #include "model.h"
 
+#include "bake.h"
 #include "meshoptimizer.h"
+#include "mikktspace.h"
 
 #include <float.h>
 #include <stdlib.h>
@@ -47,7 +49,8 @@ g3d_model g3d_model_new(g3d_scene *scene, const bool *use)
                     if ((a + 1) % face->count == b)
                         flags |= (uint8_t)(1 << i);
                     int c = face->first + a;
-                    g3d_vertex vertex = { mesh->verts[mesh->corners[c].vertex], normals[c], mesh->corners[c].uv };
+                    g3d_vertex vertex = { mesh->verts[mesh->corners[c].vertex], normals[c], mesh->corners[c].uv,
+                                          { 0, 0, 0, 0 }, 1 };
                     part->indices[part->index_count++] = (unsigned)part->vertex_count;
                     part->vertices[part->vertex_count++] = vertex;
                 }
@@ -58,7 +61,62 @@ g3d_model g3d_model_new(g3d_scene *scene, const bool *use)
         free(normals);
     }
     free(part_of);
+    for (int i = 0; i < model.part_count; i++) {
+        int material = model.parts[i].material;
+        if (material >= 0 && scene->materials[material].maps[G3D_MAP_NORMAL] >= 0)
+            g3d_part_tangents(&model.parts[i]);
+    }
+    if (scene->shadow > 0)
+        g3d_shade_vertices(&model, scene->shadow, scene->shadow_reach);
     return model;
+}
+
+static g3d_vertex *tangent_vertex(const SMikkTSpaceContext *context, int face, int corner)
+{
+    g3d_part *part = context->m_pUserData;
+    return &part->vertices[part->indices[3 * face + corner]];
+}
+
+static int tangent_faces(const SMikkTSpaceContext *context)
+{
+    return ((const g3d_part *)context->m_pUserData)->index_count / 3;
+}
+
+static int tangent_corners(const SMikkTSpaceContext *context, int face)
+{
+    (void)context, (void)face;
+    return 3;
+}
+
+static void tangent_position(const SMikkTSpaceContext *context, float *out, int face, int corner)
+{
+    memcpy(out, &tangent_vertex(context, face, corner)->position, 3 * sizeof *out);
+}
+
+static void tangent_normal(const SMikkTSpaceContext *context, float *out, int face, int corner)
+{
+    memcpy(out, &tangent_vertex(context, face, corner)->normal, 3 * sizeof *out);
+}
+
+static void tangent_uv(const SMikkTSpaceContext *context, float *out, int face, int corner)
+{
+    memcpy(out, &tangent_vertex(context, face, corner)->uv, 2 * sizeof *out);
+}
+
+static void tangent_store(const SMikkTSpaceContext *context, const float *tangent, float sign, int face, int corner)
+{
+    float *out = tangent_vertex(context, face, corner)->tangent;
+    memcpy(out, tangent, 3 * sizeof *out);
+    out[3] = -sign; /* V grows downwards in glTF */
+}
+
+void g3d_part_tangents(g3d_part *part)
+{
+    SMikkTSpaceInterface calls = { .m_getNumFaces = tangent_faces, .m_getNumVerticesOfFace = tangent_corners,
+                                   .m_getPosition = tangent_position, .m_getNormal = tangent_normal,
+                                   .m_getTexCoord = tangent_uv, .m_setTSpaceBasic = tangent_store };
+    SMikkTSpaceContext context = { &calls, part };
+    genTangSpaceDefault(&context);
 }
 
 void g3d_model_free(g3d_model *model)

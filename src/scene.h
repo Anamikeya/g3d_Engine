@@ -41,12 +41,15 @@ typedef struct {
     int material_count, material_capacity;
     int image_count, image_capacity;
     int strip_count, strip_capacity;
+    float shadow, shadow_reach; /* soft shadows stored in the vertices; 0 for none */
 } g3d_scene;
 
 g3d_scene g3d_scene_clone(const g3d_scene *scene);
 void g3d_scene_free(g3d_scene *scene);
 
 int g3d_scene_find_object(const g3d_scene *scene, const char *name);
+/* Width of the image that carries a material's detail; 0 without one. */
+int g3d_material_size(const g3d_scene *scene, int material);
 int g3d_scene_find_material(const g3d_scene *scene, const char *name);
 int g3d_scene_find_image(const g3d_scene *scene, const char *name);
 int g3d_scene_find_strip(const g3d_scene *scene, int material, const char *name);

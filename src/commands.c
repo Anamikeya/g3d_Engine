@@ -1,5 +1,6 @@
 #include "commands.h"
 
+#include "bake.h"
 #include "gltf.h"
 #include "render.h"
 
@@ -752,6 +753,26 @@ static bool run_delete(g3d_session *session, const cJSON *c, cJSON *result)
     return true;
 }
 
+/* Average texture pixels per metre, over the faces that have a color or
+   normal image. 0 when there are none. */
+static double mesh_density(const g3d_scene *scene, const g3d_mesh *mesh)
+{
+    double surface = 0, texture = 0;
+    for (int f = 0; f < mesh->face_count; f++) {
+        int size = g3d_material_size(scene, mesh->faces[f].material);
+        if (!size)
+            continue;
+        const g3d_corner *c = mesh->corners + mesh->faces[f].first;
+        double area = 0;
+        for (int i = 1; i + 1 < mesh->faces[f].count; i++)
+            area += (c[i].uv.x - c[0].uv.x) * (c[i + 1].uv.y - c[0].uv.y) -
+                    (c[i].uv.y - c[0].uv.y) * (c[i + 1].uv.x - c[0].uv.x);
+        texture += fabs(area) / 2 * size * size;
+        surface += g3d_length(g3d_face_area_normal(mesh, f)) / 2;
+    }
+    return surface > 0 ? floor(sqrt(texture / surface) + 0.5) : 0;
+}
+
 static bool run_uv(g3d_session *session, const cJSON *c, cJSON *result)
 {
     g3d_object *object = target(session, c);
@@ -871,25 +892,23 @@ static g3d_surface read_surface(const cJSON *c, int seed)
     return s;
 }
 
-/* Gives a material a freshly generated set of images. */
-static int surface_material(g3d_session *session, const char *name, const g3d_surface *surfaces, int count, int size)
+/* Gives a material a set of images, which replace any of the same name. */
+static int use_images(g3d_scene *scene, const char *name, g3d_image *images[G3D_SET_COUNT])
 {
-    g3d_scene *scene = &session->scene;
-    int index = material_slot(scene, name);
-    if (index < 0)
-        return -1;
-    g3d_image *images[G3D_SET_COUNT];
-    int slots[G3D_SET_COUNT];
-    g3d_surface_images(name, surfaces, count, size, images);
+    int index = material_slot(scene, name), slots[G3D_SET_COUNT];
     for (int i = 0; i < G3D_SET_COUNT; i++) {
-        slots[i] = g3d_scene_find_image(scene, images[i]->name);
-        if (slots[i] >= 0) {
+        slots[i] = index < 0 ? -1 : g3d_scene_find_image(scene, images[i]->name);
+        if (index < 0) {
+            g3d_image_release(images[i]);
+        } else if (slots[i] >= 0) {
             g3d_image_release(scene->images[slots[i]]);
             scene->images[slots[i]] = images[i];
         } else {
             slots[i] = g3d_scene_add_image(scene, images[i]);
         }
     }
+    if (index < 0)
+        return -1;
     g3d_material *m = &scene->materials[index];
     m->maps[G3D_MAP_COLOR] = slots[G3D_SET_COLOR];
     m->maps[G3D_MAP_NORMAL] = slots[G3D_SET_NORMAL];
@@ -898,6 +917,13 @@ static int surface_material(g3d_session *session, const char *name, const g3d_su
     for (int i = 0; i < 4; i++)
         m->color[i] = 1;
     return index;
+}
+
+static int surface_material(g3d_session *session, const char *name, const g3d_surface *surfaces, int count, int size)
+{
+    g3d_image *images[G3D_SET_COUNT];
+    g3d_surface_images(name, surfaces, count, size, images);
+    return use_images(&session->scene, name, images);
 }
 
 static bool power_of_two(int size) { return (size & (size - 1)) == 0 || g3d_fail("'size' must be 64, 128, 256, 512, 1024 or 2048"); }
@@ -1024,6 +1050,85 @@ static bool run_assign(g3d_session *session, const cJSON *c, cJSON *result)
     return true;
 }
 
+/* ---- Baking ---- */
+
+static bool run_shadow(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    session->scene.shadow = number(c, "strength", 0.7f);
+    session->scene.shadow_reach = number(c, "reach", 0.3f);
+    put_number(result, "strength", session->scene.shadow);
+    return true;
+}
+
+static bool run_bake(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_scene *scene = &session->scene;
+    g3d_object *object = target(session, c);
+    const char *name = string(c, "name", "");
+    if (!object || !check_new_name(name, g3d_scene_find_material(scene, name)) || !power_of_two(integer(c, "size", 1024)))
+        return false;
+    int low_index = (int)(object - scene->objects);
+    bool *use = NULL;
+    if (get(c, "from") && !find_objects(session, get(c, "from"), &use))
+        return false;
+    if (use && use[low_index]) {
+        free(use);
+        return g3d_fail("'from' cannot include the object itself; leave 'from' out to bake the object's own materials");
+    }
+    bool own = !use;
+    if (own) {
+        use = g3d_alloc((size_t)scene->object_count, sizeof *use);
+        use[low_index] = true;
+    }
+    g3d_bounds bounds = g3d_mesh_bounds(&object->mesh);
+    float size = g3d_length(g3d_sub(bounds.max, bounds.min));
+    g3d_bake_options o = { .size = integer(c, "size", 1024), .samples = integer(c, "samples", 32),
+                           .distance = number(c, "distance", size * (own ? 0.002f : 0.03f)),
+                           .shadow = number(c, "shadow", 0.8f), .shadow_reach = number(c, "reach", 0.2f * size),
+                           .wear = number(c, "wear", 0), .dirt = number(c, "dirt", 0),
+                           .edge = number(c, "edge", 0.012f * size), .own_wear_color = !get(c, "wear_color"),
+                           .wear_color = color_code(c, "wear_color", "#808080"),
+                           .dirt_color = color_code(c, "dirt_color", "#2b2118"),
+                           .wear_metallic = number(c, "wear_metallic", 0),
+                           .wear_roughness = number(c, "wear_roughness", 0.6f), .seed = integer(c, "seed", 1) };
+    /* The shadows go into the texture, so they must not be counted twice. */
+    float shadow = scene->shadow;
+    scene->shadow = 0;
+    g3d_model high = g3d_model_new(scene, use);
+    use = memset(use, 0, (size_t)scene->object_count * sizeof *use);
+    use[low_index] = true;
+    g3d_mesh *mesh = &object->mesh;
+    for (int f = 0; f < mesh->face_count; f++) {
+        mesh->faces[f].material = -1;
+        mesh->faces[f].strip = -1;
+    }
+    mesh->uv_method = G3D_UV_SMART;
+    mesh->uv_valid = false;
+    g3d_model low = g3d_model_new(scene, use);
+    for (int i = 0; i < low.part_count; i++)
+        g3d_part_tangents(&low.parts[i]);
+    g3d_image *images[G3D_SET_COUNT];
+    float missed;
+    g3d_bake(scene, &low, &high, &o, name, images, &missed);
+    g3d_model_free(&low);
+    g3d_model_free(&high);
+    free(use);
+    scene->shadow = shadow;
+    int material = use_images(scene, name, images);
+    if (material < 0)
+        return false;
+    for (int f = 0; f < mesh->face_count; f++)
+        mesh->faces[f].material = material;
+    /* From here on the texture belongs to exactly these UVs. */
+    mesh->uv_method = G3D_UV_IMPORTED;
+    cJSON_AddStringToObject(result, "material", name);
+    put_number(result, "pixels_per_metre", mesh_density(scene, mesh));
+    if (missed > 0.02f)
+        put_warning(result, "%.0f%% of the surface found no detail within %.3g m; raise 'distance' or move the shapes "
+                            "closer together", 100 * missed, o.distance);
+    return true;
+}
+
 /* ---- Looking ---- */
 
 static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
@@ -1034,10 +1139,12 @@ static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
     if (scene->object_count && !find_objects(session, get(c, "object"), &use))
         return false;
     int triangles = 0;
+    double least = 0, most = 0;
     for (int i = 0; i < scene->object_count; i++) {
         if (!use[i])
             continue;
-        const g3d_mesh *mesh = &scene->objects[i].mesh;
+        g3d_mesh *mesh = &scene->objects[i].mesh;
+        g3d_mesh_update_uv(mesh, scene->strips);
         cJSON *entry = cJSON_CreateObject(), *problems = cJSON_CreateArray();
         cJSON_AddItemToArray(objects, entry);
         put_object(entry, &scene->objects[i]);
@@ -1081,6 +1188,12 @@ static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
             snprintf(text, sizeof text, "%d faces have no material", bare);
             cJSON_AddItemToArray(problems, cJSON_CreateString(text));
         }
+        double density = mesh_density(scene, mesh);
+        if (density > 0) {
+            put_number(entry, "pixels_per_metre", density);
+            least = least > 0 ? fmin(least, density) : density;
+            most = fmax(most, density);
+        }
         cJSON_AddItemToObject(entry, "problems", problems);
         if (!boolean(c, "faces", false))
             continue;
@@ -1098,6 +1211,9 @@ static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
                         mesh->face_count);
     }
     free(use);
+    if (most > 2.5 * least)
+        put_warning(result, "textures are %.1f times sharper on some objects than on others; see 'pixels_per_metre', and "
+                            "render with mode density", most / least);
     cJSON_AddNumberToObject(result, "triangles", triangles);
     cJSON *names = cJSON_AddArrayToObject(result, "materials");
     for (int m = 0; m < scene->material_count; m++)
@@ -1234,7 +1350,7 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
                                result);
     if (ok) {
         g3d_view view = { .size = size, .zoom = number(c, "zoom", 1) };
-        view.mode = (g3d_render_mode)choice("shaded|wireframe|uv|normals", string(c, "mode", "shaded"));
+        view.mode = (g3d_render_mode)choice("shaded|wireframe|uv|normals|density", string(c, "mode", "shaded"));
         view.overlay = collision_count ? &collisions[0] : NULL;
         int stride = size * columns * 3;
         uint8_t *image = g3d_alloc((size_t)stride * (size_t)(size * rows), 1);
@@ -1562,6 +1678,26 @@ P assign_parameters[] = { OBJECTS, SELECT,
     { "material", STRING, true, 0, 0, NULL, "Name of the material." },
     { "strip", STRING, false, 0, 0, NULL, "Trim sheets: fits each face's height to this strip, repeating along its length. Neighbouring faces continue it." },
     { "along", CHOICE, false, 0, 0, "x|y|z", "Trim sheets: the way the strip runs. Default: each face's longest edge." }, END };
+P shadow_parameters[] = {
+    { "strength", NUMBER, false, 0, 1, NULL, "0 turns them off. Default 0.7." },
+    { "reach", NUMBER, false, 1e-3, 100, NULL, "How far apart surfaces can be and still darken each other, in metres. Default 0.3." }, END };
+P bake_parameters[] = {
+    { "object", STRING, true, 0, 0, NULL, "The object that gets the textures. Join its pieces first." },
+    { "name", STRING, true, 0, 0, NULL, "Name of the new material. It replaces every material of the object." },
+    { "from", NAMES, false, 0, 0, NULL, "Detailed objects in the same place, whose shape and materials are copied. Default: the object itself, which combines its materials into one." },
+    { "size", INTEGER, false, 64, 2048, NULL, "Pixels; a power of two. Default 1024." },
+    { "distance", NUMBER, false, 1e-5, 100, NULL, "How far the detailed surface may lie from the object, in metres. Default 3% of its size." },
+    { "shadow", NUMBER, false, 0, 1, NULL, "Strength of soft shadows in corners. Default 0.8." },
+    { "reach", NUMBER, false, 1e-4, 100, NULL, "Reach of soft shadows and dirt, in metres. Default 20% of the size." },
+    { "wear", NUMBER, false, 0, 1, NULL, "Rubs outer edges down to wear_color. 0.3 is used, 0.8 is battered. Default 0." },
+    { "edge", NUMBER, false, 1e-5, 100, NULL, "Width of the worn edges, in metres. Keep it below the thickness of thin pieces. Default 1.2% of the size." },
+    { "wear_color", COLOR, false, 0, 0, NULL, "Bare material under paint or varnish. Default: a paler or shinier version of each material." },
+    { "wear_metallic", NUMBER, false, 0, 1, NULL, "With wear_color. 1 for painted metal. Default 0." },
+    { "wear_roughness", NUMBER, false, 0, 1, NULL, "With wear_color. Default 0.6." },
+    { "dirt", NUMBER, false, 0, 1, NULL, "Collects dirt in corners. Default 0." },
+    { "dirt_color", COLOR, false, 0, 0, NULL, "" },
+    { "samples", INTEGER, false, 4, 256, NULL, "Rays per pixel. Fewer is faster and grainier. Default 32." },
+    { "seed", INTEGER, false, 0, 1000000, NULL, "Changes the pattern of wear and dirt." }, END };
 P uv_parameters[] = { OBJECT,
     { "method", CHOICE, true, 0, 0, "smart|box|planar|cylinder", "smart never overlaps and is the default for new objects. box tiles and suits 'surface' materials. cylinder wraps around Y." },
     { "scale", NUMBER, false, 1e-3, 1e4, NULL, "box: metres covered by one tile. Default 1." },
@@ -1575,7 +1711,7 @@ P render_parameters[] = {
     { "elevation", NUMBER, false, -90, 90, NULL, "Own camera height angle." },
     { "zoom", NUMBER, false, 0.1, 20, NULL, "Default 1 fits everything." },
     { "size", INTEGER, false, 64, 2048, NULL, "Pixels per view. Default 512." },
-    { "mode", CHOICE, false, 0, 0, "shaded|wireframe|uv|normals", "wireframe shows polygon edges, with selected faces in orange. uv shows a checker: squares should look square and even." },
+    { "mode", CHOICE, false, 0, 0, "shaded|wireframe|uv|normals|density", "wireframe shows polygon edges, with selected faces in orange. uv shows a checker: squares should look square and even. density colours texture pixels per metre: blue below 256, green near 512, red above 1024." },
     OBJECTS,
     { "lod", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Draw this distance version. Default 0, the nearest." },
     { "collision", BOOLEAN, false, 0, 0, NULL, "Outline the collision hull in green." }, END };
@@ -1612,6 +1748,8 @@ static const command commands[] = {
     { "surface", run_surface, CHANGES_SCENE, "Make a tiling material with matching color, normal and roughness images.", surface_parameters },
     { "trim_sheet", run_trim_sheet, CHANGES_SCENE, "Make one material from several surfaces, for a whole kit of assets to share.", trim_sheet_parameters },
     { "assign", run_assign, CHANGES_SCENE, "Give faces a material.", assign_parameters },
+    { "shadow", run_shadow, CHANGES_SCENE, "Soft shadows in corners, stored in the vertices of every object. Costs no texture, so it suits trim sheets.", shadow_parameters },
+    { "bake", run_bake, CHANGES_SCENE, "Turn detail, shadows, wear and dirt into one set of textures. Do this last: later edits that add faces break it.", bake_parameters },
     { "uv", run_uv, CHANGES_SCENE, "Choose how textures wrap. Remembered and redone after later edits.", uv_parameters },
     { "inspect", run_inspect, 0, "Measure objects and list problems.", inspect_parameters },
     { "render", run_render, 0, "Draw a preview image.", render_parameters },
@@ -1727,7 +1865,7 @@ static bool run_one(g3d_session *session, const cJSON *c, int total, cJSON *resu
         return g3d_fail("each command must be an object with \"op\", such as {\"op\": \"add\", ...}");
     const command *command = find_command(op->valuestring);
     if (!command) {
-        char names[400] = "";
+        char names[600] = "";
         for (int i = 0; i < COMMAND_COUNT; i++) {
             strcat(names, i ? ", " : "");
             strcat(names, commands[i].name);

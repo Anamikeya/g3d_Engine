@@ -1,5 +1,7 @@
 #include "render.h"
 
+#include "surface.h"
+
 #include <float.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +14,6 @@ typedef struct {
     int size;
     float *depth;
     float *color; /* linear RGB */
-    float to_linear[256];
 } canvas;
 
 typedef struct { float x, y, w; } screen_point; /* w is 1 / distance */
@@ -30,25 +31,7 @@ static screen_point to_screen(const canvas *c, g3d_vec3 p)
     return s;
 }
 
-/* RGBA in 0-1, blended between the four nearest pixels, repeating. */
-static void sample_image(const g3d_image *image, g3d_vec2 uv, float out[4])
-{
-    float x = (uv.x - floorf(uv.x)) * (float)image->width - 0.5f, y = (uv.y - floorf(uv.y)) * (float)image->height - 0.5f;
-    int ix = (int)floorf(x), iy = (int)floorf(y);
-    float fx = x - (float)ix, fy = y - (float)iy;
-    memset(out, 0, 4 * sizeof *out);
-    for (int i = 0; i < 4; i++) {
-        int px = (ix + (i & 1) + image->width) % image->width, py = (iy + (i >> 1) + image->height) % image->height;
-        float weight = (i & 1 ? fx : 1 - fx) * (i >> 1 ? fy : 1 - fy) / 255.0f;
-        const uint8_t *pixel = image->pixels + 4 * ((size_t)py * (size_t)image->width + (size_t)px);
-        for (int k = 0; k < 4; k++)
-            out[k] += weight * pixel[k];
-    }
-}
-
-typedef struct { float color[3], alpha, metallic, roughness, occlusion, emissive[3]; g3d_vec3 normal; } surface;
-
-static g3d_vec3 light(const surface *s, g3d_vec3 view, g3d_vec3 direction, float strength)
+static g3d_vec3 light(const g3d_sample *s, g3d_vec3 view, g3d_vec3 direction, float strength)
 {
     g3d_vec3 n = s->normal, half = g3d_normalize(g3d_add(view, direction));
     float nl = g3d_dot(n, direction), nv = fmaxf(g3d_dot(n, view), 0.05f), nh = fmaxf(g3d_dot(n, half), 0);
@@ -73,7 +56,7 @@ static float surroundings(const canvas *c, g3d_vec3 direction, float roughness)
     return sky + (1 - roughness) * 1.2f * g3d_clamp((window - 0.75f) * 6, 0, 1);
 }
 
-static g3d_vec3 shade(const canvas *c, const surface *s, g3d_vec3 view)
+static g3d_vec3 shade(const canvas *c, const g3d_sample *s, g3d_vec3 view)
 {
     g3d_vec3 key = g3d_normalize(g3d_add(g3d_add(c->back, g3d_mul(c->right, -0.8f)), g3d_v3(0, 1.1f, 0)));
     g3d_vec3 rim = g3d_normalize(g3d_add(g3d_mul(c->right, 1.0f), g3d_v3(0, 0.3f, 0)));
@@ -86,55 +69,6 @@ static g3d_vec3 shade(const canvas *c, const surface *s, g3d_vec3 view)
         out[i] = (1 - f) * (1 - s->metallic) * s->color[i] * ambient + f * reflected + s->emissive[i];
     }
     return g3d_add(sum, g3d_v3(out[0], out[1], out[2]));
-}
-
-static void read_material(const canvas *c, const g3d_scene *scene, int index, g3d_vec2 uv, surface *s)
-{
-    g3d_material plain = g3d_material_default("");
-    const g3d_material *m = index >= 0 ? &scene->materials[index] : &plain;
-    float texel[4];
-    if (index < 0)
-        plain.color[0] = plain.color[1] = plain.color[2] = 0.5f;
-    for (int i = 0; i < 3; i++) {
-        s->color[i] = m->color[i];
-        s->emissive[i] = m->emissive[i];
-    }
-    s->alpha = m->color[3];
-    s->metallic = m->metallic;
-    s->roughness = m->roughness;
-    s->occlusion = 1;
-    if (m->maps[G3D_MAP_COLOR] >= 0) {
-        sample_image(scene->images[m->maps[G3D_MAP_COLOR]], uv, texel);
-        for (int i = 0; i < 3; i++)
-            s->color[i] *= c->to_linear[(int)(texel[i] * 255 + 0.5f)];
-        s->alpha *= texel[3];
-    }
-    if (m->maps[G3D_MAP_SURFACE] >= 0) {
-        sample_image(scene->images[m->maps[G3D_MAP_SURFACE]], uv, texel);
-        s->roughness *= texel[1];
-        s->metallic *= texel[2];
-    }
-    if (m->maps[G3D_MAP_OCCLUSION] >= 0) {
-        sample_image(scene->images[m->maps[G3D_MAP_OCCLUSION]], uv, texel);
-        s->occlusion = texel[0];
-    }
-    if (m->maps[G3D_MAP_EMISSIVE] >= 0) {
-        sample_image(scene->images[m->maps[G3D_MAP_EMISSIVE]], uv, texel);
-        for (int i = 0; i < 3; i++)
-            s->emissive[i] *= c->to_linear[(int)(texel[i] * 255 + 0.5f)];
-    }
-}
-
-static g3d_vec3 bend_normal(const g3d_image *map, g3d_vec2 uv, g3d_vec3 n, g3d_vec3 tangent, g3d_vec3 bitangent)
-{
-    float texel[4];
-    sample_image(map, uv, texel);
-    g3d_vec3 t = g3d_normalize(g3d_sub(tangent, g3d_mul(n, g3d_dot(n, tangent))));
-    g3d_vec3 b = g3d_cross(n, t);
-    if (g3d_dot(b, bitangent) < 0)
-        b = g3d_mul(b, -1);
-    g3d_vec3 sum = g3d_add(g3d_mul(t, texel[0] * 2 - 1), g3d_mul(b, texel[1] * 2 - 1));
-    return g3d_normalize(g3d_add(sum, g3d_mul(n, texel[2] * 2 - 1)));
 }
 
 static void draw_triangle(canvas *c, const g3d_part *part, int triangle, const g3d_scene *scene, g3d_render_mode mode,
@@ -158,15 +92,14 @@ static void draw_triangle(canvas *c, const g3d_part *part, int triangle, const g
     for (int i = 0; i < 3; i++)
         side_length[i] = hypotf(p[(i + 1) % 3].x - p[i].x, p[(i + 1) % 3].y - p[i].y);
 
-    /* Directions in which U and V grow, for normal maps. */
-    g3d_vec3 e1 = g3d_sub(v[1]->position, v[0]->position), e2 = g3d_sub(v[2]->position, v[0]->position);
-    float du1 = v[1]->uv.x - v[0]->uv.x, dv1 = v[1]->uv.y - v[0]->uv.y;
-    float du2 = v[2]->uv.x - v[0]->uv.x, dv2 = v[2]->uv.y - v[0]->uv.y, det = du1 * dv2 - du2 * dv1;
-    float flip = det < 0 ? -1.0f : 1.0f;
-    g3d_vec3 tangent = g3d_mul(g3d_sub(g3d_mul(e1, dv2), g3d_mul(e2, dv1)), flip);
-    g3d_vec3 bitangent = g3d_mul(g3d_sub(g3d_mul(e1, du2), g3d_mul(e2, du1)), flip); /* towards smaller V */
-    bool bent = mode == G3D_SHADED && material && material->maps[G3D_MAP_NORMAL] >= 0 && fabsf(det) > 1e-14f;
-
+    float density = 0; /* texture pixels per metre */
+    if (mode == G3D_DENSITY) {
+        g3d_vec2 e = g3d_v2(v[1]->uv.x - v[0]->uv.x, v[1]->uv.y - v[0]->uv.y);
+        g3d_vec2 f = g3d_v2(v[2]->uv.x - v[0]->uv.x, v[2]->uv.y - v[0]->uv.y);
+        float surface = g3d_length(g3d_cross(g3d_sub(v[1]->position, v[0]->position), g3d_sub(v[2]->position, v[0]->position)));
+        if (surface > 0)
+            density = (float)g3d_material_size(scene, part->material) * sqrtf(fabsf(e.x * f.y - e.y * f.x) / surface);
+    }
     int x0 = (int)fmaxf(floorf(fminf(p[0].x, fminf(p[1].x, p[2].x))), 0);
     int y0 = (int)fmaxf(floorf(fminf(p[0].y, fminf(p[1].y, p[2].y))), 0);
     int x1 = (int)fminf(ceilf(fmaxf(p[0].x, fmaxf(p[1].x, p[2].x))), (float)c->size);
@@ -190,20 +123,21 @@ static void draw_triangle(canvas *c, const g3d_part *part, int triangle, const g
                     line = fminf(line, b[(i + 2) % 3] * fabsf(area) / side_length[i]);
             for (int i = 0; i < 3; i++)
                 b[i] *= p[i].w / w;
-            g3d_vec3 position = { 0, 0, 0 }, normal = { 0, 0, 0 };
+            g3d_vec3 position = { 0, 0, 0 };
             g3d_vec2 uv = { 0, 0 };
+            float shadow = 0;
             for (int i = 0; i < 3; i++) {
                 position = g3d_add(position, g3d_mul(v[i]->position, b[i]));
-                normal = g3d_add(normal, g3d_mul(v[i]->normal, b[i]));
                 uv = g3d_v2(uv.x + v[i]->uv.x * b[i], uv.y + v[i]->uv.y * b[i]);
+                shadow += v[i]->shade * b[i];
             }
-            normal = g3d_normalize(g3d_mul(normal, front ? 1.0f : -1.0f));
-            surface s;
-            read_material(c, scene, mode == G3D_SHADED ? part->material : -1, uv, &s);
+            g3d_sample s;
+            g3d_sample_material(scene, mode == G3D_SHADED ? part->material : -1, uv, &s);
             if (mode == G3D_SHADED && material && material->alpha == G3D_MASK && s.alpha < material->alpha_cutoff)
                 continue;
-            s.normal = bent ? bend_normal(scene->images[material->maps[G3D_MAP_NORMAL]], uv, normal, tangent, bitangent)
-                            : normal;
+            s.normal = g3d_mul(g3d_sample_normal(scene, part, index, b, uv, mode == G3D_SHADED), front ? 1.0f : -1.0f);
+            for (int i = 0; i < 3 && mode == G3D_SHADED; i++)
+                s.color[i] *= shadow;
             if (mode == G3D_UV_CHECKER) {
                 int cell = ((int)floorf(uv.x * 16) + (int)floorf(uv.y * 16)) & 1;
                 float fu = uv.x - floorf(uv.x), fv = uv.y - floorf(uv.y);
@@ -211,9 +145,16 @@ static void draw_triangle(canvas *c, const g3d_part *part, int triangle, const g
                 s.color[1] = (0.15f + 0.75f * fv) * (cell ? 1 : 0.45f);
                 s.color[2] = 0.35f * (cell ? 1 : 0.45f);
             }
+            if (mode == G3D_DENSITY) {
+                /* Blue to green to red, one step per doubling around 512. */
+                float level = density > 0 ? g3d_clamp(log2f(density / 512), -1.5f, 1.5f) / 1.5f : 0;
+                s.color[0] = density > 0 ? 0.05f + 0.8f * fmaxf(level, 0) : 0.4f;
+                s.color[1] = density > 0 ? 0.05f + 0.7f * (1 - fabsf(level)) : 0.4f;
+                s.color[2] = density > 0 ? 0.05f + 0.8f * fmaxf(-level, 0) : 0.4f;
+            }
             g3d_vec3 color;
             if (mode == G3D_NORMALS) {
-                color = g3d_mul(g3d_add(normal, g3d_v3(1, 1, 1)), 0.5f);
+                color = g3d_mul(g3d_add(s.normal, g3d_v3(1, 1, 1)), 0.5f);
                 color = g3d_v3(g3d_to_linear(color.x), g3d_to_linear(color.y), g3d_to_linear(color.z));
             } else {
                 if (mode == G3D_WIREFRAME && flags & G3D_TRI_SELECTED)
@@ -265,8 +206,6 @@ void g3d_render(const g3d_model *model, const g3d_scene *scene, const g3d_view *
     size_t pixels = (size_t)c.size * (size_t)c.size;
     c.depth = g3d_alloc(pixels, sizeof *c.depth);
     c.color = g3d_alloc(pixels, 3 * sizeof *c.color);
-    for (int i = 0; i < 256; i++)
-        c.to_linear[i] = g3d_to_linear((float)i / 255);
     for (size_t i = 0; i < pixels; i++) {
         float t = (float)(i / (size_t)c.size) / (float)c.size;
         c.color[3 * i] = c.color[3 * i + 1] = 0.55f - 0.25f * t;

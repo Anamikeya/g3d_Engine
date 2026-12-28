@@ -382,6 +382,105 @@ static void test_export(void)
     g3d_session_free(&s);
 }
 
+/* The average difference per channel, 0-255. */
+static double image_difference(const g3d_image *a, const g3d_image *b)
+{
+    double sum = 0;
+    size_t count = (size_t)a->width * (size_t)a->height * 4;
+    if (a->width != b->width || a->height != b->height)
+        return 255;
+    for (size_t i = 0; i < count; i++)
+        sum += abs(a->pixels[i] - b->pixels[i]);
+    return sum / (double)count * 4 / 3;
+}
+
+static void test_bake(void)
+{
+    g3d_session s = g3d_session_new("test_output", true);
+    /* A flat square with the baked look of a bumpy one, seen from four sides. */
+    expect_ok(&s, "[{\"op\":\"material\",\"name\":\"clay\",\"color\":\"#b07050\",\"roughness\":0.6},"
+        "{\"op\":\"add\",\"name\":\"high\",\"shape\":\"plane\"},"
+        "{\"op\":\"subdivide\",\"object\":\"high\",\"levels\":4,\"smooth\":false},"
+        "{\"op\":\"subdivide\",\"object\":\"high\",\"levels\":2,\"smooth\":false},"
+        "{\"op\":\"deform\",\"object\":\"high\",\"type\":\"roughen\",\"amount\":0.015,\"size\":0.2},"
+        "{\"op\":\"shade\",\"object\":\"high\",\"angle\":180},"
+        "{\"op\":\"add\",\"name\":\"low\",\"shape\":\"plane\"},"
+        "{\"op\":\"assign\",\"object\":[\"high\",\"low\"],\"material\":\"clay\"},"
+        "{\"op\":\"duplicate\",\"object\":\"low\",\"name\":\"flat\"},"
+        "{\"op\":\"bake\",\"object\":\"low\",\"from\":\"high\",\"name\":\"baked\",\"size\":256,\"shadow\":0,\"samples\":4}]");
+    const char *names[3] = { "high", "low", "flat" };
+    g3d_image *images[3][4];
+    uint8_t *file;
+    size_t size;
+    for (int side = 0; side < 4; side++)
+        for (int i = 0; i < 3; i++) {
+            char script[300];
+            snprintf(script, sizeof script, "[{\"op\":\"render\",\"object\":\"%s\",\"file\":\"bake.png\",\"size\":128,"
+                     "\"azimuth\":%d,\"elevation\":60}]", names[i], side * 90);
+            expect_ok(&s, script);
+            CHECK(g3d_read_file("test_output/bake.png", &file, &size));
+            CHECK(g3d_image_decode(file, size, "view", &images[i][side]));
+            free(file);
+        }
+    for (int side = 0; side < 4; side++) {
+        double baked = image_difference(images[0][side], images[1][side]);
+        double flat = image_difference(images[0][side], images[2][side]);
+        CHECK(baked < 1.5 && baked * 3 < flat);
+        for (int i = 0; i < 3; i++)
+            g3d_image_release(images[i][side]);
+    }
+    expect_error(&s, "[{\"op\":\"bake\",\"object\":\"low\",\"from\":\"low\",\"name\":\"x\"}]", "cannot include the object itself");
+    expect_error(&s, "[{\"op\":\"bake\",\"object\":\"low\",\"name\":\"x\",\"size\":500}]", "must be 64, 128");
+
+    /* Two materials become one, wear stays on outer edges, and shadows are kept in the vertices. */
+    cJSON *answer = run(&s, "[{\"op\":\"clear\"},{\"op\":\"material\",\"name\":\"a\",\"color\":\"#204080\"},"
+        "{\"op\":\"material\",\"name\":\"b\",\"color\":\"#802020\"},"
+        "{\"op\":\"add\",\"name\":\"box\",\"shape\":\"box\"},{\"op\":\"assign\",\"material\":\"a\"},"
+        "{\"op\":\"assign\",\"material\":\"b\",\"select\":\"top\"},"
+        "{\"op\":\"bake\",\"object\":\"box\",\"name\":\"one\",\"size\":128,\"wear\":0.8,\"wear_color\":\"#ffffff\",\"edge\":0.05},"
+        "{\"op\":\"inspect\"},"
+        "{\"op\":\"export\",\"file\":\"baked.glb\"},"
+        "{\"op\":\"add\",\"name\":\"post\",\"shape\":\"box\",\"size\":[0.2,1,0.2],\"at\":[0,1,0]},"
+        "{\"op\":\"shadow\"},{\"op\":\"export\",\"file\":\"shadow.glb\"}]");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+    CHECK(result_number(answer, 7, "objects", 0, "pixels_per_metre") > 20);
+    cJSON_Delete(answer);
+    const g3d_image *color = NULL;
+    for (int i = 0; i < s.scene.image_count; i++)
+        if (!strcmp(s.scene.images[i]->name, "one_color"))
+            color = s.scene.images[i];
+    CHECK(color != NULL);
+    if (color) {
+        int blue = 0, red = 0, white = 0;
+        for (int i = 0; i < 128 * 128; i++) {
+            const uint8_t *p = color->pixels + 4 * i;
+            blue += p[2] > 100 && p[0] < 60;
+            red += p[0] > 100 && p[2] < 60;
+            white += p[0] > 200 && p[2] > 200;
+        }
+        CHECK(blue > red && red > 1000 && white > 100 && white * 2 < blue + red);
+    }
+    g3d_model model = g3d_model_new(&s.scene, NULL);
+    float darkest = 1, lightest = 0;
+    bool tangents = true;
+    for (int p = 0; p < model.part_count; p++)
+        for (int i = 0; i < model.parts[p].vertex_count; i++) {
+            const g3d_vertex *v = &model.parts[p].vertices[i];
+            darkest = fminf(darkest, v->shade);
+            lightest = fmaxf(lightest, v->shade);
+            if (s.scene.materials[model.parts[p].material < 0 ? 0 : model.parts[p].material].maps[G3D_MAP_NORMAL] >= 0)
+                tangents = tangents && fabsf(v->tangent[3]) == 1;
+        }
+    CHECK(tangents && darkest < 0.95f && lightest > 0.95f);
+    g3d_model_free(&model);
+    expect_ok(&s, "[{\"op\":\"shadow\",\"strength\":0.2}]");
+    expect_ok(&s, "[{\"op\":\"undo\"}]");
+    NEAR(s.scene.shadow, 0.7, 1e-6);
+    expect_ok(&s, "[{\"op\":\"clear\"}]");
+    CHECK(s.scene.shadow == 0);
+    g3d_session_free(&s);
+}
+
 int main(void)
 {
     test_shapes();
@@ -391,6 +490,7 @@ int main(void)
     test_hull();
     test_commands();
     test_export();
+    test_bake();
     if (!failures)
         puts("all checks passed");
     return failures != 0;

@@ -120,3 +120,12 @@ g3d_material g3d_material_default(const char *name)
 
 float g3d_to_linear(float s) { return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f); }
 float g3d_to_srgb(float l) { return l <= 0.0031308f ? l * 12.92f : 1.055f * powf(l, 1 / 2.4f) - 0.055f; }
+
+int g3d_material_size(const g3d_scene *scene, int material)
+{
+    if (material < 0)
+        return 0;
+    const int *maps = scene->materials[material].maps;
+    int image = maps[G3D_MAP_COLOR] >= 0 ? maps[G3D_MAP_COLOR] : maps[G3D_MAP_NORMAL];
+    return image < 0 ? 0 : scene->images[image]->width;
+}

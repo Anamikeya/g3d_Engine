@@ -12,23 +12,26 @@ add_library(third_party STATIC
   src/stb.c
   src/cgltf.c
   third_party/cjson/cJSON.c
+  third_party/mikktspace/mikktspace.c
   third_party/meshoptimizer/allocator.cpp
   third_party/meshoptimizer/indexgenerator.cpp
   third_party/meshoptimizer/simplifier.cpp
   third_party/meshoptimizer/vcacheoptimizer.cpp
   third_party/meshoptimizer/vfetchoptimizer.cpp)
 target_include_directories(third_party SYSTEM PUBLIC
-  third_party/cjson third_party/cgltf third_party/meshoptimizer third_party/stb)
+  third_party/cjson third_party/cgltf third_party/meshoptimizer third_party/mikktspace
+  third_party/stb)
 if(MSVC)
   target_compile_options(third_party PRIVATE /W0)
   target_compile_definitions(third_party PRIVATE _CRT_SECURE_NO_WARNINGS)
 else()
-  target_compile_options(third_party PRIVATE -w)
+  # MikkTSpace rotates bits with a shift of 32, which sanitizer builds report.
+  target_compile_options(third_party PRIVATE -w -fno-sanitize=shift)
 endif()
 
 add_library(g3d_engine STATIC
   src/core.c src/mesh.c src/shapes.c src/edit.c src/uv.c src/texture.c src/scene.c
-  src/model.c src/render.c src/gltf.c src/commands.c src/mcp.c)
+  src/model.c src/bake.c src/surface.c src/render.c src/gltf.c src/commands.c src/mcp.c)
 target_include_directories(g3d_engine PUBLIC src)
 target_link_libraries(g3d_engine PUBLIC third_party)
 if(MSVC)
