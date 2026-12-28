@@ -54,9 +54,10 @@ The same character with the ready-made walk, and a chest that opens
 - **Animation:** ready-made idle, walk, run, bob, spin, open and close, or your own keys,
   with previews of several moments in one image.
 - **Export:** GLB with LODs, a flat picture for far away, a collision shape, and a report against mobile limits.
+- **Compression:** KTX2 textures and packed meshes, for files under half the size.
 - **Import:** GLB and glTF models with their skeleton and animation.
 
-Not there yet: texture compression. [docs/PROMPTS.md](docs/PROMPTS.md) has the plan.
+[docs/PROMPTS.md](docs/PROMPTS.md) has the plan. What is left is a quality test with agents.
 
 ## Build
 
@@ -113,8 +114,19 @@ sheet, written once to `out/kit/textures`.
   and the collision as its own file.
 - LODs are linked with the `MSFT_lod` extension. Engines that do not know it show
   only the nearest version, so connect the LODs by name there.
-- Phones cannot use PNG directly. Let your game engine compress the textures to
-  ASTC or ETC2 when it builds the game.
+- Phones cannot use PNG directly. Either let your game engine compress the textures to
+  ASTC or ETC2 when it builds the game, or export with `"compress"`:
+
+| `compress` | What it does | Opened in |
+|---|---|---|
+| `none` | Plain GLB, the default. Every glTF reader opens it | all below |
+| `textures` | KTX2 textures, which stay compressed in the memory of a phone | Godot 4, three.js, Babylon.js |
+| `meshes` | Packed vertices and triangles | three.js, Babylon.js |
+| `all` | Both | three.js, Babylon.js |
+
+The result says how big the file and its textures would have been without it.
+three.js needs its `KTX2Loader` and `MeshoptDecoder` for these files. An engine that
+builds its own compressed textures gives sharper ones from the plain file.
 
 ## Libraries
 

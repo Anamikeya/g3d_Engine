@@ -42,6 +42,7 @@ enum { G3D_SET_COLOR, G3D_SET_NORMAL, G3D_SET_SURFACE, G3D_SET_COUNT };
 /* Empty space kept around a strip, so that shrunken textures do not mix. */
 #define G3D_STRIP_PADDING (1.0f / 128.0f)
 
+/* PNG, JPEG or KTX2. */
 bool g3d_image_decode(const uint8_t *data, size_t size, const char *name, g3d_image **out);
 /* Three empty images, named after the set. */
 void g3d_image_set(const char *name, int size, g3d_image *out[G3D_SET_COUNT]);
@@ -55,6 +56,11 @@ void g3d_image_release(g3d_image *image);
 /* Encoded bytes with both sides a power of two no larger than `limit`. The
    original file is kept when it already qualifies. */
 bool g3d_image_encode(const g3d_image *image, int limit, uint8_t **data, size_t *size, int *width, int *height);
+/* The same as KTX2 with all smaller versions, which stays compressed on phones.
+   `normals` are kept more exactly. `alpha` tells if it got any see-through
+   parts. */
+bool g3d_image_encode_ktx2(const g3d_image *image, int limit, bool srgb, bool normals, uint8_t **data, size_t *size, int *width,
+                           int *height, bool *alpha);
 bool g3d_png_encode(const uint8_t *pixels, int width, int height, int channels, uint8_t **data, size_t *size);
 
 #endif

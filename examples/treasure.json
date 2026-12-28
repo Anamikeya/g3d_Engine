@@ -71,5 +71,5 @@
   {"op": "render", "file": "treasure.png", "clip": "open", "time": [0, 0.35, 0.6, 1.4], "azimuth": 30, "elevation": 25, "size": 512},
   {"op": "render", "file": "treasure_opened.png", "clip": "opened", "azimuth": 30, "elevation": 25, "size": 320},
   {"op": "export", "file": "treasure.glb"},
-  {"op": "export", "file": "treasure_godot.glb", "layout": "godot"}
+  {"op": "export", "file": "treasure_godot.glb", "layout": "godot", "compress": "textures"}
 ]

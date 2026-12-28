@@ -5,7 +5,7 @@ repository so that it reads [AGENTS.md](../AGENTS.md). Check the "Done when"
 line before moving on. Prompts 1 to 7 make the first usable version. 8 to 15 add
 the remaining realism, animation and compression.
 
-**Status:** 1 to 13 are built. Continue with 14.
+**Status:** 1 to 14 are built. Continue with 15.
 
 Start every session with:
 
@@ -198,6 +198,9 @@ the feet should be, and the result says how fast the game must move the characte
 > every engine reads the compressed form.
 
 **Done when:** the compressed file passes the validator and loads in two different viewers.
+
+*As built:* `compress` on `export`, with `textures`, `meshes` or `all`. Godot 4 reads only the
+textures. Compressed files can be imported again.
 
 ### 15. Quality test for agents
 

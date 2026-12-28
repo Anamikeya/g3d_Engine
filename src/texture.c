@@ -1,4 +1,5 @@
 #include "texture.h"
+#include "ktx2.h"
 
 #include "stb_image.h"
 #include "stb_image_write.h"
@@ -21,8 +22,17 @@ static g3d_image *new_image(const char *name, int width, int height)
 bool g3d_image_decode(const uint8_t *data, size_t size, const char *name, g3d_image **out)
 {
     int width, height, channels;
+    if (size > 12 && !memcmp(data, "\xabKTX 20\xbb\r\n\x1a\n", 12)) {
+        uint8_t *unpacked = g3d_ktx2_decode(data, size, G3D_MAX_IMAGE_SIZE, &width, &height);
+        if (!unpacked)
+            return g3d_fail("image '%s' is damaged, or not a KTX2 file of the kind that glTF uses", name);
+        *out = new_image(name, width, height);
+        free((*out)->pixels);
+        (*out)->pixels = unpacked;
+        return true;
+    }
     if (size > INT_MAX || !stbi_info_from_memory(data, (int)size, &width, &height, &channels))
-        return g3d_fail("image '%s' is not a PNG or JPEG file", name);
+        return g3d_fail("image '%s' is not a PNG, JPEG or KTX2 file", name);
     if (width > G3D_MAX_IMAGE_SIZE || height > G3D_MAX_IMAGE_SIZE)
         return g3d_fail("image '%s' is %d x %d; the limit is %d", name, width, height, G3D_MAX_IMAGE_SIZE);
     uint8_t *pixels = stbi_load_from_memory(data, (int)size, &width, &height, &channels, 4);
@@ -339,4 +349,40 @@ bool g3d_image_encode(const g3d_image *image, int limit, uint8_t **data, size_t 
     }
     free(scaled);
     return ok;
+}
+
+bool g3d_image_encode_ktx2(const g3d_image *image, int limit, bool srgb, bool normals, uint8_t **data, size_t *size, int *width,
+                           int *height, bool *alpha)
+{
+    *width = power_of_two(image->width, limit);
+    *height = power_of_two(image->height, limit);
+    *width = *width < 4 ? 4 : *width; /* compressed blocks are 4 pixels wide */
+    *height = *height < 4 ? 4 : *height;
+    *alpha = false;
+    for (size_t i = 0; i < (size_t)image->width * (size_t)image->height && !*alpha; i++)
+        *alpha = image->pixels[4 * i + 3] < 255;
+    g3d_ktx2_level levels[16];
+    int count = 0;
+    for (int w = *width, h = *height; count < 16; w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1) {
+        uint8_t *pixels = resize(image, w, h);
+        size_t total = (size_t)w * (size_t)h;
+        if (*alpha)
+            keep_coverage(image, pixels, total);
+        for (size_t i = 0; normals && i < total; i++) {
+            uint8_t *p = pixels + 4 * i;
+            g3d_vec3 n = g3d_normalize(g3d_v3((float)p[0] - 127.5f, (float)p[1] - 127.5f, (float)p[2] - 127.5f));
+            p[0] = (uint8_t)(127.5f * n.x + 128);
+            p[1] = (uint8_t)(127.5f * n.y + 128);
+            p[2] = (uint8_t)(127.5f * n.z + 128);
+        }
+        g3d_ktx2_level level = { pixels, w, h };
+        levels[count++] = level;
+        if (w == 1 && h == 1)
+            break;
+    }
+    g3d_ktx2_options options = { .srgb = srgb, .fine = normals, .alpha = *alpha };
+    *data = g3d_ktx2_encode(levels, count, options, size);
+    for (int i = 0; i < count; i++)
+        free((void *)levels[i].pixels);
+    return *data || g3d_fail("cannot compress image '%s'", image->name);
 }

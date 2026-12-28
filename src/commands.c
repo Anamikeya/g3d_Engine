@@ -2264,6 +2264,11 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
     if (textures && (!g3d_path_is_inside(textures) || !*textures || strlen(textures) > 200 ||
                      strspn(textures, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/") != strlen(textures)))
         return g3d_fail("'textures' must be a folder name beside the file, using letters, digits, '-', '_' and '/'");
+    enum { ONE_FILE, GODOT, SEPARATE };
+    int layout = choice("one_file|godot|separate", string(c, "layout", "one_file"));
+    int compress = choice("none|meshes|textures|all", string(c, "compress", "none"));
+    if (layout == GODOT && (compress & 1))
+        return g3d_fail("Godot cannot read compressed meshes; use compress textures with layout godot");
     char *path;
     bool *use;
     if (!resolve_path(session, file, &path))
@@ -2287,9 +2292,6 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
     if (strrchr(name, '.'))
         *strrchr(name, '.') = 0;
 
-    enum { ONE_FILE, GODOT, SEPARATE };
-    int layout = choice("one_file|godot|separate", string(c, "layout", "one_file"));
-    int compress = choice("none|meshes", string(c, "compress", "none"));
     bool versions = layout != GODOT;
     if (!versions && (get(c, "lods") || boolean(c, "impostor", false)))
         put_warning(result, "layout godot has only the nearest version; use layout separate to get the others");
@@ -2352,7 +2354,8 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
         g3d_export options = { .path = path, .name = string(c, "name", name), .textures = textures,
                                .max_texture = integer(c, "max_texture", 1024), .models = models,
                                .model_count = model_count, .collisions = collisions, .collision_count = collision_count,
-                               .root = root, .pack_meshes = compress == 1 || compress == 3, .clips = clips, .godot = layout == GODOT };
+                               .root = root, .pack_meshes = (compress & 1) != 0,
+                               .pack_textures = (compress & 2) != 0, .clips = clips, .godot = layout == GODOT };
         cJSON_AddStringToObject(result, "file", file);
         cJSON *lods = cJSON_AddArrayToObject(result, "lods");
         for (int i = 0; i < model_count; i++) {
@@ -2386,7 +2389,7 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
             /* The same file in the plain form, to compare with. */
             g3d_export plain = options;
             plain.path = NULL;
-            plain.pack_meshes = false;
+            plain.pack_meshes = plain.pack_textures = false;
             cJSON *measured = cJSON_CreateObject(), *before = cJSON_AddObjectToObject(result, "without_compression"), *ignored = cJSON_CreateArray();
             ok = g3d_gltf_write(scene, &plain, measured, ignored);
             static const char *const keys[] = { "file_bytes", "texture_bytes" };
@@ -2754,7 +2757,7 @@ P export_parameters[] = {
     { "textures", STRING, false, 0, 0, NULL, "Folder beside the file for textures shared between assets. Default: inside the file." },
     { "lods", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Distance versions, each with half the triangles. Default 2." },
     { "layout", CHOICE, false, 0, 0, "one_file|godot|separate", "one_file holds everything, with only the nearest version in its main scene. godot is for Godot 4: the collision becomes a physics body, and Godot makes its own distance versions, so none are written. separate writes them as extra files ending in _LOD1.glb and _collision.glb, for any other engine. Default one_file." },
-    { "compress", CHOICE, false, 0, 0, "none|meshes", "meshes takes about a third of the space for the shape, and half the memory. The engine must know EXT_meshopt_compression, as three.js and Babylon.js do. Default none." },
+    { "compress", CHOICE, false, 0, 0, "none|meshes|textures|all", "For games that load files while they run. textures writes KTX2 images, which stay compressed in the memory of a phone. meshes packs the shape to about a third. The engine must know KHR_texture_basisu for the one and EXT_meshopt_compression for the other; Godot 4 reads only textures. Default none." },
     { "clips", NAMES, false, 0, 0, NULL, "Clips to write. Default: all. With layout godot, repeating clips are marked so that Godot loops them." },
     { "impostor", BOOLEAN, false, 0, 0, NULL, "Add a last version of 8 triangles: two crossed pictures of the asset. For trees and buildings that are seen from afar. Default false." },
     { "impostor_size", INTEGER, false, 64, 2048, NULL, "Pixels of its image, which holds 4 sides; a power of two. Default 512." },

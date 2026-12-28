@@ -396,6 +396,75 @@ static double image_difference(const g3d_image *a, const g3d_image *b)
     return sum / (double)count * 4 / 3;
 }
 
+/* A compressed file is smaller, looks the same when read back, and damaged ones are refused or read safely. */
+static void test_compression(void)
+{
+    g3d_session s = g3d_session_new("test_output", true);
+    cJSON *answer = run(&s,
+        "[{\"op\":\"surface\",\"name\":\"planks\",\"pattern\":\"planks\",\"size\":128},"
+        "{\"op\":\"add\",\"name\":\"ball\",\"shape\":\"sphere\",\"radius\":1,\"segments\":24},"
+        "{\"op\":\"assign\",\"material\":\"planks\"},"
+        "{\"op\":\"export\",\"file\":\"plain.glb\"},"
+        "{\"op\":\"export\",\"file\":\"packed.glb\",\"compress\":\"all\"},"
+        "{\"op\":\"export\",\"file\":\"packed_godot.glb\",\"compress\":\"textures\",\"layout\":\"godot\"}]");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+    cJSON *results = cJSON_GetObjectItem(answer, "results");
+    cJSON *plain = cJSON_GetArrayItem(results, 3), *packed = cJSON_GetArrayItem(results, 4);
+    double plain_bytes = cJSON_GetNumberValue(cJSON_GetObjectItem(plain, "file_bytes"));
+    CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(packed, "file_bytes")) < plain_bytes);
+    /* The names in the two files differ in length. */
+    NEAR(cJSON_GetNumberValue(cJSON_GetObjectItem(cJSON_GetObjectItem(packed, "without_compression"), "file_bytes")), plain_bytes, 32);
+    CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(packed, "texture_memory_kb_on_phones"))
+          < cJSON_GetNumberValue(cJSON_GetObjectItem(packed, "texture_memory_kb_uncompressed")));
+    cJSON_Delete(answer);
+
+    g3d_scene scenes[2] = { { 0 }, { 0 } };
+    const char *paths[2] = { "test_output/plain.glb", "test_output/packed.glb" };
+    for (int i = 0; i < 2; i++) {
+        cJSON *objects = cJSON_CreateArray(), *warnings = cJSON_CreateArray();
+        CHECK(g3d_gltf_read(&scenes[i], paths[i], true, objects, warnings));
+        cJSON_Delete(objects);
+        cJSON_Delete(warnings);
+    }
+    CHECK(scenes[0].image_count == 3 && scenes[1].image_count == 3);
+    if (scenes[0].image_count == 3 && scenes[1].image_count == 3)
+        for (int i = 0; i < 3; i++)
+            CHECK(image_difference(scenes[0].images[i], scenes[1].images[i]) < 8);
+    CHECK(scenes[0].object_count == 1 && scenes[1].object_count == 1);
+    if (scenes[0].object_count == 1 && scenes[1].object_count == 1) {
+        const g3d_mesh *a = &scenes[0].objects[0].mesh, *b = &scenes[1].objects[0].mesh;
+        CHECK(g3d_mesh_triangles(a) == g3d_mesh_triangles(b));
+        NEAR(g3d_mesh_check(a).volume, g3d_mesh_check(b).volume, 0.01);
+        NEAR(g3d_mesh_bounds(a).max.y, g3d_mesh_bounds(b).max.y, 1e-3);
+    }
+    g3d_scene_free(&scenes[0]);
+    g3d_scene_free(&scenes[1]);
+
+    answer = run(&s, "[{\"op\":\"export\",\"file\":\"no.glb\",\"compress\":\"meshes\",\"layout\":\"godot\"}]");
+    CHECK(!cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+    cJSON_Delete(answer);
+
+    uint8_t *file;
+    size_t size;
+    CHECK(g3d_read_file("test_output/packed.glb", &file, &size));
+    for (size_t at = size / 40; at < size; at += size / 40) {
+        g3d_scene scene = { 0 };
+        cJSON *objects = cJSON_CreateArray(), *warnings = cJSON_CreateArray();
+        uint8_t old = file[at];
+        file[at] = (uint8_t)~old;
+        CHECK(g3d_write_file("test_output/damaged.glb", file, size));
+        g3d_gltf_read(&scene, "test_output/damaged.glb", true, objects, warnings);
+        file[at] = old;
+        CHECK(g3d_write_file("test_output/damaged.glb", file, at));
+        CHECK(!g3d_gltf_read(&scene, "test_output/damaged.glb", true, objects, warnings));
+        cJSON_Delete(objects);
+        cJSON_Delete(warnings);
+        g3d_scene_free(&scene);
+    }
+    free(file);
+    g3d_session_free(&s);
+}
+
 static double boolean_volume(const char *first, const char *second, const char *type, int *triangles)
 {
     g3d_session s = g3d_session_new("test_output", true);
@@ -956,6 +1025,7 @@ int main(void)
     test_hull();
     test_commands();
     test_export();
+    test_compression();
     test_bake();
     test_boolean();
     test_cards();

@@ -133,7 +133,7 @@ The MCP server has only two tools, to use little of the agent's context:
 
 ## Code layout
 
-Dependencies point downwards only. `src/` is C11, in this order:
+Dependencies point downwards only. `src/` is C11, except for the small `ktx2.cpp`, in this order:
 
 | File | Job |
 |---|---|
@@ -151,6 +151,7 @@ Dependencies point downwards only. `src/` is C11, in this order:
 | `scene.c` | Objects, materials, images, trim sheet strips, joints |
 | `cutout.c` | Drawing see-through images: plants, cracks, stains, markings |
 | `texture.c` | Loading, resizing, generating and encoding images |
+| `ktx2.cpp` | KTX2 textures; the only file that uses Basis Universal |
 | `uv.c` | UV unwrapping and fitting faces to trim sheet strips |
 | `edit.c` | Extrude, inset, bevel, subdivide, mirror, deform |
 | `boolean.c` | Cutting and joining closed meshes |
@@ -198,6 +199,13 @@ The far-away picture (`impostor`) is drawn at export from the nearest version, f
 right, back and left, into one image. It is added to a copy of the scene, never to the
 scene itself.
 
+`compress` on `export` packs meshes with `EXT_meshopt_compression`, textures as KTX2, or
+both. Positions become 16-bit numbers around the origin with one scale for all versions, kept
+in the node or, for skinned meshes, in the inverse bind matrices. Normal maps use UASTC and
+the rest ETC1S. The mip levels are made here, with alpha coverage kept and normals
+made unit length again. Encoding uses one thread, so the same script gives the same file.
+Sizes before compression come from writing the plain file without saving it.
+
 ## Known limits
 
 - `boolean` refuses results that are not closed, such as shapes that touch only
@@ -211,7 +219,7 @@ scene itself.
 - Wear needs edges thicker than `edge`. Large rounded edges show little of it.
 - `boolean` and `bake` refuse objects with leaves or decals. Add those last, and do not
   reshape the surface under a decal afterwards.
-- Card images have mipmaps made by the game engine. Turn on its option to keep alpha
+- Card images in a plain file have mipmaps made by the game engine. There, turn on its option to keep alpha
   coverage, or thin leaves fade in the distance.
 - The far-away picture is made for looking from the side, not from above.
 - A joint that twists far narrows the surface around it, as in all games. Spread large
@@ -221,6 +229,9 @@ scene itself.
 - Ready-made `walk` and `run` are for two legs. Animate four legs with `keys`.
 - Godot 4 leaves out what is not in the main scene, and Godot 3 shows everything at once.
   Use the export layouts `godot` and `separate`.
+- Godot 4 cannot read compressed meshes, so layout `godot` refuses them. Animation and collision
+  shapes are never compressed.
+- Compressing textures takes some seconds per asset. Leave it for the last export.
 - Imported normals are replaced by ones worked out from a 60 degree angle.
 
 ### Libraries
@@ -233,7 +244,7 @@ adding another. Never add one with a GPL licence.
 
 ## Coding rules
 
-- C11, no compiler extensions. Must build with MSVC, GCC and Clang, on Windows
+- C11, no compiler extensions. C++ only in `ktx2.cpp`, because its library is C++. Must build with MSVC, GCC and Clang, on Windows
   and Linux, without warnings at `/W3` and `-Wall -Wextra`.
 - Public names start with `g3d_`. Everything else is `static`.
 - A function that can fail returns `bool` and explains with `g3d_fail("...")`.

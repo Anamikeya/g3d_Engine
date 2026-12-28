@@ -45,7 +45,7 @@ add_library(basis STATIC
   ${basis}/encoder/jpgd.cpp ${basis}/encoder/pvpngreader.cpp ${basis}/transcoder/basisu_transcoder.cpp
   ${basis}/zstd/zstd.c)
 target_include_directories(basis SYSTEM PUBLIC ${basis})
-target_compile_definitions(basis PUBLIC BASISU_SUPPORT_SSE=0 BASISU_SUPPORT_OPENCL=0
+target_compile_definitions(basis PUBLIC BASISU_SUPPORT_SSE=0 BASISU_SUPPORT_OPENCL=0 BASISD_USE_UNALIGNED_WORD_READS=0
   BASISD_SUPPORT_ATC=0 BASISD_SUPPORT_PVRTC2=0 BASISD_SUPPORT_FXT1=0 BASISD_SUPPORT_ASTC=0
   BASISD_SUPPORT_DXT1=0 BASISD_SUPPORT_DXT5A=0 BASISD_SUPPORT_BC7_MODE5=0)
 if(MSVC)
@@ -59,10 +59,10 @@ find_package(Threads REQUIRED)
 target_link_libraries(basis PUBLIC Threads::Threads)
 
 add_library(g3d_engine STATIC
-  src/core.c src/mesh.c src/shapes.c src/edit.c src/boolean.c src/uv.c src/texture.c src/cutout.c src/cards.c src/scene.c src/skeleton.c
+  src/core.c src/mesh.c src/shapes.c src/edit.c src/boolean.c src/uv.c src/texture.c src/ktx2.cpp src/cutout.c src/cards.c src/scene.c src/skeleton.c
   src/animation.c src/model.c src/bake.c src/surface.c src/render.c src/gltf.c src/commands.c src/mcp.c)
 target_include_directories(g3d_engine PUBLIC src)
-target_link_libraries(g3d_engine PUBLIC third_party)
+target_link_libraries(g3d_engine PUBLIC third_party PRIVATE basis)
 if(MSVC)
   # C4204 and C4221 warn about ordinary C99 initialisers.
   target_compile_options(g3d_engine PRIVATE /W3 /wd4204 /wd4221)

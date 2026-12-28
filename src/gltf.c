@@ -332,9 +332,18 @@ static cJSON *collision_primitive(writer *w, const g3d_mesh *mesh)
     return primitive;
 }
 
+static void use_extension(writer *w, const char *name, bool required)
+{
+    for (int i = 0; i < (required ? 2 : 1); i++) {
+        const char *key = i ? "extensionsRequired" : "extensionsUsed";
+        cJSON *list = cJSON_GetObjectItem(w->root, key);
+        cJSON_AddItemToArray(list ? list : cJSON_AddArrayToObject(w->root, key), cJSON_CreateString(name));
+    }
+}
+
 /* Letters, digits, dot, dash and underscore only, so names work as files on
    every system and need no escaping in a URI. */
-static void safe_file_name(const g3d_scene *scene, int image, char *out, size_t size)
+static void safe_file_name(const g3d_scene *scene, int image, bool ktx2, char *out, size_t size)
 {
     char stem[G3D_NAME_MAX];
     snprintf(stem, sizeof stem, "%s", scene->images[image]->name);
@@ -347,14 +356,14 @@ static void safe_file_name(const g3d_scene *scene, int image, char *out, size_t 
     char number[16] = "";
     if (changed)
         snprintf(number, sizeof number, "_%d", image);
-    snprintf(out, size, "%s%s.%s", stem, number, scene->images[image]->jpeg ? "jpg" : "png");
+    snprintf(out, size, "%s%s.%s", stem, number, ktx2 ? "ktx2" : scene->images[image]->jpeg ? "jpg" : "png");
 }
 
 static bool write_images(writer *w, const g3d_scene *scene, const g3d_export *options, const bool *used,
                          int *image_map, cJSON *report, cJSON *warnings)
 {
     cJSON *images = cJSON_CreateArray(), *listed = cJSON_AddArrayToObject(report, "textures");
-    double pixels = 0, bytes = 0;
+    double pixels = 0, bytes = 0, on_phone = 0;
     int count = 0;
     bool ok = true;
     for (int i = 0; ok && i < scene->image_count; i++) {
@@ -364,7 +373,19 @@ static bool write_images(writer *w, const g3d_scene *scene, const g3d_export *op
         uint8_t *data;
         size_t size;
         int width, height;
-        ok = g3d_image_encode(image, options->max_texture, &data, &size, &width, &height);
+        if (options->pack_textures) {
+            bool colors = false, normals = false, alpha;
+            for (int m = 0; m < scene->material_count; m++) {
+                const int *maps = scene->materials[m].maps;
+                colors = colors || maps[G3D_MAP_COLOR] == i || maps[G3D_MAP_EMISSIVE] == i;
+                normals = normals || maps[G3D_MAP_NORMAL] == i;
+            }
+            ok = g3d_image_encode_ktx2(image, options->max_texture, colors && !normals, normals, &data, &size, &width, &height, &alpha);
+            /* ASTC 4x4 or ETC2 with alpha take a byte per pixel, plain ETC2 half of that. */
+            on_phone += (double)width * height * (normals || (ok && alpha) ? 1 : 0.5);
+        } else {
+            ok = g3d_image_encode(image, options->max_texture, &data, &size, &width, &height);
+        }
         if (!ok)
             break;
         if (width != image->width || height != image->height)
@@ -378,7 +399,7 @@ static bool write_images(writer *w, const g3d_scene *scene, const g3d_export *op
         cJSON_AddItemToObject(entry, "size", float_array((float[2]){ (float)width, (float)height }, 2));
         if (options->textures) {
             char file[G3D_NAME_MAX + 32], uri[512], path[1024];
-            safe_file_name(scene, i, file, sizeof file);
+            safe_file_name(scene, i, options->pack_textures, file, sizeof file);
             snprintf(uri, sizeof uri, "%s/%s", options->textures, file);
             if (options->path) {
                 const char *slash = strrchr(options->path, '/'), *back = strrchr(options->path, '\\');
@@ -391,7 +412,7 @@ static bool write_images(writer *w, const g3d_scene *scene, const g3d_export *op
         } else {
             cJSON_AddNumberToObject(json, "bufferView", add_view(w, data, size, 0, 0));
         }
-        cJSON_AddStringToObject(json, "mimeType", image->jpeg ? "image/jpeg" : "image/png");
+        cJSON_AddStringToObject(json, "mimeType", options->pack_textures ? "image/ktx2" : image->jpeg ? "image/jpeg" : "image/png");
         image_map[i] = count++;
         pixels += (double)width * height;
         bytes += (double)size;
@@ -406,17 +427,23 @@ static bool write_images(writer *w, const g3d_scene *scene, const g3d_export *op
         for (int i = 0; i < count; i++) {
             cJSON *texture = cJSON_CreateObject();
             cJSON_AddNumberToObject(texture, "sampler", 0);
-            cJSON_AddNumberToObject(texture, "source", i);
+            cJSON *extensions = options->pack_textures ? cJSON_AddObjectToObject(texture, "extensions") : NULL;
+            cJSON_AddNumberToObject(extensions ? cJSON_AddObjectToObject(extensions, "KHR_texture_basisu") : texture, "source", i);
             cJSON_AddItemToArray(textures, texture);
         }
         cJSON_AddItemToObject(w->root, "images", images);
+        if (options->pack_textures)
+            use_extension(w, "KHR_texture_basisu", true);
     } else {
         cJSON_Delete(images);
     }
     cJSON_AddNumberToObject(report, "texture_bytes", bytes);
     /* With mipmaps. ASTC 6x6 stores 36 pixels in 16 bytes. */
     cJSON_AddNumberToObject(report, "texture_memory_kb_uncompressed", floor(pixels * 4 * 4 / 3 / 1024 + 0.5));
-    cJSON_AddNumberToObject(report, "texture_memory_kb_astc_6x6", floor(pixels * 16 / 36 * 4 / 3 / 1024 + 0.5));
+    if (options->pack_textures)
+        cJSON_AddNumberToObject(report, "texture_memory_kb_on_phones", floor(on_phone * 4 / 3 / 1024 + 0.5));
+    else
+        cJSON_AddNumberToObject(report, "texture_memory_kb_astc_6x6", floor(pixels * 16 / 36 * 4 / 3 / 1024 + 0.5));
     return ok;
 }
 
@@ -629,15 +656,6 @@ static void write_clips(writer *w, const g3d_scene *scene, const g3d_export *opt
     } else {
         cJSON_Delete(animations);
         cJSON_Delete(listed);
-    }
-}
-
-static void use_extension(writer *w, const char *name, bool required)
-{
-    for (int i = 0; i < (required ? 2 : 1); i++) {
-        const char *key = i ? "extensionsRequired" : "extensionsUsed";
-        cJSON *list = cJSON_GetObjectItem(w->root, key);
-        cJSON_AddItemToArray(list ? list : cJSON_AddArrayToObject(w->root, key), cJSON_CreateString(name));
     }
 }
 
@@ -886,13 +904,16 @@ static bool read_image(g3d_scene *scene, const cgltf_options *options, const cha
 
 static int image_index(const cgltf_data *data, const cgltf_texture_view *view, const int *images, cJSON *warnings)
 {
-    if (!view->texture || !view->texture->image)
+    if (!view->texture)
+        return -1;
+    const cgltf_image *image = view->texture->basisu_image ? view->texture->basisu_image : view->texture->image;
+    if (!image)
         return -1;
     if (view->has_transform)
         warn(warnings, "a texture offset or scale (KHR_texture_transform) was ignored");
     if (view->texcoord)
         warn(warnings, "a texture uses a second UV set; the first one is used instead");
-    return images[view->texture->image - data->images];
+    return images[image - data->images];
 }
 
 static void read_material(g3d_scene *scene, const cgltf_data *data, const cgltf_material *source, const int *images,

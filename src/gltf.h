@@ -19,7 +19,7 @@ typedef struct {
     const bool *clips; /* which of the scene's clips to write, or NULL for none */
     const g3d_mesh *collisions;
     int collision_count;
-    bool pack_meshes;
+    bool pack_meshes, pack_textures;
     /* Name the collision the way Godot turns into a body, and put it in the
        main scene. Without any models, the collision is all there is. */
     bool godot;
