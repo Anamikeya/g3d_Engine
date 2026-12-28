@@ -2289,6 +2289,7 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
 
     enum { ONE_FILE, GODOT, SEPARATE };
     int layout = choice("one_file|godot|separate", string(c, "layout", "one_file"));
+    int compress = choice("none|meshes", string(c, "compress", "none"));
     bool versions = layout != GODOT;
     if (!versions && (get(c, "lods") || boolean(c, "impostor", false)))
         put_warning(result, "layout godot has only the nearest version; use layout separate to get the others");
@@ -2351,7 +2352,7 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
         g3d_export options = { .path = path, .name = string(c, "name", name), .textures = textures,
                                .max_texture = integer(c, "max_texture", 1024), .models = models,
                                .model_count = model_count, .collisions = collisions, .collision_count = collision_count,
-                               .root = root, .clips = clips, .godot = layout == GODOT };
+                               .root = root, .pack_meshes = compress == 1 || compress == 3, .clips = clips, .godot = layout == GODOT };
         cJSON_AddStringToObject(result, "file", file);
         cJSON *lods = cJSON_AddArrayToObject(result, "lods");
         for (int i = 0; i < model_count; i++) {
@@ -2381,6 +2382,19 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
         if (layout == SEPARATE)
             options.collision_count = 0;
         ok = g3d_gltf_write(scene, &options, result, warnings);
+        if (ok && compress) {
+            /* The same file in the plain form, to compare with. */
+            g3d_export plain = options;
+            plain.path = NULL;
+            plain.pack_meshes = false;
+            cJSON *measured = cJSON_CreateObject(), *before = cJSON_AddObjectToObject(result, "without_compression"), *ignored = cJSON_CreateArray();
+            ok = g3d_gltf_write(scene, &plain, measured, ignored);
+            static const char *const keys[] = { "file_bytes", "texture_bytes" };
+            for (int i = 0; i < 2; i++)
+                cJSON_AddItemToObject(before, keys[i], cJSON_DetachItemFromObject(measured, keys[i]));
+            cJSON_Delete(measured);
+            cJSON_Delete(ignored);
+        }
         cJSON *others = layout == SEPARATE ? cJSON_AddArrayToObject(result, "other_files") : NULL;
         for (int i = 1; others && ok && i <= model_count; i++) {
             /* The versions, and then the collision. */
@@ -2740,6 +2754,7 @@ P export_parameters[] = {
     { "textures", STRING, false, 0, 0, NULL, "Folder beside the file for textures shared between assets. Default: inside the file." },
     { "lods", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Distance versions, each with half the triangles. Default 2." },
     { "layout", CHOICE, false, 0, 0, "one_file|godot|separate", "one_file holds everything, with only the nearest version in its main scene. godot is for Godot 4: the collision becomes a physics body, and Godot makes its own distance versions, so none are written. separate writes them as extra files ending in _LOD1.glb and _collision.glb, for any other engine. Default one_file." },
+    { "compress", CHOICE, false, 0, 0, "none|meshes", "meshes takes about a third of the space for the shape, and half the memory. The engine must know EXT_meshopt_compression, as three.js and Babylon.js do. Default none." },
     { "clips", NAMES, false, 0, 0, NULL, "Clips to write. Default: all. With layout godot, repeating clips are marked so that Godot loops them." },
     { "impostor", BOOLEAN, false, 0, 0, NULL, "Add a last version of 8 triangles: two crossed pictures of the asset. For trees and buildings that are seen from afar. Default false." },
     { "impostor_size", INTEGER, false, 64, 2048, NULL, "Pixels of its image, which holds 4 sides; a power of two. Default 512." },

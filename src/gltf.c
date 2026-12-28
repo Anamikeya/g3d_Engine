@@ -29,6 +29,10 @@ typedef struct {
     cJSON *root, *views, *accessors;
     uint8_t *data;
     int size, capacity;
+    bool packed;     /* compress meshes */
+    int plain;       /* bytes that packed data takes when unpacked */
+    float unit;      /* metres of a packed position's full range */
+    bool quantized;
 } writer;
 
 static int add_view(writer *w, const void *data, size_t size, int stride, int target)
@@ -48,6 +52,42 @@ static int add_view(writer *w, const void *data, size_t size, int stride, int ta
     cJSON_AddItemToArray(w->views, view);
     w->size = padded;
     return cJSON_GetArraySize(w->views) - 1;
+}
+
+/* Adds data that the reader unpacks into an imaginary second buffer. */
+static int add_packed_view(writer *w, const void *encoded, size_t size, int count, int stride, const char *mode, const char *filter,
+                           int target)
+{
+    int number = add_view(w, encoded, size, 0, 0);
+    cJSON *view = cJSON_GetArrayItem(w->views, number), *packed = cJSON_CreateObject();
+    cJSON_AddItemToObject(packed, "buffer", cJSON_DetachItemFromObject(view, "buffer"));
+    cJSON_AddItemToObject(packed, "byteOffset", cJSON_DetachItemFromObject(view, "byteOffset"));
+    cJSON_AddItemToObject(packed, "byteLength", cJSON_DetachItemFromObject(view, "byteLength"));
+    cJSON_AddNumberToObject(packed, "byteStride", stride);
+    cJSON_AddNumberToObject(packed, "count", count);
+    cJSON_AddStringToObject(packed, "mode", mode);
+    if (filter)
+        cJSON_AddStringToObject(packed, "filter", filter);
+    cJSON_AddNumberToObject(view, "buffer", 1);
+    cJSON_AddNumberToObject(view, "byteOffset", w->plain);
+    cJSON_AddNumberToObject(view, "byteLength", (double)count * stride);
+    if (target == 34962)
+        cJSON_AddNumberToObject(view, "byteStride", stride);
+    cJSON_AddNumberToObject(view, "target", target);
+    cJSON_AddItemToObject(cJSON_AddObjectToObject(view, "extensions"), "EXT_meshopt_compression", packed);
+    w->plain += (count * stride + 3) & ~3;
+    return number;
+}
+
+static int add_packed_vertices(writer *w, const void *data, int count, int stride, const char *filter)
+{
+    size_t bound = meshopt_encodeVertexBufferBound((size_t)count, (size_t)stride);
+    uint8_t *encoded = g3d_alloc(bound, 1);
+    /* Version 0, because the extension demands it. */
+    size_t size = meshopt_encodeVertexBufferLevel(encoded, bound, data, (size_t)count, (size_t)stride, 2, 0);
+    int view = add_packed_view(w, encoded, size, count, stride, "ATTRIBUTES", filter, 34962);
+    free(encoded);
+    return view;
 }
 
 static cJSON *add_accessor(writer *w, int view, size_t offset, int component, int count, const char *type)
@@ -83,7 +123,13 @@ static int add_indices(writer *w, const unsigned *indices, int count, int vertex
 {
     int view;
     bool small = vertex_count <= 65535;
-    if (small) {
+    if (w->packed) {
+        size_t bound = meshopt_encodeIndexBufferBound((size_t)count, (size_t)vertex_count);
+        uint8_t *encoded = g3d_alloc(bound, 1);
+        size_t size = meshopt_encodeIndexBuffer(encoded, bound, indices, (size_t)count);
+        view = add_packed_view(w, encoded, size, count, small ? 2 : 4, "TRIANGLES", NULL, 34963);
+        free(encoded);
+    } else if (small) {
         uint16_t *narrow = g3d_alloc((size_t)count, sizeof *narrow);
         for (int i = 0; i < count; i++)
             narrow[i] = (uint16_t)indices[i];
@@ -94,6 +140,107 @@ static int add_indices(writer *w, const unsigned *indices, int count, int vertex
     }
     add_accessor(w, view, 0, small ? 5123 : 5125, count, "SCALAR");
     return last_accessor(w);
+}
+
+static int16_t to_short(float v) { return (int16_t)(32767 * g3d_clamp(v, -1, 1) + (v < 0 ? -0.5f : 0.5f)); }
+
+/* Joint numbers and weights, as they are stored in the file. */
+static void skin_bytes(const g3d_vertex *v, const int *skin, uint8_t joints[4], uint8_t weights[4])
+{
+    for (int k = 0; k < 4; k++) {
+        joints[k] = v->skin.weight[k] ? (uint8_t)skin[v->skin.joint[k]] : 0;
+        weights[k] = k || v->skin.weight[0] ? v->skin.weight[k] : 255;
+    }
+}
+
+static uint8_t shade_byte(const g3d_vertex *v) { return (uint8_t)(255 * g3d_clamp(v->shade, 0, 1) + 0.5f); }
+
+/* A direction to the side for vertices without a tangent. */
+static void safe_tangent(const g3d_vertex *v, float t[4])
+{
+    g3d_vec3 unit = g3d_normalize(g3d_v3(v->tangent[0], v->tangent[1], v->tangent[2]));
+    if (g3d_dot(unit, unit) < 0.5f)
+        unit = g3d_normalize(g3d_cross(v->normal, fabsf(v->normal.y) < 0.9f ? g3d_v3(0, 1, 0) : g3d_v3(1, 0, 0)));
+    memcpy(t, &unit, sizeof unit);
+    t[3] = v->tangent[3] < 0 ? -1.0f : 1.0f;
+}
+
+/* The same vertices in half the memory: 16 bits for positions and UVs, 8 for
+   directions. Each kind of data gets its own piece, which packs better. */
+static void packed_attributes(writer *w, cJSON *attributes, const g3d_part *part, bool tangents, bool shaded, const int *skin)
+{
+    int count = part->vertex_count;
+    int16_t(*places)[4] = g3d_alloc((size_t)count, sizeof *places);
+    float(*wide)[4] = g3d_alloc((size_t)count, sizeof *wide);
+    uint8_t(*bytes)[4] = g3d_alloc((size_t)count, sizeof *bytes), (*weights)[4] = g3d_alloc((size_t)count, sizeof *weights);
+    int low[3] = { 32767, 32767, 32767 }, high[3] = { -32767, -32767, -32767 };
+    bool tiles = false;
+    for (int i = 0; i < count; i++) {
+        const g3d_vertex *v = &part->vertices[i];
+        for (int a = 0; a < 3; a++) {
+            places[i][a] = to_short(g3d_axis(v->position, a) / w->unit);
+            low[a] = places[i][a] < low[a] ? places[i][a] : low[a];
+            high[a] = places[i][a] > high[a] ? places[i][a] : high[a];
+        }
+        tiles = tiles || v->uv.x < 0 || v->uv.x > 1 || v->uv.y < 0 || v->uv.y > 1;
+        memcpy(wide[i], &v->normal, sizeof v->normal);
+    }
+    cJSON *position = add_accessor(w, add_packed_vertices(w, places, count, 8, NULL), 0, 5122, count, "VEC3");
+    cJSON_AddBoolToObject(position, "normalized", true);
+    cJSON_AddItemToObject(position, "min", cJSON_CreateIntArray(low, 3));
+    cJSON_AddItemToObject(position, "max", cJSON_CreateIntArray(high, 3));
+    cJSON_AddNumberToObject(attributes, "POSITION", last_accessor(w));
+
+    meshopt_encodeFilterOct(bytes, (size_t)count, 4, 8, &wide[0][0]);
+    cJSON_AddBoolToObject(add_accessor(w, add_packed_vertices(w, bytes, count, 4, "OCTAHEDRAL"), 0, 5120, count, "VEC3"), "normalized", true);
+    cJSON_AddNumberToObject(attributes, "NORMAL", last_accessor(w));
+
+    if (tiles) { /* 16 bits reach from 0 to 1 only */
+        float(*uvs)[2] = g3d_alloc((size_t)count, sizeof *uvs);
+        for (int i = 0; i < count; i++)
+            memcpy(uvs[i], &part->vertices[i].uv, sizeof uvs[i]);
+        meshopt_encodeFilterExp(uvs, (size_t)count, 8, 17, &uvs[0][0], meshopt_EncodeExpSeparate);
+        add_accessor(w, add_packed_vertices(w, uvs, count, 8, "EXPONENTIAL"), 0, 5126, count, "VEC2");
+        free(uvs);
+    } else {
+        uint16_t(*uvs)[2] = g3d_alloc((size_t)count, sizeof *uvs);
+        for (int i = 0; i < count; i++) {
+            uvs[i][0] = (uint16_t)(65535 * part->vertices[i].uv.x + 0.5f);
+            uvs[i][1] = (uint16_t)(65535 * part->vertices[i].uv.y + 0.5f);
+        }
+        cJSON_AddBoolToObject(add_accessor(w, add_packed_vertices(w, uvs, count, 4, NULL), 0, 5123, count, "VEC2"), "normalized", true);
+        free(uvs);
+    }
+    cJSON_AddNumberToObject(attributes, "TEXCOORD_0", last_accessor(w));
+
+    if (tangents) {
+        for (int i = 0; i < count; i++)
+            safe_tangent(&part->vertices[i], wide[i]);
+        meshopt_encodeFilterOct(bytes, (size_t)count, 4, 8, &wide[0][0]);
+        cJSON_AddBoolToObject(add_accessor(w, add_packed_vertices(w, bytes, count, 4, "OCTAHEDRAL"), 0, 5120, count, "VEC4"), "normalized", true);
+        cJSON_AddNumberToObject(attributes, "TANGENT", last_accessor(w));
+    }
+    if (shaded) {
+        for (int i = 0; i < count; i++) {
+            bytes[i][0] = bytes[i][1] = bytes[i][2] = shade_byte(&part->vertices[i]);
+            bytes[i][3] = 255;
+        }
+        cJSON_AddBoolToObject(add_accessor(w, add_packed_vertices(w, bytes, count, 4, NULL), 0, 5121, count, "VEC4"), "normalized", true);
+        cJSON_AddNumberToObject(attributes, "COLOR_0", last_accessor(w));
+    }
+    if (skin) {
+        for (int i = 0; i < count; i++)
+            skin_bytes(&part->vertices[i], skin, bytes[i], weights[i]);
+        add_accessor(w, add_packed_vertices(w, bytes, count, 4, NULL), 0, 5121, count, "VEC4");
+        cJSON_AddNumberToObject(attributes, "JOINTS_0", last_accessor(w));
+        cJSON_AddBoolToObject(add_accessor(w, add_packed_vertices(w, weights, count, 4, NULL), 0, 5121, count, "VEC4"), "normalized", true);
+        cJSON_AddNumberToObject(attributes, "WEIGHTS_0", last_accessor(w));
+    }
+    w->quantized = true;
+    free(places);
+    free(wide);
+    free(bytes);
+    free(weights);
 }
 
 /* `skin` gives the number in the file for each joint, or is NULL. Vertices that
@@ -107,6 +254,13 @@ static cJSON *part_primitive(writer *w, const g3d_part *part, const int *materia
         tangents = tangents || part->vertices[i].tangent[3] != 0;
         shaded = shaded || part->vertices[i].shade < 1;
     }
+    if (w->packed) {
+        packed_attributes(w, attributes, part, tangents, shaded, skin);
+        cJSON_AddNumberToObject(primitive, "indices", add_indices(w, part->indices, part->index_count, part->vertex_count));
+        if (part->material >= 0)
+            cJSON_AddNumberToObject(primitive, "material", material_map[part->material]);
+        return primitive;
+    }
     size_t tangent_at = 32, color_at = tangents ? 48 : 32, skin_at = color_at + (shaded ? 4 : 0);
     size_t stride = skin_at + (skinned ? 8 : 0);
     uint8_t *packed = g3d_alloc((size_t)part->vertex_count, stride);
@@ -115,22 +269,17 @@ static cJSON *part_primitive(writer *w, const g3d_part *part, const int *materia
         uint8_t *out = packed + (size_t)i * stride;
         memcpy(out, v, 32);
         if (tangents) {
-            float t[4] = { v->tangent[0], v->tangent[1], v->tangent[2], v->tangent[3] < 0 ? -1.0f : 1.0f };
-            g3d_vec3 unit = g3d_normalize(g3d_v3(t[0], t[1], t[2]));
-            if (g3d_dot(unit, unit) < 0.5f)
-                unit = g3d_normalize(g3d_cross(v->normal, fabsf(v->normal.y) < 0.9f ? g3d_v3(0, 1, 0) : g3d_v3(1, 0, 0)));
-            memcpy(t, &unit, sizeof unit);
+            float t[4];
+            safe_tangent(v, t);
             memcpy(out + tangent_at, t, sizeof t);
         }
         if (shaded) {
-            uint8_t shade = (uint8_t)(255 * g3d_clamp(v->shade, 0, 1) + 0.5f);
+            uint8_t shade = shade_byte(v);
             const uint8_t color[4] = { shade, shade, shade, 255 };
             memcpy(out + color_at, color, sizeof color);
         }
-        for (int k = 0; k < 4 && skinned; k++) {
-            out[skin_at + (size_t)k] = v->skin.weight[k] ? (uint8_t)skin[v->skin.joint[k]] : 0;
-            out[skin_at + 4 + (size_t)k] = k || v->skin.weight[0] ? v->skin.weight[k] : 255;
-        }
+        if (skinned)
+            skin_bytes(v, skin, out + skin_at, out + skin_at + 4);
     }
     int view = add_view(w, packed, (size_t)part->vertex_count * stride, (int)stride, 34962);
     free(packed);
@@ -205,7 +354,7 @@ static bool write_images(writer *w, const g3d_scene *scene, const g3d_export *op
                          int *image_map, cJSON *report, cJSON *warnings)
 {
     cJSON *images = cJSON_CreateArray(), *listed = cJSON_AddArrayToObject(report, "textures");
-    double pixels = 0;
+    double pixels = 0, bytes = 0;
     int count = 0;
     bool ok = true;
     for (int i = 0; ok && i < scene->image_count; i++) {
@@ -231,10 +380,12 @@ static bool write_images(writer *w, const g3d_scene *scene, const g3d_export *op
             char file[G3D_NAME_MAX + 32], uri[512], path[1024];
             safe_file_name(scene, i, file, sizeof file);
             snprintf(uri, sizeof uri, "%s/%s", options->textures, file);
-            const char *slash = strrchr(options->path, '/'), *back = strrchr(options->path, '\\');
-            slash = back > slash ? back : slash;
-            snprintf(path, sizeof path, "%.*s%s", slash ? (int)(slash + 1 - options->path) : 0, options->path, uri);
-            ok = g3d_write_file(path, data, size);
+            if (options->path) {
+                const char *slash = strrchr(options->path, '/'), *back = strrchr(options->path, '\\');
+                slash = back > slash ? back : slash;
+                snprintf(path, sizeof path, "%.*s%s", slash ? (int)(slash + 1 - options->path) : 0, options->path, uri);
+                ok = g3d_write_file(path, data, size);
+            }
             cJSON_AddStringToObject(json, "uri", uri);
             cJSON_AddStringToObject(entry, "file", uri);
         } else {
@@ -243,6 +394,7 @@ static bool write_images(writer *w, const g3d_scene *scene, const g3d_export *op
         cJSON_AddStringToObject(json, "mimeType", image->jpeg ? "image/jpeg" : "image/png");
         image_map[i] = count++;
         pixels += (double)width * height;
+        bytes += (double)size;
         free(data);
     }
     if (count) {
@@ -261,6 +413,7 @@ static bool write_images(writer *w, const g3d_scene *scene, const g3d_export *op
     } else {
         cJSON_Delete(images);
     }
+    cJSON_AddNumberToObject(report, "texture_bytes", bytes);
     /* With mipmaps. ASTC 6x6 stores 36 pixels in 16 bytes. */
     cJSON_AddNumberToObject(report, "texture_memory_kb_uncompressed", floor(pixels * 4 * 4 / 3 / 1024 + 0.5));
     cJSON_AddNumberToObject(report, "texture_memory_kb_astc_6x6", floor(pixels * 16 / 36 * 4 / 3 / 1024 + 0.5));
@@ -333,7 +486,8 @@ static int write_skeleton(writer *w, const g3d_scene *scene, int root, cJSON *no
         if (!g3d_joint_is_under(scene, j, root))
             continue;
         g3d_vec3 at = joint->at;
-        const float bind[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -at.x, -at.y, -at.z, 1 };
+        float s = w->packed ? w->unit : 1; /* packed positions are not in metres */
+        const float bind[16] = { s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, -at.x, -at.y, -at.z, 1 };
         memcpy(inverse[count], bind, sizeof bind);
         if (j != root) {
             at = g3d_sub(at, scene->joints[joint->parent].at);
@@ -478,6 +632,15 @@ static void write_clips(writer *w, const g3d_scene *scene, const g3d_export *opt
     }
 }
 
+static void use_extension(writer *w, const char *name, bool required)
+{
+    for (int i = 0; i < (required ? 2 : 1); i++) {
+        const char *key = i ? "extensionsRequired" : "extensionsUsed";
+        cJSON *list = cJSON_GetObjectItem(w->root, key);
+        cJSON_AddItemToArray(list ? list : cJSON_AddArrayToObject(w->root, key), cJSON_CreateString(name));
+    }
+}
+
 static cJSON *add_scene(cJSON *scenes, const char *name)
 {
     cJSON *scene = cJSON_CreateObject();
@@ -498,7 +661,7 @@ static bool save_glb(writer *w, const char *path, cJSON *report)
     memcpy(file + 20, json, length);
     memcpy(file + 20 + padded, chunk, sizeof chunk);
     memcpy(file + 28 + padded, w->data, (size_t)w->size);
-    bool ok = g3d_write_file(path, file, total);
+    bool ok = !path || g3d_write_file(path, file, total);
     cJSON_AddNumberToObject(report, "file_bytes", (double)total);
     free(file);
     cJSON_free(json);
@@ -507,7 +670,13 @@ static bool save_glb(writer *w, const char *path, cJSON *report)
 
 bool g3d_gltf_write(const g3d_scene *scene, const g3d_export *options, cJSON *report, cJSON *warnings)
 {
-    writer w = { cJSON_CreateObject(), NULL, NULL, NULL, 0, 0 };
+    writer w = { .root = cJSON_CreateObject(), .packed = options->pack_meshes, .unit = 1e-6f };
+    /* One scale for all versions, around the origin so that this stays put. */
+    for (int i = 0; i < options->model_count; i++) {
+        g3d_bounds b = g3d_model_bounds(&options->models[i]);
+        for (int a = 0; a < 3; a++)
+            w.unit = fmaxf(w.unit, fmaxf(fabsf(g3d_axis(b.min, a)), fabsf(g3d_axis(b.max, a))));
+    }
     w.views = cJSON_CreateArray();
     w.accessors = cJSON_CreateArray();
     cJSON *asset = cJSON_AddObjectToObject(w.root, "asset");
@@ -563,6 +732,8 @@ bool g3d_gltf_write(const g3d_scene *scene, const g3d_export *options, cJSON *re
             int node = add_node(nodes, meshes, name, primitives);
             if (skinned)
                 cJSON_AddNumberToObject(cJSON_GetArrayItem(nodes, node), "skin", 0);
+            else if (w.packed)
+                cJSON_AddItemToObject(cJSON_GetArrayItem(nodes, node), "scale", float_array((float[3]){ w.unit, w.unit, w.unit }, 3));
             if (!i)
                 cJSON_AddItemToArray(main_scene, cJSON_CreateNumber(node));
             if (all && (i || all != main_scene))
@@ -579,7 +750,7 @@ bool g3d_gltf_write(const g3d_scene *scene, const g3d_export *options, cJSON *re
             for (int i = 0; i < options->model_count - 1; i++)
                 cJSON_AddItemToArray(coverage, cJSON_CreateNumber(shares[i]));
             cJSON_AddItemToArray(coverage, cJSON_CreateNumber(0.01));
-            cJSON_AddItemToArray(cJSON_AddArrayToObject(w.root, "extensionsUsed"), cJSON_CreateString("MSFT_lod"));
+            use_extension(&w, "MSFT_lod", false);
         } else {
             cJSON_Delete(lods);
         }
@@ -606,7 +777,18 @@ bool g3d_gltf_write(const g3d_scene *scene, const g3d_export *options, cJSON *re
         free(number);
         cJSON *buffer = cJSON_CreateObject();
         cJSON_AddNumberToObject(buffer, "byteLength", w.size);
-        cJSON_AddItemToArray(cJSON_AddArrayToObject(w.root, "buffers"), buffer);
+        cJSON *buffers = cJSON_AddArrayToObject(w.root, "buffers");
+        cJSON_AddItemToArray(buffers, buffer);
+        if (w.plain) {
+            cJSON *imaginary = cJSON_CreateObject();
+            cJSON_AddNumberToObject(imaginary, "byteLength", w.plain);
+            cJSON *extension = cJSON_AddObjectToObject(cJSON_AddObjectToObject(imaginary, "extensions"), "EXT_meshopt_compression");
+            cJSON_AddBoolToObject(extension, "fallback", true);
+            cJSON_AddItemToArray(buffers, imaginary);
+            use_extension(&w, "EXT_meshopt_compression", true);
+        }
+        if (w.quantized)
+            use_extension(&w, "KHR_mesh_quantization", true);
     }
     cJSON_AddItemToObject(w.root, "bufferViews", w.views);
     cJSON_AddItemToObject(w.root, "accessors", w.accessors);
@@ -1182,6 +1364,29 @@ static bool read_scene(g3d_scene *scene, const cgltf_options *options, const cgl
     return ok && (cJSON_GetArraySize(objects) || g3d_fail("the file has no triangle meshes"));
 }
 
+/* Validation has checked sizes and strides. */
+static bool unpack_view(cgltf_buffer_view *view)
+{
+    const cgltf_meshopt_compression *c = &view->meshopt_compression;
+    if (!c->buffer->data || c->size > c->buffer->size || c->offset > c->buffer->size - c->size || c->stride == 0 || c->count > (512U << 20) / c->stride)
+        return false;
+    const uint8_t *source = (const uint8_t *)c->buffer->data + c->offset;
+    void *out = g3d_alloc(c->count + 1, c->stride);
+    view->data = out; /* freed with the rest of the file */
+    int failed = c->mode == cgltf_meshopt_compression_mode_attributes ? meshopt_decodeVertexBuffer(out, c->count, c->stride, source, c->size)
+                 : c->mode == cgltf_meshopt_compression_mode_triangles ? meshopt_decodeIndexBuffer(out, c->count, c->stride, source, c->size)
+                                                                       : meshopt_decodeIndexSequence(out, c->count, c->stride, source, c->size);
+    if (failed)
+        return false;
+    if (c->filter == cgltf_meshopt_compression_filter_octahedral)
+        meshopt_decodeFilterOct(out, c->count, c->stride);
+    else if (c->filter == cgltf_meshopt_compression_filter_quaternion)
+        meshopt_decodeFilterQuat(out, c->count, c->stride);
+    else if (c->filter == cgltf_meshopt_compression_filter_exponential)
+        meshopt_decodeFilterExp(out, c->count, c->stride);
+    return true;
+}
+
 bool g3d_gltf_read(g3d_scene *scene, const char *path, bool confined, cJSON *objects, cJSON *warnings)
 {
     uint8_t *file;
@@ -1212,8 +1417,8 @@ bool g3d_gltf_read(g3d_scene *scene, const char *path, bool confined, cJSON *obj
     }
     ok = ok && (cgltf_validate(data) == cgltf_result_success || g3d_fail("'%s' has damaged mesh data", path));
     for (size_t i = 0; ok && i < data->buffer_views_count; i++)
-        if (data->buffer_views[i].has_meshopt_compression)
-            ok = g3d_fail("'%s' uses mesh compression, which is not supported; export it without compression", path);
+        ok = !data->buffer_views[i].has_meshopt_compression || unpack_view(&data->buffer_views[i]) ||
+             g3d_fail("'%s' has damaged compressed data", path);
     ok = ok && read_scene(scene, &options, data, folder, objects, warnings);
     cgltf_free(data);
     free(folder);

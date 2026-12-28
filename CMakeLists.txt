@@ -14,9 +14,12 @@ add_library(third_party STATIC
   third_party/cjson/cJSON.c
   third_party/mikktspace/mikktspace.c
   third_party/meshoptimizer/allocator.cpp
+  third_party/meshoptimizer/indexcodec.cpp
   third_party/meshoptimizer/indexgenerator.cpp
   third_party/meshoptimizer/simplifier.cpp
   third_party/meshoptimizer/vcacheoptimizer.cpp
+  third_party/meshoptimizer/vertexcodec.cpp
+  third_party/meshoptimizer/vertexfilter.cpp
   third_party/meshoptimizer/vfetchoptimizer.cpp)
 target_include_directories(third_party SYSTEM PUBLIC
   third_party/cjson third_party/cgltf third_party/meshoptimizer third_party/mikktspace

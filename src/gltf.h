@@ -9,7 +9,7 @@
 #define G3D_MAX_LODS 4
 
 typedef struct {
-    const char *path;     /* of the .glb */
+    const char *path;     /* of the .glb; NULL only measures */
     const char *name;     /* of the asset */
     const char *textures; /* folder beside the file for shared textures, or NULL to embed */
     int max_texture;
@@ -19,6 +19,7 @@ typedef struct {
     const bool *clips; /* which of the scene's clips to write, or NULL for none */
     const g3d_mesh *collisions;
     int collision_count;
+    bool pack_meshes;
     /* Name the collision the way Godot turns into a body, and put it in the
        main scene. Without any models, the collision is all there is. */
     bool godot;
