@@ -394,6 +394,97 @@ static double image_difference(const g3d_image *a, const g3d_image *b)
     return sum / (double)count * 4 / 3;
 }
 
+static double boolean_volume(const char *first, const char *second, const char *type, int *triangles)
+{
+    g3d_session s = g3d_session_new("test_output", true);
+    char script[600];
+    snprintf(script, sizeof script, "[{\"op\":\"add\",\"name\":\"a\",%s},{\"op\":\"add\",\"name\":\"b\",%s},"
+             "{\"op\":\"boolean\",\"object\":\"a\",\"with\":\"b\",\"type\":\"%s\"}]", first, second, type);
+    expect_ok(&s, script);
+    double volume = -1;
+    if (s.scene.object_count == 1) {
+        const g3d_mesh *mesh = &s.scene.objects[0].mesh;
+        g3d_check check = g3d_mesh_check(mesh);
+        CHECK(!check.open_edges && !check.bad_edges && !check.degenerate_faces);
+        volume = check.volume;
+        *triangles = g3d_mesh_triangles(mesh);
+    }
+    g3d_session_free(&s);
+    return volume;
+}
+
+static void test_boolean(void)
+{
+    static const char cube[] = "\"shape\":\"box\"";
+    static const struct { const char *second; double shared; } cases[] = {
+        { "\"shape\":\"box\",\"at\":[0.5,0.5,0.5]", 0.125 },
+        { "\"shape\":\"box\",\"at\":[0.5,0,0]", 0.5 },                                /* four flush sides */
+        { "\"shape\":\"box\",\"size\":[0.5,0.5,0.5],\"at\":[0,0.25,0]", 0.125 },    /* flush lid */
+        { "\"shape\":\"box\",\"size\":[0.5,2,0.5]", 0.25 },                         /* a hole right through */
+        { "\"shape\":\"box\",\"size\":[0.5,0.5,0.5],\"at\":[0.25,0.25,0.25]", 0.125 }, /* sharing a corner */
+        { "\"shape\":\"box\",\"rotate\":[0,45,0]", 0.8284271 },                    /* flush but turned */
+        { "\"shape\":\"box\",\"size\":[0.5,0.5,0.5]", 0.125 },                      /* completely inside */
+    };
+    int triangles = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        double second = i < 2 || i == 5 ? 1 : i == 3 ? 0.5 : 0.125;
+        NEAR(boolean_volume(cube, cases[i].second, "subtract", &triangles), 1 - cases[i].shared, 1e-4);
+        NEAR(boolean_volume(cube, cases[i].second, "union", &triangles), 1 + second - cases[i].shared, 1e-4);
+        NEAR(boolean_volume(cube, cases[i].second, "intersect", &triangles), cases[i].shared, 1e-4);
+    }
+    /* Two boxes side by side leave no line where they meet. */
+    NEAR(boolean_volume(cube, "\"shape\":\"box\",\"at\":[1,0,0]", "union", &triangles), 2, 1e-5);
+    CHECK(triangles == 12);
+    /* Overlapping pieces, and a cutter with several pieces, are handled one by one. */
+    g3d_session s = g3d_session_new("test_output", true);
+    expect_ok(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"},{\"op\":\"array\",\"object\":\"a\",\"count\":3,\"move\":[0.5,0,0]},"
+        "{\"op\":\"boolean\",\"object\":\"a\",\"type\":\"union\"}]");
+    NEAR(g3d_mesh_volume(&s.scene.objects[0].mesh), 2, 1e-5);
+    CHECK(g3d_mesh_triangles(&s.scene.objects[0].mesh) == 12);
+    expect_ok(&s, "[{\"op\":\"clear\"},{\"op\":\"trim_sheet\",\"name\":\"t\",\"size\":64,\"strips\":[{\"name\":\"wall\",\"pattern\":\"bricks\"},{\"name\":\"iron\",\"pattern\":\"metal\"}]},"
+        "{\"op\":\"add\",\"name\":\"wall\",\"shape\":\"box\",\"size\":[4,2,0.2]},"
+        "{\"op\":\"assign\",\"material\":\"t\",\"strip\":\"wall\"},{\"op\":\"duplicate\",\"object\":\"wall\",\"name\":\"whole\"},"
+        "{\"op\":\"add\",\"name\":\"hole\",\"shape\":\"box\",\"size\":[0.5,0.5,1],\"at\":[-1,0.2,0]},"
+        "{\"op\":\"array\",\"object\":\"hole\",\"count\":2,\"move\":[2,0,0]},"
+        "{\"op\":\"boolean\",\"object\":\"wall\",\"type\":\"subtract\",\"with\":\"hole\",\"keep\":true}]");
+    CHECK(s.scene.object_count == 3);
+    if (s.scene.object_count == 3) {
+        g3d_mesh *wall = &s.scene.objects[0].mesh, *whole = &s.scene.objects[1].mesh;
+        NEAR(g3d_mesh_volume(wall), 1.5, 1e-5);
+        int walls = 0;
+        for (int f = 0; f < wall->face_count; f++) {
+            walls += wall->faces[f].selected;
+            CHECK(wall->faces[f].material == 0 && wall->faces[f].strip == 0);
+        }
+        CHECK(walls == 8);
+        /* The bricks around the holes stay where they were. */
+        g3d_mesh_update_uv(wall, s.scene.strips);
+        g3d_mesh_update_uv(whole, s.scene.strips);
+        for (int f = 0; f < wall->face_count; f++)
+            for (int i = 0; i < wall->faces[f].count && g3d_face_normal(wall, f).z > 0.9f; i++) {
+                const g3d_corner *a = &wall->corners[wall->faces[f].first + i];
+                for (int k = 0; k < whole->corner_count; k++)
+                    if (g3d_length(g3d_sub(wall->verts[a->vertex], whole->verts[whole->corners[k].vertex])) < 1e-5f) {
+                        int g = 0;
+                        while (k >= whole->faces[g].first + whole->faces[g].count)
+                            g++;
+                        if (g3d_face_normal(whole, g).z > 0.9f)
+                            NEAR(a->uv.y, whole->corners[k].uv.y, 1e-4);
+                    }
+            }
+    }
+    expect_error(&s, "[{\"op\":\"boolean\",\"object\":\"wall\",\"type\":\"subtract\"}]", "name the other objects");
+    expect_error(&s, "[{\"op\":\"boolean\",\"object\":\"hole\",\"type\":\"subtract\",\"with\":\"hole\"}]", "cannot include");
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"p\",\"shape\":\"plane\"},{\"op\":\"boolean\",\"object\":\"wall\",\"type\":\"subtract\",\"with\":\"p\"}]",
+                 "not a closed shape");
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"big\",\"shape\":\"box\",\"size\":[9,9,9]},{\"op\":\"boolean\",\"object\":\"wall\",\"type\":\"subtract\",\"with\":\"big\"}]",
+                 "nothing would be left");
+    /* Shapes that only touch along an edge cannot be joined into a solid. */
+    expect_error(&s, "[{\"op\":\"clear\"},{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"},{\"op\":\"add\",\"name\":\"b\",\"shape\":\"box\",\"at\":[1,1,0]},"
+        "{\"op\":\"boolean\",\"object\":\"a\",\"type\":\"union\",\"with\":\"b\"}]", "closed shape");
+    g3d_session_free(&s);
+}
+
 static void test_bake(void)
 {
     g3d_session s = g3d_session_new("test_output", true);
@@ -491,6 +582,7 @@ int main(void)
     test_commands();
     test_export();
     test_bake();
+    test_boolean();
     if (!failures)
         puts("all checks passed");
     return failures != 0;

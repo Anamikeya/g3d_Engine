@@ -1,6 +1,7 @@
 /* UV unwrapping. V grows downwards, as in glTF, so textures appear upright. */
 #include "mesh.h"
 
+#include <float.h>
 #include <stdlib.h>
 
 /* Projects along the side (0-5: +X -X +Y -Y +Z -Z) that a direction faces. */
@@ -165,18 +166,35 @@ static void unwrap_cylinder(g3d_mesh *mesh)
     }
 }
 
-/* Fits a face's height into its strip, and keeps pixels square along U. */
+/* Whether two faces were cut from one flat face and still lie in its plane. */
+static bool same_patch(const g3d_mesh *mesh, int f, int g)
+{
+    const g3d_face *a = &mesh->faces[f], *b = &mesh->faces[g];
+    if (f == g)
+        return true;
+    if (!a->patch || a->patch != b->patch || a->strip != b->strip)
+        return false;
+    g3d_vec3 normal = g3d_face_normal(mesh, f), p = mesh->verts[mesh->corners[a->first].vertex];
+    g3d_vec3 apart = g3d_sub(mesh->verts[mesh->corners[b->first].vertex], p);
+    return g3d_dot(normal, g3d_face_normal(mesh, g)) > 0.9999f &&
+           fabsf(g3d_dot(apart, normal)) <= 1e-3f * g3d_length(apart) + 1e-6f;
+}
+
+/* Fits the height of a face, or of all faces of its patch, into its strip, and
+   keeps pixels square along U. */
 static void fit_strip(g3d_mesh *mesh, int f, g3d_vec3 along, const g3d_strip *strip)
 {
     g3d_corner *corners = mesh->corners + mesh->faces[f].first;
     int count = mesh->faces[f].count;
     g3d_vec3 across = g3d_cross(g3d_face_normal(mesh, f), along);
-    float low = 0, high = 0, height = strip->bottom - strip->top;
-    for (int i = 0; i < count; i++) {
-        float a = g3d_dot(mesh->verts[corners[i].vertex], across);
-        low = i ? fminf(low, a) : a;
-        high = i ? fmaxf(high, a) : a;
-    }
+    float low = FLT_MAX, high = -FLT_MAX, height = strip->bottom - strip->top;
+    bool cut = mesh->faces[f].patch != 0;
+    for (int g = cut ? 0 : f; g < (cut ? mesh->face_count : f + 1); g++)
+        for (int i = 0; i < mesh->faces[g].count && same_patch(mesh, f, g); i++) {
+            float a = g3d_dot(mesh->verts[mesh->corners[mesh->faces[g].first + i].vertex], across);
+            low = fminf(low, a);
+            high = fmaxf(high, a);
+        }
     float scale = height / fmaxf(high - low, 1e-6f), spare = 0;
     if (scale > strip->density) {
         /* Too small to need the whole strip: show its middle at normal size. */
@@ -189,19 +207,25 @@ static void fit_strip(g3d_mesh *mesh, int f, g3d_vec3 along, const g3d_strip *st
     }
 }
 
-static g3d_vec3 strip_direction(const g3d_mesh *mesh, int f)
+static g3d_vec3 strip_direction(const g3d_mesh *mesh, const g3d_edges *edges, int f)
 {
     const g3d_face *face = &mesh->faces[f];
     g3d_vec3 normal = g3d_face_normal(mesh, f), best = { 0, 0, 0 };
     best = g3d_sub(face->along, g3d_mul(normal, g3d_dot(face->along, normal)));
     if (g3d_length(best) < 0.1f) {
         best = g3d_v3(0, 0, 0);
-        for (int i = 0; i < face->count; i++) {
-            g3d_vec3 edge = g3d_sub(mesh->verts[mesh->corners[face->first + (i + 1) % face->count].vertex],
-                                    mesh->verts[mesh->corners[face->first + i].vertex]);
-            if (g3d_length(edge) > g3d_length(best) * 1.001f)
-                best = edge;
-        }
+        for (int g = face->patch ? 0 : f; g < (face->patch ? mesh->face_count : f + 1); g++)
+            for (int i = 0; i < mesh->faces[g].count && same_patch(mesh, f, g); i++) {
+                int a = mesh->corners[mesh->faces[g].first + i].vertex;
+                int b = mesh->corners[mesh->faces[g].first + (i + 1) % mesh->faces[g].count].vertex;
+                g3d_vec3 edge = g3d_sub(mesh->verts[b], mesh->verts[a]);
+                if (g3d_length(edge) <= g3d_length(best) * 1.001f)
+                    continue;
+                /* Lines inside a patch only divide it up. */
+                int twin = face->patch ? g3d_edges_find(edges, mesh, b, a) : -1;
+                if (twin < 0 || !same_patch(mesh, f, edges->corner_face[twin]))
+                    best = edge;
+            }
     }
     best = g3d_normalize(best);
     /* Keep the top of the strip at the top of the face. */
@@ -219,9 +243,16 @@ static void unwrap_strips(g3d_mesh *mesh, const g3d_strip *strips)
             continue;
         int depth = 0;
         done[seed] = true;
-        along[seed] = strip_direction(mesh, seed);
+        along[seed] = strip_direction(mesh, &edges, seed);
         fit_strip(mesh, seed, along[seed], &strips[mesh->faces[seed].strip]);
         stack[depth++] = seed;
+        for (int g = seed + 1; g < mesh->face_count && mesh->faces[seed].patch; g++)
+            if (!done[g] && same_patch(mesh, seed, g)) {
+                done[g] = true;
+                along[g] = along[seed];
+                fit_strip(mesh, g, along[g], &strips[mesh->faces[g].strip]);
+                stack[depth++] = g;
+            }
         while (depth) {
             /* Carry direction and position over to neighbours that continue
                the surface, so that the strip runs on without a break. */
@@ -240,7 +271,7 @@ static void unwrap_strips(g3d_mesh *mesh, const g3d_strip *strips)
                     continue;
                 along[g] = g3d_normalize(g3d_sub(along[f], g3d_mul(normal, g3d_dot(along[f], normal))));
                 /* A direction that was asked for wins over the neighbour's. */
-                g3d_vec3 own = strip_direction(mesh, g);
+                g3d_vec3 own = strip_direction(mesh, &edges, g);
                 if (g3d_length(mesh->faces[g].along) > 0 && fabsf(g3d_dot(own, along[g])) < 0.9f)
                     continue;
                 done[g] = true;
@@ -249,6 +280,15 @@ static void unwrap_strips(g3d_mesh *mesh, const g3d_strip *strips)
                 for (int k = 0; k < mesh->faces[g].count; k++)
                     mesh->corners[mesh->faces[g].first + k].uv.x += shift;
                 stack[depth++] = g;
+                for (int h = 0; h < mesh->face_count && mesh->faces[g].patch; h++)
+                    if (!done[h] && same_patch(mesh, g, h)) {
+                        done[h] = true;
+                        along[h] = along[g];
+                        fit_strip(mesh, h, along[h], &strips[face.strip]);
+                        for (int k = 0; k < mesh->faces[h].count; k++)
+                            mesh->corners[mesh->faces[h].first + k].uv.x += shift;
+                        stack[depth++] = h;
+                    }
             }
         }
     }

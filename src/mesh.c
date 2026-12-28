@@ -62,12 +62,16 @@ int g3d_mesh_face(g3d_mesh *mesh, const int *vertices, int count, const g3d_face
     face.first = first;
     face.count = used;
     face.selected = false;
+    face.patch = 0;
     mesh->faces[mesh->face_count] = face;
     return mesh->face_count++;
 }
 
 void g3d_mesh_append(g3d_mesh *mesh, const g3d_mesh *other)
 {
+    int highest = 0;
+    for (int f = 0; f < mesh->face_count; f++)
+        highest = mesh->faces[f].patch > highest ? mesh->faces[f].patch : highest;
     int vert_base = mesh->vert_count, corner_base = mesh->corner_count;
     G3D_RESERVE(mesh->verts, mesh->vert_capacity, vert_base + other->vert_count);
     G3D_RESERVE(mesh->corners, mesh->corner_capacity, corner_base + other->corner_count);
@@ -82,6 +86,7 @@ void g3d_mesh_append(g3d_mesh *mesh, const g3d_mesh *other)
     for (int i = 0; i < other->face_count; i++) {
         g3d_face face = other->faces[i];
         face.first += corner_base;
+        face.patch += face.patch ? highest : 0;
         mesh->faces[mesh->face_count++] = face;
     }
 }
@@ -236,46 +241,37 @@ g3d_vec3 *g3d_mesh_normals(const g3d_mesh *mesh)
     return normals;
 }
 
-static float cross2(g3d_vec2 a, g3d_vec2 b, g3d_vec2 c)
+static double cross2(const g3d_point2 *a, const g3d_point2 *b, const g3d_point2 *c)
 {
-    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    return (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
 }
 
-void g3d_face_triangulate(const g3d_mesh *mesh, int f, int *out)
+static bool same_point(const g3d_point2 *a, const g3d_point2 *b) { return a->x == b->x && a->y == b->y; }
+
+void g3d_polygon_triangulate(const g3d_point2 *points, int n, int *out)
 {
-    const g3d_face *face = &mesh->faces[f];
-    int n = face->count;
-    if (n == 3) {
-        out[0] = 0, out[1] = 1, out[2] = 2;
-        return;
-    }
-    /* Flatten along the largest component of the normal, keeping orientation. */
-    g3d_vec3 normal = g3d_face_area_normal(mesh, f);
-    float ax = fabsf(normal.x), ay = fabsf(normal.y), az = fabsf(normal.z);
-    g3d_vec2 *points = g3d_alloc((size_t)n, sizeof *points);
     int *ring = g3d_alloc((size_t)n, sizeof *ring);
-    for (int i = 0; i < n; i++) {
-        g3d_vec3 p = corner_position(mesh, face->first + i);
-        points[i] = ax > ay && ax > az ? g3d_v2(normal.x > 0 ? p.y : -p.y, p.z)
-                  : ay > az            ? g3d_v2(normal.y > 0 ? p.z : -p.z, p.x)
-                                       : g3d_v2(normal.z > 0 ? p.x : -p.x, p.y);
+    for (int i = 0; i < n; i++)
         ring[i] = i;
-    }
     /* Clip the ear with the shortest cut, for well-shaped triangles. */
     int left = n;
     while (left > 3) {
         int best = -1;
-        float best_length = 0;
+        double best_length = 0;
         for (int i = 0; i < left; i++) {
-            g3d_vec2 a = points[ring[(i + left - 1) % left]], b = points[ring[i]], c = points[ring[(i + 1) % left]];
+            const g3d_point2 *a = &points[ring[(i + left - 1) % left]], *b = &points[ring[i]];
+            const g3d_point2 *c = &points[ring[(i + 1) % left]];
             if (cross2(a, b, c) <= 0)
                 continue;
-            float length = (c.x - a.x) * (c.x - a.x) + (c.y - a.y) * (c.y - a.y);
+            double length = (c->x - a->x) * (c->x - a->x) + (c->y - a->y) * (c->y - a->y);
             if (best >= 0 && length >= best_length)
                 continue;
             bool empty = true;
             for (int j = 2; j < left - 1 && empty; j++) {
-                g3d_vec2 p = points[ring[(i + j) % left]];
+                const g3d_point2 *p = &points[ring[(i + j) % left]];
+                /* An outline with a hole passes twice through some points. */
+                if (same_point(p, a) || same_point(p, b) || same_point(p, c))
+                    continue;
                 empty = !(cross2(a, b, p) >= 0 && cross2(b, c, p) >= 0 && cross2(c, a, p) >= 0);
             }
             if (empty) {
@@ -293,6 +289,29 @@ void g3d_face_triangulate(const g3d_mesh *mesh, int f, int *out)
     }
     memcpy(out, ring, 3 * sizeof *out);
     free(ring);
+}
+
+void g3d_face_triangulate(const g3d_mesh *mesh, int f, int *out)
+{
+    const g3d_face *face = &mesh->faces[f];
+    int n = face->count;
+    if (n == 3) {
+        out[0] = 0, out[1] = 1, out[2] = 2;
+        return;
+    }
+    /* Flatten along the largest component of the normal, keeping orientation. */
+    g3d_vec3 normal = g3d_face_area_normal(mesh, f);
+    float ax = fabsf(normal.x), ay = fabsf(normal.y), az = fabsf(normal.z);
+    g3d_point2 *points = g3d_alloc((size_t)n, sizeof *points);
+    for (int i = 0; i < n; i++) {
+        g3d_vec3 p = corner_position(mesh, face->first + i);
+        g3d_vec2 flat = ax > ay && ax > az ? g3d_v2(normal.x > 0 ? p.y : -p.y, p.z)
+                      : ay > az            ? g3d_v2(normal.y > 0 ? p.z : -p.z, p.x)
+                                           : g3d_v2(normal.z > 0 ? p.x : -p.x, p.y);
+        points[i].x = flat.x;
+        points[i].y = flat.y;
+    }
+    g3d_polygon_triangulate(points, n, out);
     free(points);
 }
 

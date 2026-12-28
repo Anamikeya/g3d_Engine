@@ -1,0 +1,48 @@
+[
+  {"op": "trim_sheet", "name": "village", "size": 1024, "covers": 2.5, "strips": [
+    {"name": "wall", "pattern": "bricks", "height": 4, "color": "#a39682", "color2": "#5d5548", "roughness": 0.85, "repeat": 6, "bump": 0.8, "seed": 5},
+    {"name": "stone", "pattern": "rough", "height": 1.5, "color": "#b9ae9a", "color2": "#7d7363", "roughness": 0.8, "bump": 0.5, "seed": 2},
+    {"name": "wood", "pattern": "planks", "height": 2, "color": "#6b4528", "color2": "#23160c", "roughness": 0.7, "repeat": 3, "bump": 0.8, "seed": 9}
+  ]},
+
+  {"op": "add", "name": "house", "shape": "box", "size": [5, 3.2, 3.4], "at": [0, 1.6, 0]},
+  {"op": "assign", "object": "house", "material": "village", "strip": "wall"},
+  {"op": "add", "name": "room", "shape": "box", "size": [4.4, 2.8, 2.8], "at": [0, 1.6, 0]},
+  {"op": "assign", "object": "room", "material": "village", "strip": "stone"},
+  {"op": "boolean", "object": "house", "type": "subtract", "with": "room"},
+
+  {"op": "add", "name": "frame", "shape": "prism", "depth": 3.7, "at": [0, 0, 0],
+   "points": [[-1.05, -0.2], [1.05, -0.2], [1.05, 1.5], [0.97, 1.9], [0.74, 2.24], [0.4, 2.47], [0, 2.55], [-0.4, 2.47], [-0.74, 2.24], [-0.97, 1.9], [-1.05, 1.5]]},
+  {"op": "assign", "object": "frame", "material": "village", "strip": "stone"},
+  {"op": "boolean", "object": "house", "type": "union", "with": "frame"},
+  {"op": "add", "name": "ground", "shape": "box", "size": [8, 1, 8], "at": [0, -0.5, 0]},
+  {"op": "boolean", "object": "house", "type": "subtract", "with": "ground"},
+
+  {"op": "add", "name": "passage", "shape": "prism", "depth": 5, "at": [0, 0, 0],
+   "points": [[-0.8, -0.5], [0.8, -0.5], [0.8, 1.5], [0.74, 1.8], [0.57, 2.07], [0.31, 2.24], [0, 2.3], [-0.31, 2.24], [-0.57, 2.07], [-0.74, 1.8], [-0.8, 1.5]]},
+  {"op": "add", "name": "window", "shape": "box", "size": [0.55, 0.85, 5], "at": [-1.7, 1.75, 0]},
+  {"op": "array", "object": "window", "count": 2, "move": [3.4, 0, 0]},
+  {"op": "add", "name": "side_window", "shape": "cylinder", "radius": 0.38, "height": 7, "segments": 12, "rotate": [0, 0, 90], "at": [0, 1.8, 0]},
+  {"op": "boolean", "object": "house", "type": "subtract", "with": ["passage", "window", "side_window"]},
+  {"op": "assign", "object": "house", "select": "last", "material": "village", "strip": "stone"},
+  {"op": "shade", "object": "house", "angle": 35},
+
+  {"op": "add", "name": "roof", "shape": "prism", "depth": 5.6, "rotate": [0, 90, 0], "at": [0, 3.2, 0],
+   "points": [[-2.05, -0.12], [0, 1.68], [2.05, -0.12], [2.05, 0.08], [0, 1.9], [-2.05, 0.08]]},
+  {"op": "add", "name": "gable", "shape": "prism", "depth": 4.9, "rotate": [0, 90, 0], "at": [0, 3.2, 0],
+   "points": [[-1.68, 0], [1.68, 0], [0, 1.6]]},
+  {"op": "assign", "object": ["roof", "gable"], "material": "village", "strip": "wood", "along": "x"},
+  {"op": "add", "name": "sill", "shape": "box", "size": [0.8, 0.1, 0.2], "at": [-1.7, 1.28, 1.76]},
+  {"op": "bevel", "object": "sill", "amount": 0.02},
+  {"op": "array", "object": "sill", "count": 2, "move": [3.4, 0, 0]},
+  {"op": "array", "object": "sill", "count": 2, "rotate": [0, 180, 0]},
+  {"op": "assign", "object": "sill", "material": "village", "strip": "stone"},
+
+  {"op": "shadow", "reach": 0.8, "strength": 0.8},
+  {"op": "render", "file": "gatehouse.png", "size": 1024, "azimuth": 32, "elevation": 14},
+  {"op": "render", "file": "gatehouse_views.png", "size": 480, "view": ["front", "right", "iso_back", "bottom"]},
+  {"op": "render", "file": "gatehouse_far.png", "size": 1024, "azimuth": 32, "elevation": 14, "lod": 2},
+  {"op": "render", "file": "gatehouse_wires.png", "size": 1024, "azimuth": 32, "elevation": 14, "mode": "wireframe"},
+  {"op": "inspect"},
+  {"op": "export", "file": "gatehouse.glb", "pivot": "base"}
+]

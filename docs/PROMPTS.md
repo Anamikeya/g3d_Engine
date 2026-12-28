@@ -5,7 +5,7 @@ repository so that it reads [AGENTS.md](../AGENTS.md). Check the "Done when"
 line before moving on. Prompts 1 to 7 make the first usable version. 8 to 15 add
 the remaining realism, animation and compression.
 
-**Status:** 1 to 9 are built. Continue with 10.
+**Status:** 1 to 10 are built. Continue with 11.
 
 Start every session with:
 
@@ -147,6 +147,8 @@ mask is not there yet.
 > triangle count stays low. If the result is not closed, fail and change nothing.
 
 **Done when:** tests show correct volumes, including when faces lie exactly on each other.
+
+*As built:* the `boolean` command.
 
 ### 11. Decals, foliage and far distance
 

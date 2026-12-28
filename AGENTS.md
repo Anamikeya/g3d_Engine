@@ -149,6 +149,7 @@ Dependencies point downwards only. `src/` is C11, in this order:
 | `texture.c` | Loading, resizing, generating and encoding images |
 | `uv.c` | UV unwrapping and fitting faces to trim sheet strips |
 | `edit.c` | Extrude, inset, bevel, subdivide, mirror, deform |
+| `boolean.c` | Cutting and joining closed meshes |
 | `shapes.c` | Starting shapes |
 | `mesh.c` | Polygon mesh, edge lookup, normals, triangulation, checks |
 | `core.c` | Vectors, memory, errors, files |
@@ -168,8 +169,13 @@ LODs are made from the bare shape, and materials and UVs are then put back on it
 Imported models with painted textures are the exception: their finished triangles
 are simplified, because their UV seams cannot be worked out again.
 
+Faces cut from one flat face share a `patch` number, so a trim sheet strip runs on
+around windows and holes instead of starting again on every piece.
+
 ## Known limits
 
+- `boolean` refuses results that are not closed, such as shapes that touch only
+  along an edge. Its error says to move one slightly.
 - Extruding two face groups that touch at a single point leaves an edge shared by
   four faces. The result reports it as `bad_edges`.
 - `bake` freezes the UVs. Later edits that add faces leave the new ones without

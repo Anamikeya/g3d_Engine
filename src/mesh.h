@@ -14,6 +14,7 @@ typedef struct {
     int material;     /* index in the scene, or -1 */
     int strip;        /* trim sheet strip in the scene, or -1 */
     g3d_vec3 along;   /* how a strip runs; zero follows the longest edge */
+    int patch;        /* faces cut from one flat face share a number, so that strips run on; or 0 */
     bool selected;    /* what the last edit produced; the "last" selector */
 } g3d_face;
 
@@ -74,6 +75,10 @@ g3d_bounds g3d_mesh_bounds(const g3d_mesh *mesh);
 double g3d_mesh_volume(const g3d_mesh *mesh);
 /* One normal per corner, respecting smooth_angle. The caller frees it. */
 g3d_vec3 *g3d_mesh_normals(const g3d_mesh *mesh);
+typedef struct { double x, y; } g3d_point2;
+/* Splits a counter-clockwise outline into count - 2 triangles. It may touch
+   itself, as an outline that runs into a hole and back does. */
+void g3d_polygon_triangulate(const g3d_point2 *points, int count, int *out);
 /* Writes 3 * (count - 2) corner offsets. */
 void g3d_face_triangulate(const g3d_mesh *mesh, int face, int *out);
 int g3d_mesh_triangles(const g3d_mesh *mesh);
@@ -117,6 +122,12 @@ void g3d_mirror(g3d_mesh *mesh, int axis, float offset);
 void g3d_taper(g3d_mesh *mesh, int axis, float factor);
 void g3d_twist(g3d_mesh *mesh, int axis, float degrees);
 void g3d_roughen(g3d_mesh *mesh, float amount, float size, int seed);
+
+typedef enum { G3D_SUBTRACT, G3D_UNION, G3D_INTERSECT } g3d_boolean_type;
+/* Cuts or joins closed meshes. The result replaces `a`, with the faces that
+   came from `b` selected. On failure nothing changes. For a union, `b` may be
+   NULL, to join the overlapping pieces of `a` itself. */
+bool g3d_boolean(g3d_mesh *a, const g3d_mesh *b, g3d_boolean_type type);
 
 /* Recomputes UVs if an edit made them out of date. */
 void g3d_mesh_update_uv(g3d_mesh *mesh, const g3d_strip *strips);

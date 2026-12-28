@@ -15,10 +15,15 @@ Baking moves detail into textures. Left: 156 triangles without textures. Middle:
 detailed model of 4,976 triangles. Right: the 156 triangles again, with the detail, shadows,
 worn edges and dirt baked on ([examples/ammo_box.json](examples/ammo_box.json)).
 
+![A gatehouse with a passage and windows cut out](docs/images/gatehouse.png)
+
+The passage and windows are cut out of solid walls, and the bricks run on around them.
+It is 724 triangles and one material ([examples/gatehouse.json](examples/gatehouse.json)).
+
 ## What works now
 
 - **Modelling:** boxes, round shapes, lathe, tube, outlines with depth and custom
-  meshes; extrude, inset, bevel, subdivide, mirror, repeat, taper, twist and roughen.
+  meshes; cutting, joining and overlapping shapes; extrude, inset, bevel, subdivide, mirror, repeat, taper, twist and roughen.
 - **Materials:** generated wood, brick, stone and metal, each with matching color,
   normal, roughness and occlusion maps; your own PNG and JPEG files.
 - **Trim sheets:** one material and one set of images for a whole kit of assets.
@@ -30,8 +35,7 @@ worn edges and dirt baked on ([examples/ammo_box.json](examples/ammo_box.json)).
 - **Export:** GLB with LODs, a collision shape, and a report against mobile limits.
 - **Import:** GLB and glTF models, without their skeleton and animation.
 
-Not there yet: cutting shapes out of each other, decals, leaf
-cards, skeletons, animation and texture compression. [docs/PROMPTS.md](docs/PROMPTS.md)
+Not there yet: decals, leaf cards, skeletons, animation and texture compression. [docs/PROMPTS.md](docs/PROMPTS.md)
 has the plan and a prompt for each.
 
 ## Build

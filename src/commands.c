@@ -737,6 +737,61 @@ static bool run_join(g3d_session *session, const cJSON *c, cJSON *result)
     return true;
 }
 
+static bool run_boolean(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_scene *scene = &session->scene;
+    g3d_object *object = target(session, c);
+    if (!object)
+        return false;
+    int index = (int)(object - scene->objects);
+    g3d_boolean_type type = (g3d_boolean_type)choice("subtract|union|intersect", string(c, "type", "subtract"));
+    bool *use = NULL;
+    if (get(c, "with") && !find_objects(session, get(c, "with"), &use))
+        return false;
+    if (!use && type != G3D_UNION)
+        return g3d_fail("name the other objects in 'with'");
+    if (use && use[index]) {
+        free(use);
+        return g3d_fail("'with' cannot include the object itself");
+    }
+    /* Bare cutters are common; their walls look like most of the object does. */
+    const g3d_mesh *mesh = &object->mesh;
+    int main_face = 0;
+    float largest = -1;
+    for (int f = 0; f < mesh->face_count; f++) {
+        float area = g3d_length(g3d_face_area_normal(mesh, f));
+        if (area > largest) {
+            largest = area;
+            main_face = f;
+        }
+    }
+    g3d_face like = mesh->face_count ? mesh->faces[main_face] : (g3d_face){ .material = -1, .strip = -1 };
+    g3d_mesh other = g3d_mesh_new();
+    for (int i = 0; use && i < scene->object_count; i++)
+        if (use[i])
+            g3d_mesh_append(&other, &scene->objects[i].mesh);
+    for (int f = 0; f < other.face_count; f++)
+        if (other.faces[f].material < 0) {
+            other.faces[f].material = like.material;
+            other.faces[f].strip = like.strip;
+        }
+    bool ok = g3d_boolean(&object->mesh, use ? &other : NULL, type);
+    g3d_mesh_free(&other);
+    if (ok && use && !boolean(c, "keep", false)) {
+        for (int i = scene->object_count - 1; i >= 0; i--)
+            if (use[i]) {
+                g3d_scene_remove_object(scene, i);
+                index -= i < index;
+            }
+    }
+    free(use);
+    if (!ok)
+        return false;
+    put_object(result, &scene->objects[index]);
+    put_number(result, "volume", g3d_mesh_volume(&scene->objects[index].mesh));
+    return true;
+}
+
 static bool run_delete(g3d_session *session, const cJSON *c, cJSON *result)
 {
     bool *use;
@@ -1678,6 +1733,11 @@ P assign_parameters[] = { OBJECTS, SELECT,
     { "material", STRING, true, 0, 0, NULL, "Name of the material." },
     { "strip", STRING, false, 0, 0, NULL, "Trim sheets: fits each face's height to this strip, repeating along its length. Neighbouring faces continue it." },
     { "along", CHOICE, false, 0, 0, "x|y|z", "Trim sheets: the way the strip runs. Default: each face's longest edge." }, END };
+P boolean_parameters[] = {
+    { "object", STRING, true, 0, 0, NULL, "The object that is changed. It must be closed." },
+    { "type", CHOICE, true, 0, 0, "subtract|union|intersect", "subtract cuts the others out. union joins them and removes what is hidden inside. intersect keeps only what they share." },
+    { "with", NAMES, false, 0, 0, NULL, "The other objects, which are used up. For union you can leave it out, to join the object's own overlapping pieces." },
+    { "keep", BOOLEAN, false, 0, 0, NULL, "Leave the other objects in the scene. Default false." }, END };
 P shadow_parameters[] = {
     { "strength", NUMBER, false, 0, 1, NULL, "0 turns them off. Default 0.7." },
     { "reach", NUMBER, false, 1e-3, 100, NULL, "How far apart surfaces can be and still darken each other, in metres. Default 0.3." }, END };
@@ -1748,6 +1808,7 @@ static const command commands[] = {
     { "surface", run_surface, CHANGES_SCENE, "Make a tiling material with matching color, normal and roughness images.", surface_parameters },
     { "trim_sheet", run_trim_sheet, CHANGES_SCENE, "Make one material from several surfaces, for a whole kit of assets to share.", trim_sheet_parameters },
     { "assign", run_assign, CHANGES_SCENE, "Give faces a material.", assign_parameters },
+    { "boolean", run_boolean, CHANGES_SCENE, "Cut windows and holes, or fuse shapes. Let cutters stick out of the surface. The new faces are selected, for 'assign' or 'bevel' with 'last'.", boolean_parameters },
     { "shadow", run_shadow, CHANGES_SCENE, "Soft shadows in corners, stored in the vertices of every object. Costs no texture, so it suits trim sheets.", shadow_parameters },
     { "bake", run_bake, CHANGES_SCENE, "Turn detail, shadows, wear and dirt into one set of textures. Do this last: later edits that add faces break it.", bake_parameters },
     { "uv", run_uv, CHANGES_SCENE, "Choose how textures wrap. Remembered and redone after later edits.", uv_parameters },

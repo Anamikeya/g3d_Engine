@@ -313,6 +313,24 @@ static g3d_model simplify_model(const g3d_model *model, const g3d_scene *scene, 
     return out;
 }
 
+/* Whether a point lies above or below a face. */
+static bool covers(const g3d_mesh *mesh, int f, g3d_vec3 normal, g3d_vec3 p)
+{
+    const g3d_corner *corners = mesh->corners + mesh->faces[f].first;
+    int count = mesh->faces[f].count;
+    float ax = fabsf(normal.x), ay = fabsf(normal.y), az = fabsf(normal.z);
+    int u = ax > ay && ax > az ? 1 : 0, v = az >= ax && az >= ay ? 1 : 2;
+    bool inside = false;
+    for (int i = 0, j = count - 1; i < count; j = i++) {
+        g3d_vec3 a = mesh->verts[corners[i].vertex], b = mesh->verts[corners[j].vertex];
+        float av = g3d_axis(a, v), bv = g3d_axis(b, v), pv = g3d_axis(p, v);
+        if ((av > pv) != (bv > pv) &&
+            g3d_axis(p, u) < (g3d_axis(b, u) - g3d_axis(a, u)) * (pv - av) / (bv - av) + g3d_axis(a, u))
+            inside = !inside;
+    }
+    return inside;
+}
+
 /* The face of `mesh` that best stands for a new triangle: near, and turned the
    same way. */
 static int source_face(const g3d_mesh *mesh, const g3d_vec3 *centers, const g3d_vec3 *normals, g3d_vec3 center,
@@ -322,6 +340,9 @@ static int source_face(const g3d_mesh *mesh, const g3d_vec3 *centers, const g3d_
     float best_score = FLT_MAX;
     for (int f = 0; f < mesh->face_count; f++) {
         g3d_vec3 offset = g3d_sub(center, centers[f]);
+        /* Large faces with cuts can lie right below a point far from their centre. */
+        if (covers(mesh, f, normals[f], center))
+            offset = g3d_mul(normals[f], g3d_dot(offset, normals[f]));
         float turn = 1 - g3d_dot(normals[f], normal);
         float score = g3d_dot(offset, offset) * (1 + 8 * turn * turn);
         if (turn < 1 && score < best_score) {
