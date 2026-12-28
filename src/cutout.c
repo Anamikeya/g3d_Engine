@@ -221,7 +221,8 @@ static void draw_area(drawing *d, const g3d_cutout *o)
                 bool inside = o->pattern == G3D_STRIPES || in_arrow(x, y);
                 float chips = 0.5f + 0.5f * layers(x, y, 14, o->seed);
                 float border = fminf(fminf(x, 1 - x), fminf(y, 1 - y)) * 8;
-                cover = inside && chips + 0.1f * g3d_clamp(border, 0, 1) > 0.25f + 0.5f * o->wear && border > 0.1f;
+                bool painted = inside && border > 0.1f && chips + 0.1f * g3d_clamp(border, 0, 1) > 0.25f + 0.5f * o->wear;
+                cover = painted ? 1.0f : 0.0f;
                 if (o->pattern == G3D_STRIPES)
                     mix = (x + y) * 4 - floorf((x + y) * 4) < 0.5f ? 0.0f : 1.0f;
             }
