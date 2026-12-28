@@ -107,6 +107,20 @@ static sample pattern_at(const g3d_surface *s, float u, float v, float aspect, f
         return out;
     }
 
+    if (s->pattern == G3D_BARK) {
+        /* Noise folded at its middle leaves long cracks that split and join. */
+        int along = (rows + 3) / 4;
+        float bend = u + 0.35f * (broad - 0.5f) / (float)wide;
+        float crack = 1 - fabsf(2 * layered_noise(bend, v, wide, along, seed + 20) - 1) * 3;
+        float cross = 1 - fabsf(2 * layered_noise(u, v, wide, rows, seed + 60) - 1) * 9;
+        crack = fmaxf(g3d_clamp(crack, 0, 1), 0.6f * g3d_clamp(cross, 0, 1));
+        float grain = layered_noise(u, v, wide * 8, rows * 2, seed + 40);
+        out.dirt = g3d_clamp(0.85f * crack + 0.5f * (grain - 0.35f), 0, 1);
+        out.height = g3d_clamp((1 - crack) * 0.75f + 0.35f * grain, 0, 1);
+        out.gloss = 0.5f * crack + 0.4f * (grain - 0.5f);
+        return out;
+    }
+
     bool bricks = s->pattern == G3D_BRICKS;
     int row = (int)(v * (float)rows);
     /* Bricks are twice as long as tall; boards run several times their width. */
@@ -269,6 +283,27 @@ static uint8_t *resize(const g3d_image *image, int width, int height)
     return out;
 }
 
+/* Shrinking makes thin leaves fade below the cut-off and vanish. Strengthening
+   what is left keeps the visible share as it was. */
+static void keep_coverage(const g3d_image *image, uint8_t *pixels, size_t count)
+{
+    size_t all = (size_t)image->width * (size_t)image->height, before = 0;
+    int histogram[256] = { 0 };
+    for (size_t i = 0; i < all; i++)
+        before += image->pixels[4 * i + 3] >= 128;
+    if (before == all)
+        return;
+    for (size_t i = 0; i < count; i++)
+        histogram[pixels[4 * i + 3]]++;
+    size_t wanted = (size_t)((double)before / (double)all * (double)count + 0.5), seen = 0;
+    int level = 255;
+    while (level > 16 && seen + (size_t)histogram[level] < wanted)
+        seen += (size_t)histogram[level--];
+    float scale = fmaxf(128.0f / (float)level, 1);
+    for (size_t i = 0; i < count; i++)
+        pixels[4 * i + 3] = (uint8_t)fminf((float)pixels[4 * i + 3] * scale, 255);
+}
+
 bool g3d_image_encode(const g3d_image *image, int limit, uint8_t **data, size_t *size, int *width, int *height)
 {
     *width = power_of_two(image->width, limit);
@@ -282,6 +317,8 @@ bool g3d_image_encode(const g3d_image *image, int limit, uint8_t **data, size_t 
     uint8_t *scaled = same_size ? NULL : resize(image, *width, *height);
     const uint8_t *pixels = scaled ? scaled : image->pixels;
     size_t count = (size_t)*width * (size_t)*height;
+    if (scaled)
+        keep_coverage(image, scaled, count);
     bool ok;
     if (image->jpeg) {
         byte_buffer buffer = { 0 };

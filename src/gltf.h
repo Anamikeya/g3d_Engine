@@ -13,7 +13,7 @@ typedef struct {
     const char *name;     /* of the asset */
     const char *textures; /* folder beside the file for shared textures, or NULL to embed */
     int max_texture;
-    const g3d_model *models; /* nearest first */
+    const g3d_model *models; /* nearest first, at most G3D_MAX_LODS + 2 */
     int model_count;
     const g3d_mesh *collisions;
     int collision_count;

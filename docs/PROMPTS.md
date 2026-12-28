@@ -5,7 +5,7 @@ repository so that it reads [AGENTS.md](../AGENTS.md). Check the "Done when"
 line before moving on. Prompts 1 to 7 make the first usable version. 8 to 15 add
 the remaining realism, animation and compression.
 
-**Status:** 1 to 10 are built. Continue with 11.
+**Status:** 1 to 11 are built. Continue with 12.
 
 Start every session with:
 
@@ -160,6 +160,9 @@ mask is not there yet.
 
 **Done when:** a tree with leaf cards and an impostor passes the export limits, and
 the report shows how much of each card is empty.
+
+*As built:* the `cutout`, `scatter` and `decal` commands, and `impostor` in `export` and
+`render`. Hair has no drawing of its own yet.
 
 ### 12. Skeleton
 

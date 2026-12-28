@@ -9,12 +9,24 @@
 
 typedef struct { int vertex; g3d_vec2 uv; } g3d_corner;
 
+/* Pieces with a fixed image, such as leaves and decals. Their UVs are never
+   worked out again. Plants also get normals that ignore how each piece is
+   turned, because evenly lit leaves look like one soft mass. */
+typedef enum {
+    G3D_CARD_NONE,
+    G3D_CARD_FLAT,
+    G3D_CARD_ROUND, /* normals point away from the middle of all round cards */
+    G3D_CARD_UP
+} g3d_card;
+
 typedef struct {
     int first, count; /* range in corners */
     int material;     /* index in the scene, or -1 */
     int strip;        /* trim sheet strip in the scene, or -1 */
     g3d_vec3 along;   /* how a strip runs; zero follows the longest edge */
-    int patch;        /* faces cut from one flat face share a number, so that strips run on; or 0 */
+    int patch;        /* faces cut from one flat face share a number, so that strips run on; for cards, a
+                         number per card; or 0 */
+    int card;         /* g3d_card */
     bool selected;    /* what the last edit produced; the "last" selector */
 } g3d_face;
 
@@ -73,6 +85,9 @@ g3d_vec3 g3d_face_normal(const g3d_mesh *mesh, int face);
 g3d_vec3 g3d_face_center(const g3d_mesh *mesh, int face);
 g3d_bounds g3d_mesh_bounds(const g3d_mesh *mesh);
 double g3d_mesh_volume(const g3d_mesh *mesh);
+bool g3d_mesh_has_cards(const g3d_mesh *mesh);
+/* The middle and half the size of the round cards; false without any. */
+bool g3d_mesh_crown(const g3d_mesh *mesh, g3d_vec3 *center, g3d_vec3 *half);
 /* One normal per corner, respecting smooth_angle. The caller frees it. */
 g3d_vec3 *g3d_mesh_normals(const g3d_mesh *mesh);
 typedef struct { double x, y; } g3d_point2;

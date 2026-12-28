@@ -30,6 +30,7 @@ typedef struct {
     g3d_alpha alpha;
     float alpha_cutoff;
     bool double_sided;
+    int cells; /* drawings along each side of a see-through image */
 } g3d_material;
 
 typedef struct {

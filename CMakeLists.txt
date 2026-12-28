@@ -30,7 +30,7 @@ else()
 endif()
 
 add_library(g3d_engine STATIC
-  src/core.c src/mesh.c src/shapes.c src/edit.c src/boolean.c src/uv.c src/texture.c src/scene.c
+  src/core.c src/mesh.c src/shapes.c src/edit.c src/boolean.c src/uv.c src/texture.c src/cutout.c src/cards.c src/scene.c
   src/model.c src/bake.c src/surface.c src/render.c src/gltf.c src/commands.c src/mcp.c)
 target_include_directories(g3d_engine PUBLIC src)
 target_link_libraries(g3d_engine PUBLIC third_party)

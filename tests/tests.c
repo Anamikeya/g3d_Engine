@@ -1,5 +1,6 @@
 /* Run with ctest. Prints each failed check and returns how many there were. */
 #include "commands.h"
+#include "bake.h"
 #include "gltf.h"
 #include "render.h"
 
@@ -485,6 +486,137 @@ static void test_boolean(void)
     g3d_session_free(&s);
 }
 
+static double visible_share(const uint8_t *pixels, int count)
+{
+    int seen = 0;
+    for (int i = 0; i < count; i++)
+        seen += pixels[4 * i + 3] >= 128;
+    return (double)seen / count;
+}
+
+static void test_cards(void)
+{
+    g3d_session s = g3d_session_new("test_output", true);
+    static const char *const patterns[] = { "leaves", "needles", "grass", "cracks", "stain", "stripes", "arrow" };
+    char text[600];
+    for (int i = 0; i < 7; i++) {
+        snprintf(text, sizeof text, "[{\"op\":\"cutout\",\"name\":\"%s\",\"pattern\":\"%s\",\"size\":128}]", patterns[i], patterns[i]);
+        expect_ok(&s, text);
+        const g3d_image *image = s.scene.images[s.scene.materials[i].maps[G3D_MAP_COLOR]];
+        double share = visible_share(image->pixels, 128 * 128);
+        CHECK(share > 0.01 && share < 0.9);
+    }
+    /* Leaves keep their size when the image is made smaller. */
+    const g3d_image *leaves = s.scene.images[s.scene.materials[0].maps[G3D_MAP_COLOR]];
+    uint8_t *data;
+    size_t size;
+    int width, height;
+    g3d_image *small = NULL;
+    CHECK(g3d_image_encode(leaves, 16, &data, &size, &width, &height) && width == 16);
+    CHECK(g3d_image_decode(data, size, "small", &small));
+    free(data);
+    if (small)
+        NEAR(visible_share(small->pixels, 256), visible_share(leaves->pixels, 128 * 128), 0.06);
+    g3d_image_release(small);
+
+    expect_ok(&s, "[{\"op\":\"material\",\"name\":\"bark\",\"color\":\"#5a4632\"},"
+        "{\"op\":\"add\",\"name\":\"trunk\",\"shape\":\"cylinder\",\"radius\":0.1,\"height\":2,\"at\":[0,1,0]},"
+        "{\"op\":\"assign\",\"object\":\"trunk\",\"material\":\"bark\"},"
+        "{\"op\":\"add\",\"name\":\"ball\",\"shape\":\"icosphere\",\"at\":[0,2.5,0],\"radius\":1},"
+        "{\"op\":\"scatter\",\"name\":\"crown\",\"object\":\"ball\",\"material\":\"leaves\",\"count\":40,\"size\":0.8}]");
+    CHECK(s.scene.object_count == 2);
+    g3d_mesh *crown = &s.scene.objects[1].mesh;
+    CHECK(crown->face_count == 80);
+    g3d_vec3 *normals = g3d_mesh_normals(crown);
+    for (int f = 0; f < crown->face_count; f++)
+        for (int i = 0; i < crown->faces[f].count; i++) {
+            int c = crown->faces[f].first + i;
+            g3d_vec2 uv = crown->corners[c].uv;
+            CHECK(uv.x >= 0 && uv.x <= 1 && uv.y >= 0 && uv.y <= 1);
+            CHECK(g3d_dot(normals[c], g3d_face_normal(crown, f)) > 0); /* no dark backs */
+        }
+    free(normals);
+
+    /* Joined to the trunk, the cards keep their UVs and the trunk stays solid. */
+    g3d_vec2 before = crown->corners[7].uv;
+    int first = s.scene.objects[0].mesh.corner_count;
+    expect_ok(&s, "[{\"op\":\"join\",\"object\":[\"trunk\",\"crown\"]},{\"op\":\"uv\",\"object\":\"trunk\",\"method\":\"box\",\"scale\":0.3}]");
+    g3d_mesh *tree = &s.scene.objects[0].mesh;
+    NEAR(tree->corners[first + 7].uv.x, before.x, 1e-6);
+    NEAR(tree->corners[first + 7].uv.y, before.y, 1e-6);
+    g3d_model nearest = g3d_model_new(&s.scene, NULL), less = g3d_model_reduced(&s.scene, NULL, g3d_model_triangles(&nearest) / 2, 1, NULL);
+    CHECK(less.part_count == 2);
+    CHECK(g3d_model_triangles(&less) < 0.65 * g3d_model_triangles(&nearest));
+    CHECK(g3d_model_triangles(&less) > 0.35 * g3d_model_triangles(&nearest));
+    g3d_model_free(&less);
+    g3d_model_free(&nearest);
+
+    /* The far-away picture is a last version, and stays out of the scene. */
+    int images = s.scene.image_count;
+    expect_ok(&s, "[{\"op\":\"export\",\"file\":\"tree.glb\",\"lods\":1,\"impostor\":true,\"impostor_size\":64},"
+                  "{\"op\":\"render\",\"size\":64,\"impostor\":true}]");
+    CHECK(s.scene.image_count == images);
+    cJSON *result = run(&s, "[{\"op\":\"export\",\"file\":\"tree.glb\",\"lods\":1,\"impostor\":true,\"impostor_size\":64}]");
+    const cJSON *entry = cJSON_GetArrayItem(cJSON_GetObjectItem(result, "results"), 0);
+    const cJSON *lods = cJSON_GetObjectItem(entry, "lods"), *see = cJSON_GetArrayItem(cJSON_GetObjectItem(entry, "see_through"), 0);
+    CHECK(cJSON_GetArraySize(lods) == 3);
+    CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(cJSON_GetArrayItem(lods, 2), "triangles")) == 8);
+    CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(see, "empty_share")) > 0.2);
+    CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(see, "empty_share")) < 0.7);
+    cJSON_Delete(result);
+
+    /* A picture of a solid block fills its frame and keeps its colour. */
+    expect_ok(&s, "[{\"op\":\"clear\"},{\"op\":\"material\",\"name\":\"red\",\"color\":\"#c03020\"},{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\",\"size\":[1,2,3]},"
+                  "{\"op\":\"assign\",\"material\":\"red\"}]");
+    g3d_model block = g3d_model_new(&s.scene, NULL), far = g3d_far_picture(&s.scene, &block, "far", 64);
+    g3d_bounds bounds = g3d_model_bounds(&far);
+    NEAR(bounds.max.y, 1, 1e-5);
+    NEAR(bounds.max.z, 1.5, 1e-5);
+    const g3d_image *picture = s.scene.images[s.scene.materials[1].maps[G3D_MAP_COLOR]];
+    const uint8_t *middle = picture->pixels + 4 * (16 * 64 + 16), *border = picture->pixels;
+    CHECK(abs(middle[0] - 0xc0) < 3 && abs(middle[1] - 0x30) < 3 && middle[3] == 255 && border[3] == 0);
+    g3d_model_free(&far);
+    g3d_model_free(&block);
+
+    /* A decal around a corner covers both sides, just above them. */
+    expect_ok(&s, "[{\"op\":\"clear\"},{\"op\":\"cutout\",\"name\":\"m\",\"pattern\":\"arrow\",\"size\":64},{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"},"
+        "{\"op\":\"decal\",\"name\":\"flat\",\"object\":\"a\",\"material\":\"m\",\"at\":[0.1,0,0.5],\"size\":[0.4,0.2],\"offset\":0.01},"
+        "{\"op\":\"decal\",\"name\":\"bent\",\"object\":\"a\",\"material\":\"m\",\"at\":[0.5,0,0.5],\"direction\":[1,0,1],\"size\":[0.4,0.2],\"offset\":0.01}]");
+    if (s.scene.object_count == 3) {
+        g3d_mesh *flat = &s.scene.objects[1].mesh, *bent = &s.scene.objects[2].mesh;
+        g3d_bounds b = g3d_mesh_bounds(flat);
+        NEAR(b.min.x, -0.1, 1e-5);
+        NEAR(b.max.x, 0.3, 1e-5);
+        NEAR(b.min.z, 0.51, 1e-5);
+        NEAR(b.max.y, 0.1, 1e-5);
+        double area = 0;
+        for (int f = 0; f < flat->face_count; f++) {
+            area += g3d_length(g3d_face_area_normal(flat, f)) / 2;
+            for (int i = 0; i < flat->faces[f].count; i++) {
+                const g3d_corner *c = &flat->corners[flat->faces[f].first + i];
+                NEAR(c->uv.x, (flat->verts[c->vertex].x + 0.1) / 0.4, 1e-4);
+                NEAR(c->uv.y, (0.1 - flat->verts[c->vertex].y) / 0.2, 1e-4);
+            }
+        }
+        NEAR(area, 0.08, 1e-5);
+        bool front = false, right = false;
+        for (int f = 0; f < bent->face_count; f++) {
+            front = front || g3d_face_normal(bent, f).z > 0.99f;
+            right = right || g3d_face_normal(bent, f).x > 0.99f;
+        }
+        CHECK(front && right);
+    }
+    expect_error(&s, "[{\"op\":\"decal\",\"name\":\"x\",\"object\":\"a\",\"material\":\"m\",\"at\":[5,5,5],\"size\":[1,1]}]", "does not reach");
+    expect_error(&s, "[{\"op\":\"decal\",\"name\":\"x\",\"object\":\"a\",\"material\":\"m\",\"at\":[0,0,0.5],\"size\":[1]}]", "size");
+    expect_error(&s, "[{\"op\":\"decal\",\"name\":\"x\",\"object\":\"a\",\"material\":\"no\",\"at\":[0,0,0.5],\"size\":[1,1]}]", "no material");
+    expect_error(&s, "[{\"op\":\"bake\",\"object\":\"flat\",\"name\":\"x\"}]", "leaves or decals");
+    expect_error(&s, "[{\"op\":\"boolean\",\"object\":\"a\",\"with\":\"flat\",\"type\":\"subtract\"}]", "leaves or decals");
+    expect_error(&s, "[{\"op\":\"material\",\"name\":\"p\"},{\"op\":\"scatter\",\"name\":\"x\",\"object\":\"a\",\"material\":\"p\",\"count\":2,\"size\":1}]", "see-through");
+    expect_error(&s, "[{\"op\":\"scatter\",\"name\":\"a\",\"object\":\"a\",\"material\":\"m\",\"count\":2,\"size\":1}]", "a");
+    expect_error(&s, "[{\"op\":\"export\",\"file\":\"x.glb\",\"impostor\":true,\"impostor_size\":100}]", "size");
+    g3d_session_free(&s);
+}
+
 static void test_bake(void)
 {
     g3d_session s = g3d_session_new("test_output", true);
@@ -583,6 +715,7 @@ int main(void)
     test_export();
     test_bake();
     test_boolean();
+    test_cards();
     if (!failures)
         puts("all checks passed");
     return failures != 0;

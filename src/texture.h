@@ -22,7 +22,8 @@ typedef enum {
     G3D_BRICKS,
     G3D_METAL,  /* fine scratches along U */
     G3D_CHECKER,
-    G3D_GRADIENT
+    G3D_GRADIENT,
+    G3D_BARK    /* ridges along V, because trunks stand up */
 } g3d_pattern;
 
 /* A generated surface. Colours are 0xRRGGBB. */

@@ -142,10 +142,12 @@ Dependencies point downwards only. `src/` is C11, in this order:
 | `commands.c` | Command table, checking input, running lists of commands, undo |
 | `gltf.c` | Reading and writing glTF |
 | `render.c` | Software renderer |
-| `bake.c` | Casting rays: baked textures, soft shadows, wear and dirt |
+| `bake.c` | Casting rays: baked textures, soft shadows, wear and dirt, far-away pictures |
 | `surface.c` | Reading a material and its normal map at a point |
 | `model.c` | Turning the scene into triangles; LODs; collision hull |
+| `cards.c` | Flat pieces: scattering leaves and grass, laying decals, thinning them for LODs |
 | `scene.c` | Objects, materials, images, trim sheet strips |
+| `cutout.c` | Drawing see-through images: plants, cracks, stains, markings |
 | `texture.c` | Loading, resizing, generating and encoding images |
 | `uv.c` | UV unwrapping and fitting faces to trim sheet strips |
 | `edit.c` | Extrude, inset, bevel, subdivide, mirror, deform |
@@ -172,6 +174,15 @@ are simplified, because their UV seams cannot be worked out again.
 Faces cut from one flat face share a `patch` number, so a trim sheet strip runs on
 around windows and holes instead of starting again on every piece.
 
+Leaves and decals are faces marked as a `card`. Their UVs are fixed, checks for holes
+skip them, and they cast no soft shadows. Leaves are lit as one soft mass, with a
+separate face for each side, so no material needs to be double-sided. For LODs, cards
+are thinned out and enlarged, while the solid shape is simplified.
+
+The far-away picture (`impostor`) is drawn at export from the nearest version, front,
+right, back and left, into one image. It is added to a copy of the scene, never to the
+scene itself.
+
 ## Known limits
 
 - `boolean` refuses results that are not closed, such as shapes that touch only
@@ -183,6 +194,11 @@ around windows and holes instead of starting again on every piece.
 - `bake` fills one object at a time. Detail of a neighbouring piece within
   `distance` can be picked up; use a smaller distance or bake the pieces apart.
 - Wear needs edges thicker than `edge`. Large rounded edges show little of it.
+- `boolean` and `bake` refuse objects with leaves or decals. Add those last, and do not
+  reshape the surface under a decal afterwards.
+- Card images have mipmaps made by the game engine. Turn on its option to keep alpha
+  coverage, or thin leaves fade in the distance.
+- The far-away picture is made for looking from the side, not from above.
 - Imported normals are replaced by ones worked out from a 60 degree angle.
 
 ### Libraries

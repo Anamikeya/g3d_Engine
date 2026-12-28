@@ -380,7 +380,7 @@ bool g3d_gltf_write(const g3d_scene *scene, const g3d_export *options, cJSON *re
             cJSON *lod = cJSON_AddObjectToObject(cJSON_AddObjectToObject(node, "extensions"), "MSFT_lod");
             cJSON_AddItemToObject(lod, "ids", lods);
             cJSON *coverage = cJSON_AddArrayToObject(cJSON_AddObjectToObject(node, "extras"), "MSFT_screencoverage");
-            static const double shares[G3D_MAX_LODS] = { 0.5, 0.2, 0.08, 0.03 };
+            static const double shares[G3D_MAX_LODS + 1] = { 0.5, 0.2, 0.08, 0.04, 0.02 };
             for (int i = 0; i < options->model_count - 1; i++)
                 cJSON_AddItemToArray(coverage, cJSON_CreateNumber(shares[i]));
             cJSON_AddItemToArray(coverage, cJSON_CreateNumber(0.01));

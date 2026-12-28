@@ -65,7 +65,7 @@ static void unwrap_smart(g3d_mesh *mesh)
     chart *charts = g3d_alloc((size_t)faces, sizeof *charts);
     for (int f = 0; f < faces; f++) {
         side[f] = side_of_direction(g3d_face_normal(mesh, f));
-        id[f] = mesh->faces[f].strip >= 0 ? -2 : -1;
+        id[f] = mesh->faces[f].strip >= 0 || mesh->faces[f].card ? -2 : -1;
     }
     float widest = 0, area = 0;
     for (int seed = 0; seed < faces; seed++) {
@@ -327,6 +327,8 @@ void g3d_mesh_update_uv(g3d_mesh *mesh, const g3d_strip *strips)
     if (mesh->uv_valid || !mesh->face_count)
         return;
     mesh->uv_valid = true;
+    bool cards = g3d_mesh_has_cards(mesh);
+    g3d_corner *fixed = cards ? g3d_copy(mesh->corners, (size_t)mesh->corner_count, sizeof *fixed) : NULL;
     switch (mesh->uv_method) {
     case G3D_UV_SMART: unwrap_smart(mesh); break;
     case G3D_UV_CYLINDER: unwrap_cylinder(mesh); break;
@@ -335,4 +337,8 @@ void g3d_mesh_update_uv(g3d_mesh *mesh, const g3d_strip *strips)
     case G3D_UV_IMPORTED: break;
     }
     unwrap_strips(mesh, strips);
+    for (int f = 0; cards && f < mesh->face_count; f++)
+        for (int i = 0; i < mesh->faces[f].count && mesh->faces[f].card; i++)
+            mesh->corners[mesh->faces[f].first + i].uv = fixed[mesh->faces[f].first + i].uv;
+    free(fixed);
 }

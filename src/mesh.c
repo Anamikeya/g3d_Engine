@@ -63,6 +63,7 @@ int g3d_mesh_face(g3d_mesh *mesh, const int *vertices, int count, const g3d_face
     face.count = used;
     face.selected = false;
     face.patch = 0;
+    face.card = G3D_CARD_NONE;
     mesh->faces[mesh->face_count] = face;
     return mesh->face_count++;
 }
@@ -232,6 +233,23 @@ g3d_vec3 *g3d_mesh_normals(const g3d_mesh *mesh)
         if (g3d_dot(normals[c], normals[c]) < 0.5f)
             normals[c] = g3d_dot(own, own) > 0.5f ? own : g3d_v3(0, 1, 0);
     }
+    g3d_vec3 center, half;
+    bool crown = g3d_mesh_crown(mesh, &center, &half);
+    for (int c = 0; c < mesh->corner_count; c++) {
+        int card = mesh->faces[owner[c]].card;
+        if (card == G3D_CARD_UP)
+            normals[c] = g3d_v3(0, 1, 0);
+        if (card == G3D_CARD_ROUND && crown) {
+            g3d_vec3 d = g3d_sub(corner_position(mesh, c), center);
+            d = g3d_normalize(g3d_v3(d.x / (half.x * half.x), d.y / (half.y * half.y), d.z / (half.z * half.z)));
+            /* Never turned away from the side it is seen from, or it would
+               catch the light like the rim of a glass. */
+            g3d_vec3 own = face_normals[owner[c]];
+            d = g3d_normalize(g3d_add(d, g3d_mul(own, 0.3f + fmaxf(0, 0.1f - g3d_dot(d, own)))));
+            if (g3d_dot(d, d) > 0.5f)
+                normals[c] = d;
+        }
+    }
     free(fill);
     free(list);
     free(start);
@@ -239,6 +257,32 @@ g3d_vec3 *g3d_mesh_normals(const g3d_mesh *mesh)
     free(weights);
     free(face_normals);
     return normals;
+}
+
+bool g3d_mesh_has_cards(const g3d_mesh *mesh)
+{
+    for (int f = 0; f < mesh->face_count; f++)
+        if (mesh->faces[f].card)
+            return true;
+    return false;
+}
+
+bool g3d_mesh_crown(const g3d_mesh *mesh, g3d_vec3 *center, g3d_vec3 *half)
+{
+    g3d_bounds b = g3d_bounds_empty();
+    bool any = false;
+    for (int f = 0; f < mesh->face_count; f++)
+        for (int i = 0; i < mesh->faces[f].count && mesh->faces[f].card == G3D_CARD_ROUND; i++) {
+            g3d_bounds_add(&b, corner_position(mesh, mesh->faces[f].first + i));
+            any = true;
+        }
+    if (!any)
+        return false;
+    g3d_vec3 size = g3d_sub(b.max, b.min);
+    float least = fmaxf(0.05f * g3d_length(size), 1e-6f);
+    *center = g3d_mul(g3d_add(b.min, b.max), 0.5f);
+    *half = g3d_v3(fmaxf(size.x, least) / 2, fmaxf(size.y, least) / 2, fmaxf(size.z, least) / 2);
+    return true;
 }
 
 static double cross2(const g3d_point2 *a, const g3d_point2 *b, const g3d_point2 *c)

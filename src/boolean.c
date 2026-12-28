@@ -1385,6 +1385,8 @@ static bool apply(g3d_mesh *a, const g3d_mesh *b, g3d_boolean_type type)
 
 static bool usable(const g3d_mesh *mesh, const char *which)
 {
+    if (g3d_mesh_has_cards(mesh))
+        return g3d_fail("the %s has leaves or decals on it; cut the solid shape first, and add those afterwards", which);
     g3d_check check = g3d_mesh_check(mesh);
     if (check.open_edges || check.bad_edges)
         return g3d_fail("the %s is not a closed shape; 'inspect' lists what is wrong with it", which);

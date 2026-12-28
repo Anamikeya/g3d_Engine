@@ -97,12 +97,15 @@ static void build_node(ray_tree *tree, int index, int first, int count, int dept
     build_node(tree, children + 1, first + half, count - half, depth + 1, cost);
 }
 
-static ray_tree tree_new(const g3d_model *model)
+/* Leaves and decals let light through, so they can be left out. */
+static ray_tree tree_new(const g3d_model *model, const g3d_scene *solid_only)
 {
     int count = g3d_model_triangles(model), used = 0;
     ray_tree tree = { g3d_alloc((size_t)count, sizeof *tree.triangles), g3d_alloc((size_t)count * 2 + 1, sizeof *tree.nodes), 1 };
     for (int p = 0; p < model->part_count; p++) {
         const g3d_part *part = &model->parts[p];
+        if (solid_only && part->material >= 0 && solid_only->materials[part->material].alpha != G3D_OPAQUE)
+            continue;
         for (int t = 0; t < part->index_count / 3; t++) {
             g3d_vec3 a = part->vertices[part->indices[3 * t]].position;
             ray_triangle triangle = { a, g3d_sub(part->vertices[part->indices[3 * t + 1]].position, a),
@@ -111,7 +114,10 @@ static ray_tree tree_new(const g3d_model *model)
         }
     }
     float *cost = g3d_alloc((size_t)count + 1, sizeof *cost);
-    build_node(&tree, 0, 0, count, 0, cost);
+    if (used)
+        build_node(&tree, 0, 0, used, 0, cost);
+    else
+        tree.nodes[0].count = 1, tree.nodes[0].bounds = g3d_bounds_empty();
     free(cost);
     return tree;
 }
@@ -271,9 +277,9 @@ static float edginess(const ray_tree *tree, g3d_vec3 p, g3d_vec3 n, const ray_fa
     return g3d_clamp(out / (float)samples * 3, 0, 1);
 }
 
-void g3d_shade_vertices(g3d_model *model, float strength, float reach)
+void g3d_shade_vertices(const g3d_scene *scene, g3d_model *model, float strength, float reach)
 {
-    ray_tree tree = tree_new(model);
+    ray_tree tree = tree_new(model, scene);
     ray_fan fan = fan_new(64);
     for (int p = 0; p < model->part_count; p++) {
         g3d_part *part = &model->parts[p];
@@ -281,6 +287,7 @@ void g3d_shade_vertices(g3d_model *model, float strength, float reach)
             g3d_vertex *v[3];
             g3d_vec3 center = { 0, 0, 0 };
             float sum = 0;
+            float before[3];
             bool hidden[3];
             int seen = 0;
             for (int i = 0; i < 3; i++) {
@@ -290,6 +297,7 @@ void g3d_shade_vertices(g3d_model *model, float strength, float reach)
             for (int i = 0; i < 3; i++) {
                 /* Just inside the triangle, away from the faces beside it. */
                 g3d_vec3 at = g3d_lerp(v[i]->position, center, 0.02f);
+                before[i] = v[i]->shade;
                 v[i]->shade = openness(&tree, at, v[i]->normal, &fan, reach, 0, &hidden[i]);
                 if (!hidden[i]) {
                     sum += v[i]->shade;
@@ -299,7 +307,7 @@ void g3d_shade_vertices(g3d_model *model, float strength, float reach)
             /* A corner inside another object would darken the visible part too. */
             for (int i = 0; i < 3; i++) {
                 float light = hidden[i] && seen ? sum / (float)seen : v[i]->shade;
-                v[i]->shade = 1 - strength * (1 - light);
+                v[i]->shade = before[i] * (1 - strength * (1 - light));
             }
         }
     }
@@ -560,12 +568,28 @@ static void spread_borders(texel *texels, int size)
 
 static uint8_t to_byte(float value) { return (uint8_t)(255 * g3d_clamp(value, 0, 1) + 0.5f); }
 
+static void write_texels(const texel *texels, size_t total, g3d_image *out[G3D_SET_COUNT])
+{
+    for (size_t i = 0; i < total; i++) {
+        const texel *t = &texels[i];
+        uint8_t *color = out[G3D_SET_COLOR]->pixels + 4 * i, *normal = out[G3D_SET_NORMAL]->pixels + 4 * i;
+        uint8_t *surface = out[G3D_SET_SURFACE]->pixels + 4 * i;
+        for (int c = 0; c < 3; c++) {
+            color[c] = to_byte(g3d_to_srgb(g3d_clamp(t->color[c], 0, 1)));
+            normal[c] = to_byte(g3d_axis(t->normal, c) * 0.5f + 0.5f);
+        }
+        surface[0] = to_byte(t->occlusion);
+        surface[1] = to_byte(larger(t->roughness, 0.05f));
+        surface[2] = to_byte(t->metallic);
+    }
+}
+
 void g3d_bake(const g3d_scene *scene, const g3d_model *low, const g3d_model *high, const g3d_bake_options *options,
               const char *name, g3d_image *out[G3D_SET_COUNT], float *missed)
 {
     int size = options->size;
     size_t total = (size_t)size * (size_t)size;
-    baker k = { .scene = scene, .high = high, .options = options, .tree = tree_new(high), .fan = fan_new(options->samples) };
+    baker k = { .scene = scene, .high = high, .options = options, .tree = tree_new(high, NULL), .fan = fan_new(options->samples) };
     g3d_bounds bounds = g3d_model_bounds(low);
     k.grain = fmaxf(0.04f * g3d_length(g3d_sub(bounds.max, bounds.min)), 1e-5f);
     for (int i = 0; i < 3; i++) {
@@ -587,18 +611,148 @@ void g3d_bake(const g3d_scene *scene, const g3d_model *low, const g3d_model *hig
     *missed = k.points ? (float)k.misses / (float)k.points : 0;
     spread_borders(texels, size);
     g3d_image_set(name, size, out);
-    for (size_t i = 0; i < total; i++) {
-        const texel *t = &texels[i];
-        uint8_t *color = out[G3D_SET_COLOR]->pixels + 4 * i, *normal = out[G3D_SET_NORMAL]->pixels + 4 * i;
-        uint8_t *surface = out[G3D_SET_SURFACE]->pixels + 4 * i;
-        for (int c = 0; c < 3; c++) {
-            color[c] = to_byte(g3d_to_srgb(g3d_clamp(t->color[c], 0, 1)));
-            normal[c] = to_byte(g3d_axis(t->normal, c) * 0.5f + 0.5f);
-        }
-        surface[0] = to_byte(t->occlusion);
-        surface[1] = to_byte(larger(t->roughness, 0.05f));
-        surface[2] = to_byte(t->metallic);
-    }
+    write_texels(texels, total, out);
     free(texels);
     tree_free(&k.tree);
+}
+
+/* ---- Far-away pictures ---- */
+
+typedef struct { float color[3], alpha, occlusion, roughness, metallic; g3d_vec3 normal; } seen;
+
+/* What a ray meets, looking through the empty parts of leaves and mixing in
+   see-through layers. */
+static seen look(const ray_tree *tree, const g3d_scene *scene, const g3d_model *model, g3d_vec3 origin,
+                 g3d_vec3 direction, float limit)
+{
+    seen out = { { 0, 0, 0 }, 0, 0, 0, 0, { 0, 0, 0 } };
+    float step = limit * 1e-5f;
+    ray_hit hit;
+    for (int layer = 0; layer < 256 && out.alpha < 0.99f && cast(tree, origin, direction, limit, HIT_ANY, &hit); layer++) {
+        const g3d_part *part = &model->parts[hit.triangle->part];
+        const g3d_material *material = part->material >= 0 ? &scene->materials[part->material] : NULL;
+        const unsigned *index = part->indices + 3 * hit.triangle->triangle;
+        const float w[3] = { 1 - hit.u - hit.v, hit.u, hit.v };
+        origin = g3d_add(origin, g3d_mul(direction, hit.distance + step));
+        limit -= hit.distance + step;
+        if (hit.back && !(material && material->double_sided))
+            continue;
+        g3d_vec2 uv = { 0, 0 };
+        float shade = 0;
+        for (int i = 0; i < 3; i++) {
+            const g3d_vertex *v = &part->vertices[index[i]];
+            uv = g3d_v2(uv.x + v->uv.x * w[i], uv.y + v->uv.y * w[i]);
+            shade += v->shade * w[i];
+        }
+        g3d_sample s;
+        g3d_sample_material(scene, part->material, uv, &s);
+        if (material && material->alpha == G3D_MASK && s.alpha < material->alpha_cutoff)
+            continue;
+        float cover = (material && material->alpha == G3D_BLEND ? g3d_clamp(s.alpha, 0, 1) : 1) * (1 - out.alpha);
+        g3d_vec3 normal = g3d_sample_normal(scene, part, index, w, uv, true);
+        for (int i = 0; i < 3; i++)
+            out.color[i] += cover * (s.color[i] * shade + s.emissive[i]);
+        out.occlusion += cover * s.occlusion;
+        out.roughness += cover * s.roughness;
+        out.metallic += cover * s.metallic;
+        out.normal = g3d_add(out.normal, g3d_mul(normal, cover * (hit.back ? -1.0f : 1.0f)));
+        out.alpha += cover;
+    }
+    return out;
+}
+
+g3d_model g3d_far_picture(g3d_scene *scene, const g3d_model *model, const char *name, int size)
+{
+    enum { ACROSS = 3, MARGIN = 2 };
+    int cell = size / 2;
+    size_t total = (size_t)size * (size_t)size;
+    ray_tree tree = tree_new(model, NULL);
+    g3d_bounds bounds = g3d_model_bounds(model);
+    g3d_vec3 extent = g3d_sub(bounds.max, bounds.min), center = g3d_mul(g3d_add(bounds.min, bounds.max), 0.5f);
+    float reach = g3d_length(extent) + 1e-6f;
+    texel *texels = g3d_alloc(total, sizeof *texels);
+    float *alpha = g3d_alloc(total, sizeof *alpha);
+    g3d_mesh quads = g3d_mesh_new();
+    quads.uv_method = G3D_UV_IMPORTED;
+    for (int side = 0; side < 4; side++) { /* front, right, back, left */
+        static const float ways[4][2] = { { 0, 1 }, { 1, 0 }, { 0, -1 }, { -1, 0 } };
+        g3d_vec3 facing = g3d_v3(ways[side][0], 0, ways[side][1]), right = g3d_cross(g3d_v3(0, 1, 0), facing);
+        float width = fmaxf(side & 1 ? extent.z : extent.x, 1e-6f), height = fmaxf(extent.y, 1e-6f);
+        int left = side % 2 * cell, top = side / 2 * cell, inner = cell - 2 * MARGIN;
+        for (int y = 0; y < cell; y++)
+            for (int x = 0; x < cell; x++) {
+                size_t at = (size_t)(top + y) * (size_t)size + (size_t)(left + x);
+                texel *t = &texels[at];
+                g3d_vec3 normal = { 0, 0, 0 };
+                float cover = 0;
+                for (int j = 0; j < ACROSS * ACROSS; j++) {
+                    float u = ((float)(x - MARGIN) + ((float)(j % ACROSS) + 0.5f) / ACROSS) / (float)inner - 0.5f;
+                    float v = 0.5f - ((float)(y - MARGIN) + ((float)(j / ACROSS) + 0.5f) / ACROSS) / (float)inner;
+                    g3d_vec3 from = g3d_add(g3d_add(center, g3d_mul(facing, reach)), g3d_mul(right, u * width));
+                    from.y += v * height;
+                    seen s = look(&tree, scene, model, from, g3d_mul(facing, -1), 2 * reach);
+                    for (int i = 0; i < 3; i++)
+                        t->color[i] += s.color[i];
+                    t->occlusion += s.occlusion;
+                    t->roughness += s.roughness;
+                    t->metallic += s.metallic;
+                    normal = g3d_add(normal, s.normal);
+                    cover += s.alpha;
+                }
+                if (cover <= 0)
+                    continue;
+                for (int i = 0; i < 3; i++)
+                    t->color[i] /= cover;
+                t->occlusion /= cover;
+                t->roughness /= cover;
+                t->metallic /= cover;
+                t->normal = g3d_normalize(g3d_v3(g3d_dot(normal, right), normal.y, fmaxf(g3d_dot(normal, facing), 0.4f * cover)));
+                t->filled = true;
+                alpha[at] = cover / (ACROSS * ACROSS);
+            }
+        int ids[4];
+        float u0 = ((float)left + MARGIN) / (float)size, v0 = ((float)top + MARGIN) / (float)size;
+        float span = (float)inner / (float)size;
+        for (int k = 0; k < 4; k++) {
+            g3d_vec3 p = g3d_add(center, g3d_mul(right, (k == 1 || k == 2 ? 0.5f : -0.5f) * width));
+            p.y += (k >= 2 ? 0.5f : -0.5f) * height;
+            ids[k] = g3d_mesh_vertex(&quads, p);
+        }
+        int f = g3d_mesh_face(&quads, ids, 4, NULL);
+        for (int k = 0; k < 4; k++)
+            quads.corners[quads.faces[f].first + k].uv = g3d_v2(u0 + (k == 1 || k == 2 ? span : 0), v0 + (k >= 2 ? 0 : span));
+    }
+    tree_free(&tree);
+    spread_borders(texels, size);
+    g3d_image *images[G3D_SET_COUNT];
+    g3d_image_set(name, size, images);
+    write_texels(texels, total, images);
+    for (size_t i = 0; i < total; i++)
+        images[G3D_SET_COLOR]->pixels[4 * i + 3] = to_byte(alpha[i]);
+    free(alpha);
+    free(texels);
+
+    g3d_material material = g3d_material_default(name);
+    material.metallic = material.roughness = 1;
+    material.maps[G3D_MAP_COLOR] = g3d_scene_add_image(scene, images[G3D_SET_COLOR]);
+    material.maps[G3D_MAP_NORMAL] = g3d_scene_add_image(scene, images[G3D_SET_NORMAL]);
+    material.maps[G3D_MAP_SURFACE] = material.maps[G3D_MAP_OCCLUSION] = g3d_scene_add_image(scene, images[G3D_SET_SURFACE]);
+    material.alpha = G3D_MASK;
+    material.alpha_cutoff = 0.4f;
+    int slot = g3d_scene_add_material(scene, material);
+    for (int f = 0; f < quads.face_count; f++) {
+        quads.faces[f].material = slot;
+        quads.faces[f].card = G3D_CARD_FLAT;
+    }
+    quads.uv_valid = true;
+    /* Build it alone, without the scene's shadows, which are in the picture. */
+    g3d_scene alone = *scene;
+    g3d_object object = { "far", quads };
+    alone.objects = &object;
+    alone.object_count = 1;
+    alone.shadow = 0;
+    g3d_model out = g3d_model_new(&alone, NULL);
+    g3d_mesh_free(&object.mesh);
+    g3d_model_optimize(&out);
+    return out;
 }

@@ -1,6 +1,7 @@
 #include "model.h"
 
 #include "bake.h"
+#include "cards.h"
 #include "meshoptimizer.h"
 #include "mikktspace.h"
 
@@ -35,7 +36,8 @@ g3d_model g3d_model_new(g3d_scene *scene, const bool *use)
         if (use && !use[o])
             continue;
         g3d_mesh_update_uv(mesh, scene->strips);
-        g3d_vec3 *normals = g3d_mesh_normals(mesh);
+        g3d_vec3 *normals = g3d_mesh_normals(mesh), center, half;
+        bool crown = g3d_mesh_crown(mesh, &center, &half);
         for (int f = 0; f < mesh->face_count; f++) {
             const g3d_face *face = &mesh->faces[f];
             g3d_part *part = &model.parts[part_of[face->material + 1]];
@@ -51,6 +53,12 @@ g3d_model g3d_model_new(g3d_scene *scene, const bool *use)
                     int c = face->first + a;
                     g3d_vertex vertex = { mesh->verts[mesh->corners[c].vertex], normals[c], mesh->corners[c].uv,
                                           { 0, 0, 0, 0 }, 1 };
+                    if (crown && face->card == G3D_CARD_ROUND) {
+                        /* Little light reaches the inside of a tree. */
+                        g3d_vec3 d = g3d_sub(vertex.position, center);
+                        float out = g3d_length(g3d_v3(d.x / half.x, d.y / half.y, d.z / half.z));
+                        vertex.shade = 0.4f + 0.6f * g3d_clamp((out - 0.25f) / 0.6f, 0, 1);
+                    }
                     part->indices[part->index_count++] = (unsigned)part->vertex_count;
                     part->vertices[part->vertex_count++] = vertex;
                 }
@@ -67,7 +75,7 @@ g3d_model g3d_model_new(g3d_scene *scene, const bool *use)
             g3d_part_tangents(&model.parts[i]);
     }
     if (scene->shadow > 0)
-        g3d_shade_vertices(&model, scene->shadow, scene->shadow_reach);
+        g3d_shade_vertices(scene, &model, scene->shadow, scene->shadow_reach);
     return model;
 }
 
@@ -447,8 +455,74 @@ static g3d_mesh reduce_mesh(g3d_mesh *mesh, const g3d_strip *strips, float share
     return out;
 }
 
+/* Adds the parts of `from`, sharing draw calls where the material is the same. */
+static void add_model(g3d_model *to, g3d_model *from)
+{
+    g3d_part *parts = g3d_alloc((size_t)(to->part_count + from->part_count) + 1, sizeof *parts);
+    for (int i = 0; i < to->part_count; i++)
+        parts[i] = to->parts[i];
+    free(to->parts);
+    to->parts = parts;
+    for (int i = 0; i < from->part_count; i++) {
+        g3d_part *b = &from->parts[i], *a = NULL;
+        for (int k = 0; k < to->part_count && !a; k++)
+            a = to->parts[k].material == b->material ? &to->parts[k] : NULL;
+        if (!a) {
+            to->parts[to->part_count++] = *b;
+            memset(b, 0, sizeof *b);
+            continue;
+        }
+        g3d_vertex *vertices = g3d_alloc((size_t)(a->vertex_count + b->vertex_count), sizeof *vertices);
+        unsigned *indices = g3d_alloc((size_t)(a->index_count + b->index_count), sizeof *indices);
+        memcpy(vertices, a->vertices, (size_t)a->vertex_count * sizeof *vertices);
+        memcpy(vertices + a->vertex_count, b->vertices, (size_t)b->vertex_count * sizeof *vertices);
+        memcpy(indices, a->indices, (size_t)a->index_count * sizeof *indices);
+        for (int k = 0; k < b->index_count; k++)
+            indices[a->index_count + k] = b->indices[k] + (unsigned)a->vertex_count;
+        free(a->vertices);
+        free(a->indices);
+        a->vertices = vertices;
+        a->indices = indices;
+        a->vertex_count += b->vertex_count;
+        a->index_count += b->index_count;
+    }
+    g3d_model_free(from);
+}
+
+/* Fewer leaves, each a little larger, look better than leaves with fewer
+   corners, so cards are thinned out and the solid shape is simplified. */
+static g3d_model reduced_with_cards(g3d_scene *scene, const bool *use, int triangles, float max_error, float *error)
+{
+    g3d_scene solid = g3d_scene_clone(scene), cards = g3d_scene_clone(scene);
+    int total = 0, left = 0;
+    for (int o = 0; o < scene->object_count; o++)
+        total += !use || use[o] ? g3d_mesh_triangles(&scene->objects[o].mesh) : 0;
+    float share = g3d_clamp((float)triangles / (float)(total ? total : 1), 0, 1);
+    for (int o = 0; o < scene->object_count; o++) {
+        g3d_mesh_update_uv(&solid.objects[o].mesh, solid.strips);
+        g3d_mesh_free(&cards.objects[o].mesh);
+        g3d_take_cards(&solid.objects[o].mesh, share, &cards.objects[o].mesh);
+        cards.objects[o].mesh.uv_valid = true;
+        solid.objects[o].mesh.uv_valid = solid.objects[o].mesh.uv_method == G3D_UV_IMPORTED;
+        left += !use || use[o] ? g3d_mesh_triangles(&solid.objects[o].mesh) : 0;
+    }
+    g3d_model model = { NULL, 0 }, leaves = g3d_model_new(&cards, use);
+    if (left)
+        model = g3d_model_reduced(&solid, use, (int)((float)left * share), max_error, error);
+    else if (error)
+        *error = 0;
+    g3d_model_optimize(&leaves);
+    add_model(&model, &leaves);
+    g3d_scene_free(&solid);
+    g3d_scene_free(&cards);
+    return model;
+}
+
 g3d_model g3d_model_reduced(g3d_scene *scene, const bool *use, int triangles, float max_error, float *error)
 {
+    for (int o = 0; o < scene->object_count; o++)
+        if ((!use || use[o]) && g3d_mesh_has_cards(&scene->objects[o].mesh))
+            return reduced_with_cards(scene, use, triangles, max_error, error);
     /* A texture painted for one model has to keep its own seams. */
     bool painted = false;
     int total = 0;

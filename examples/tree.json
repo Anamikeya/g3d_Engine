@@ -1,0 +1,27 @@
+[
+  {"op": "surface", "name": "bark", "pattern": "bark", "color": "#7d6a55", "color2": "#2b221a", "roughness": 0.9, "bump": 1, "size": 256, "seed": 4},
+  {"op": "cutout", "name": "leaves", "pattern": "leaves", "color": "#35601f", "color2": "#86a63c", "seed": 3},
+  {"op": "cutout", "name": "grass", "pattern": "grass", "size": 256, "seed": 2},
+
+  {"op": "add", "name": "tree", "shape": "tube", "segments": 9, "points": [[0, -0.05, 0], [0.02, 0.35, 0], [0.08, 1.2, 0.03], [0.02, 2.1, 0.0], [0.1, 3.0, -0.05], [0.05, 3.9, 0]], "radii": [0.34, 0.21, 0.17, 0.14, 0.09, 0.03]},
+  {"op": "add", "name": "branch_1", "shape": "tube", "segments": 6, "points": [[0.05, 1.7, 0], [0.55, 2.2, 0.15], [1.15, 2.7, 0.3]], "radii": [0.1, 0.07, 0.03]},
+  {"op": "add", "name": "branch_2", "shape": "tube", "segments": 6, "points": [[0.05, 1.95, 0], [-0.5, 2.4, -0.1], [-1.05, 2.95, -0.25]], "radii": [0.1, 0.07, 0.03]},
+  {"op": "add", "name": "branch_3", "shape": "tube", "segments": 6, "points": [[0.03, 2.2, 0], [0.0, 2.6, 0.5], [-0.05, 3.0, 0.95]], "radii": [0.08, 0.06, 0.03]},
+  {"op": "join", "object": ["tree", "branch_1", "branch_2", "branch_3"]},
+  {"op": "uv", "object": "tree", "method": "box", "scale": 1},
+  {"op": "assign", "object": "tree", "material": "bark"},
+
+  {"op": "add", "name": "crown", "shape": "icosphere", "detail": 1, "radius": 1.0, "at": [0.05, 3.9, 0]},
+  {"op": "add", "name": "crown_right", "shape": "icosphere", "detail": 1, "radius": 0.8, "at": [1.1, 3.05, 0.25]},
+  {"op": "add", "name": "crown_left", "shape": "icosphere", "detail": 1, "radius": 0.85, "at": [-1.0, 3.25, -0.2]},
+  {"op": "add", "name": "crown_front", "shape": "icosphere", "detail": 1, "radius": 0.75, "at": [-0.05, 3.2, 0.95]},
+  {"op": "join", "object": ["crown", "crown_right", "crown_left", "crown_front"]},
+  {"op": "scatter", "name": "foliage", "object": "crown", "material": "leaves", "count": 130, "size": 1.3, "seed": 5},
+
+  {"op": "add", "name": "ground", "shape": "cylinder", "radius": 0.75, "height": 0.02, "segments": 12},
+  {"op": "scatter", "name": "grass", "object": "ground", "select": "top", "material": "grass", "place": "stand", "count": 16, "size": 0.45, "keep": false},
+
+  {"op": "shadow", "strength": 0.6, "reach": 0.5},
+  {"op": "render", "file": "tree.png", "view": ["iso", "front"], "size": 768},
+  {"op": "export", "file": "tree.glb", "lods": 3, "impostor": true, "pivot": "keep"}
+]

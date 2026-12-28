@@ -1,6 +1,8 @@
 #include "commands.h"
 
 #include "bake.h"
+#include "cards.h"
+#include "cutout.h"
 #include "gltf.h"
 #include "render.h"
 
@@ -128,6 +130,18 @@ static void put_warning(cJSON *result, const char *format, ...)
     cJSON_AddItemToArray(list, cJSON_CreateString(text));
 }
 
+/* Leaves and decals are flat on purpose, so only the rest is checked. */
+static g3d_check check_solid(const g3d_mesh *mesh, int *flat)
+{
+    g3d_mesh solid = g3d_mesh_clone(mesh), cards;
+    g3d_take_cards(&solid, 1, &cards);
+    g3d_check check = g3d_mesh_check(&solid);
+    *flat = cards.face_count;
+    g3d_mesh_free(&cards);
+    g3d_mesh_free(&solid);
+    return check;
+}
+
 static void put_object(cJSON *result, const g3d_object *object)
 {
     g3d_bounds bounds = g3d_mesh_bounds(&object->mesh);
@@ -138,7 +152,10 @@ static void put_object(cJSON *result, const g3d_object *object)
         return;
     put_vector(result, "min", bounds.min);
     put_vector(result, "max", bounds.max);
-    g3d_check check = g3d_mesh_check(&object->mesh);
+    int flat;
+    g3d_check check = check_solid(&object->mesh, &flat);
+    if (flat)
+        cJSON_AddNumberToObject(result, "flat_faces", flat);
     if (check.open_edges)
         cJSON_AddNumberToObject(result, "open_edges", check.open_edges);
     if (check.bad_edges)
@@ -928,14 +945,14 @@ static bool run_material(g3d_session *session, const cJSON *c, cJSON *result)
     return true;
 }
 
-#define PATTERNS "rough|planks|bricks|metal|checker|gradient"
+#define PATTERNS "rough|planks|bricks|metal|checker|gradient|bark"
 
 static g3d_surface read_surface(const cJSON *c, int seed)
 {
     g3d_surface s = { 0 };
     s.pattern = (g3d_pattern)choice(PATTERNS, string(c, "pattern", "rough"));
     bool metal = s.pattern == G3D_METAL;
-    static const int repeats[] = { 6, 5, 8, 2, 8, 1 };
+    static const int repeats[] = { 6, 5, 8, 2, 8, 1, 8 };
     s.color = color_code(c, "color", metal ? "#9a9a98" : "#8d8272");
     s.color2 = color_code(c, "color2", metal ? "#5d4a3a" : "#4a4138");
     s.roughness = number(c, "roughness", metal ? 0.45f : 0.75f);
@@ -1051,7 +1068,7 @@ static bool run_assign(g3d_session *session, const cJSON *c, cJSON *result)
     const char *name = string(c, "material", ""), *strip_name = string(c, "strip", NULL);
     int material = g3d_scene_find_material(scene, name), strip = -1, faces = 0;
     if (material < 0)
-        return g3d_fail("there is no material '%s'; make it with 'material', 'surface' or 'trim_sheet'", name);
+        return g3d_fail("there is no material '%s'; make it with 'material', 'surface', 'cutout' or 'trim_sheet'", name);
     if (strip_name) {
         strip = g3d_scene_find_strip(scene, material, strip_name);
         if (strip < 0)
@@ -1105,6 +1122,116 @@ static bool run_assign(g3d_session *session, const cJSON *c, cJSON *result)
     return true;
 }
 
+/* ---- See-through pieces ---- */
+
+#define CUTOUTS "leaves|needles|grass|cracks|stain|stripes|arrow"
+
+static bool run_cutout(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    static const char *const colors[][2] = { { "#3f6b26", "#8fae4a" }, { "#1f4427", "#4f7d3f" }, { "#3d6a22", "#a9b35a" },
+                                             { "#171411", "#171411" }, { "#4a3524", "#2a1d14" }, { "#e0b020", "#1c1c1c" },
+                                             { "#e8e6df", "#e8e6df" } };
+    const char *name = string(c, "name", "");
+    int pattern = choice(CUTOUTS, string(c, "pattern", "leaves")), size = integer(c, "size", pattern <= G3D_GRASS ? 512 : 256);
+    if (!power_of_two(size))
+        return false;
+    g3d_cutout o = { .pattern = (g3d_cutout_pattern)pattern, .color = color_code(c, "color", colors[pattern][0]),
+                     .roughness = number(c, "roughness", pattern <= G3D_GRASS ? 0.75f : 0.85f),
+                     .wear = number(c, "wear", 0.4f), .seed = integer(c, "seed", 1) };
+    /* One given colour is meant for the whole drawing. */
+    o.color2 = get(c, "color") && !get(c, "color2") && pattern != G3D_STRIPES ? o.color : color_code(c, "color2", colors[pattern][1]);
+    g3d_image *images[G3D_SET_COUNT];
+    g3d_cutout_images(name, &o, size, images);
+    int index = use_images(&session->scene, name, images);
+    if (index < 0)
+        return false;
+    g3d_material *m = &session->scene.materials[index];
+    m->alpha = pattern == G3D_CRACKS || pattern == G3D_STAIN ? G3D_BLEND : G3D_MASK;
+    m->cells = g3d_cutout_cells(o.pattern);
+    cJSON_AddStringToObject(result, "material", name);
+    return true;
+}
+
+static int need_material(const g3d_scene *scene, const cJSON *c)
+{
+    int index = g3d_scene_find_material(scene, string(c, "material", ""));
+    if (index < 0)
+        g3d_fail("there is no material '%s'; make it with 'cutout', 'material' or 'trim_sheet'", string(c, "material", ""));
+    return index;
+}
+
+static bool run_scatter(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_scene *scene = &session->scene;
+    g3d_object *on = target(session, c);
+    const char *name = string(c, "name", "");
+    int material = on ? need_material(scene, c) : -1;
+    if (material < 0 || !check_new_name(name, g3d_scene_find_object(scene, name)) || !select_faces(scene, on, c))
+        return false;
+    int cells = scene->materials[material].cells;
+    g3d_scatter o = { .place = (g3d_card_place)choice("crown|stand|lie", string(c, "place", "crown")), .material = material,
+                      .cells = integer(c, "cells", cells ? cells : 1), .count = integer(c, "count", 1),
+                      .seed = integer(c, "seed", 1), .size = number(c, "size", 1), .vary = number(c, "vary", 0.3f) };
+    g3d_mesh cards = g3d_mesh_new();
+    cards.uv_method = G3D_UV_IMPORTED;
+    float empty = 0;
+    if (!g3d_scatter_cards(scene, &on->mesh, &o, &cards, &empty)) {
+        g3d_mesh_free(&cards);
+        return false;
+    }
+    cards.uv_valid = true;
+    /* A crown's shape only says where the leaves go. */
+    if (!boolean(c, "keep", o.place != G3D_CROWN))
+        g3d_scene_remove_object(scene, (int)(on - scene->objects));
+    g3d_object *object = g3d_scene_add_object(scene, name, cards);
+    if (!object)
+        return false;
+    put_object(result, object);
+    put_number(result, "empty_share", empty);
+    return true;
+}
+
+static bool run_decal(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_scene *scene = &session->scene;
+    g3d_object *on = target(session, c);
+    const char *name = string(c, "name", "");
+    int material = on ? need_material(scene, c) : -1;
+    if (material < 0 || !check_new_name(name, g3d_scene_find_object(scene, name)))
+        return false;
+    float size[2];
+    if (!numbers(get(c, "size"), size, 2) || size[0] < 1e-4f || size[1] < 1e-4f)
+        return g3d_fail("'size' must be [width, height] in metres");
+    g3d_vec3 direction = vector(c, "direction", g3d_v3(0, 0, 0));
+    if (get(c, "direction") && g3d_length(direction) < 1e-6f)
+        return g3d_fail("'direction' has no length");
+    g3d_decal o = { .at = vector(c, "at", g3d_v3(0, 0, 0)), .direction = get(c, "direction") ? &direction : NULL,
+                    .width = size[0], .height = size[1], .turn = number(c, "rotate", 0),
+                    .depth = number(c, "depth", 0.5f * fmaxf(size[0], size[1])), .offset = number(c, "offset", 0.003f),
+                    .uv_min = { 0, 0 }, .uv_max = { 1, 1 }, .material = material };
+    const char *strip_name = string(c, "strip", NULL);
+    if (strip_name) {
+        int strip = g3d_scene_find_strip(scene, material, strip_name);
+        if (strip < 0)
+            return g3d_fail("material '%s' has no strip '%s'", scene->materials[material].name, strip_name);
+        o.uv_min.y = scene->strips[strip].top;
+        o.uv_max.y = scene->strips[strip].bottom;
+        o.uv_max.x = (o.uv_max.y - o.uv_min.y) * size[0] / size[1];
+    }
+    g3d_mesh mesh = g3d_mesh_new();
+    if (!g3d_lay_decal(&on->mesh, &o, &mesh)) {
+        g3d_mesh_free(&mesh);
+        return false;
+    }
+    mesh.uv_method = G3D_UV_IMPORTED;
+    mesh.uv_valid = true;
+    g3d_object *object = g3d_scene_add_object(scene, name, mesh);
+    if (!object)
+        return false;
+    put_object(result, object);
+    return true;
+}
+
 /* ---- Baking ---- */
 
 static bool run_shadow(g3d_session *session, const cJSON *c, cJSON *result)
@@ -1122,6 +1249,8 @@ static bool run_bake(g3d_session *session, const cJSON *c, cJSON *result)
     const char *name = string(c, "name", "");
     if (!object || !check_new_name(name, g3d_scene_find_material(scene, name)) || !power_of_two(integer(c, "size", 1024)))
         return false;
+    if (g3d_mesh_has_cards(&object->mesh))
+        return g3d_fail("'%s' has leaves or decals on it; bake the solid shape first, and add those afterwards", object->name);
     int low_index = (int)(object - scene->objects);
     bool *use = NULL;
     if (get(c, "from") && !find_objects(session, get(c, "from"), &use))
@@ -1203,9 +1332,10 @@ static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
         cJSON *entry = cJSON_CreateObject(), *problems = cJSON_CreateArray();
         cJSON_AddItemToArray(objects, entry);
         put_object(entry, &scene->objects[i]);
-        g3d_check check = g3d_mesh_check(mesh);
+        int flat;
+        g3d_check check = check_solid(mesh, &flat);
         triangles += g3d_mesh_triangles(mesh);
-        bool closed = !check.open_edges && !check.bad_edges;
+        bool closed = flat < mesh->face_count && !check.open_edges && !check.bad_edges;
         cJSON_AddBoolToObject(entry, "closed", closed);
         cJSON_AddNumberToObject(entry, "pieces", check.pieces);
         if (closed)
@@ -1283,13 +1413,23 @@ static bool make_collisions(const g3d_scene *scene, const bool *use, int type, b
     g3d_mesh *list = g3d_alloc((size_t)scene->object_count + 1, sizeof *list);
     g3d_vec3 *points = NULL;
     int count = 0, point_count = 0, capacity = 0;
-    bool ok = true;
+    bool ok = true, solid = false;
+    for (int i = 0; i < scene->object_count; i++)
+        for (int f = 0; use[i] && f < scene->objects[i].mesh.face_count; f++)
+            solid = solid || !scene->objects[i].mesh.faces[f].card;
     for (int i = 0; type && ok && i < scene->object_count; i++) {
         const g3d_mesh *mesh = &scene->objects[i].mesh;
         if (use[i]) {
+            /* Players walk through leaves, but bump into the trunk. */
+            bool *hard = g3d_alloc((size_t)mesh->vert_count, sizeof *hard);
+            for (int f = 0; f < mesh->face_count; f++)
+                for (int k = 0; k < mesh->faces[f].count && !(solid && mesh->faces[f].card); k++)
+                    hard[mesh->corners[mesh->faces[f].first + k].vertex] = true;
             G3D_RESERVE(points, capacity, point_count + mesh->vert_count);
-            memcpy(points + point_count, mesh->verts, (size_t)mesh->vert_count * sizeof *points);
-            point_count += mesh->vert_count;
+            for (int v = 0; v < mesh->vert_count; v++)
+                if (hard[v])
+                    points[point_count++] = mesh->verts[v];
+            free(hard);
         }
         if (!point_count || (type != 3 && i + 1 < scene->object_count))
             continue;
@@ -1348,6 +1488,43 @@ static g3d_model make_lod(g3d_scene *scene, const bool *use, const g3d_model *ne
     return g3d_model_reduced(scene, use, g3d_model_triangles(nearest) >> level, LOD_ERROR(level), NULL);
 }
 
+/* Adds the picture that stands in for the model far away to the scene. */
+static g3d_model make_far(g3d_scene *scene, const g3d_model *model, const char *name, int size)
+{
+    char label[G3D_NAME_MAX];
+    snprintf(label, sizeof label, "%.50s_far", name);
+    for (int i = 2; g3d_scene_find_material(scene, label) >= 0; i++)
+        snprintf(label, sizeof label, "%.40s_far%d", name, i);
+    return g3d_far_picture(scene, model, label, size);
+}
+
+/* Reports how much of each see-through material is drawn for nothing. */
+static void put_empty(const g3d_scene *scene, const g3d_model *model, cJSON *result)
+{
+    cJSON *list = NULL;
+    for (int p = 0; p < model->part_count; p++) {
+        const g3d_part *part = &model->parts[p];
+        const g3d_material *m = part->material >= 0 ? &scene->materials[part->material] : NULL;
+        if (!m || m->alpha == G3D_OPAQUE || m->maps[G3D_MAP_COLOR] < 0)
+            continue;
+        g3d_vec2 *uvs = g3d_alloc((size_t)part->index_count, sizeof *uvs);
+        for (int i = 0; i < part->index_count; i++)
+            uvs[i] = part->vertices[part->indices[i]].uv;
+        float empty = g3d_empty_share(scene->images[m->maps[G3D_MAP_COLOR]], m->alpha == G3D_MASK ? m->alpha_cutoff : 0.05f,
+                                      uvs, part->index_count / 3);
+        free(uvs);
+        list = list ? list : cJSON_AddArrayToObject(result, "see_through");
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddStringToObject(entry, "material", m->name);
+        put_number(entry, "empty_share", empty);
+        cJSON_AddItemToArray(list, entry);
+        /* A few large pieces, like a crack on a wall, cost little. */
+        if (empty > 0.65f && part->index_count > 60)
+            put_warning(result, "%.0f%% of the area drawn with '%s' is empty, which costs phones as much as if it were not",
+                        100 * empty, m->name);
+    }
+}
+
 #define VIEWS "iso|iso_back|front|back|left|right|top|bottom"
 
 static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
@@ -1401,6 +1578,12 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
     }
     g3d_mesh *collisions = NULL;
     bool ok = model.part_count || g3d_fail("there is nothing to draw");
+    g3d_scene shown = g3d_scene_clone(&session->scene);
+    if (ok && boolean(c, "impostor", false)) {
+        g3d_model far = make_far(&shown, &model, "preview", 512);
+        g3d_model_free(&model);
+        model = far;
+    }
     ok = ok && make_collisions(&session->scene, use, boolean(c, "collision", false), true, &collisions, &collision_count,
                                result);
     if (ok) {
@@ -1412,7 +1595,7 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
         for (int i = 0; i < count; i++) {
             view.azimuth = cameras[i][0];
             view.elevation = cameras[i][1];
-            g3d_render(&model, &session->scene, &view,
+            g3d_render(&model, &shown, &view,
                        image + (size_t)(i / columns * size) * (size_t)stride + (size_t)(i % columns * size * 3), stride);
         }
         G3D_RESERVE(session->previews, session->preview_capacity, session->preview_count + 1);
@@ -1431,6 +1614,7 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
         g3d_mesh_free(&collisions[i]);
     free(collisions);
     g3d_model_free(&model);
+    g3d_scene_free(&shown);
     free(use);
     free(path);
     return ok;
@@ -1472,7 +1656,14 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
         free(path);
         return false;
     }
-    g3d_scene *scene = &session->scene;
+    int far_size = integer(c, "impostor_size", 512);
+    if (!power_of_two(far_size)) {
+        free(use);
+        free(path);
+        return false;
+    }
+    /* A copy, because the far-away picture adds images that are only for the file. */
+    g3d_scene copy = g3d_scene_clone(&session->scene), *scene = &copy;
     char name[G3D_NAME_MAX];
     const char *slash = strrchr(file, '/'), *back = strrchr(file, '\\');
     slash = back > slash ? back : slash;
@@ -1480,7 +1671,7 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
     if (strrchr(name, '.'))
         *strrchr(name, '.') = 0;
 
-    g3d_model models[G3D_MAX_LODS + 1];
+    g3d_model models[G3D_MAX_LODS + 2];
     int model_count = 1, collision_count = 0;
     models[0] = make_model(scene, use, integer(c, "max_triangles", 5000), result);
     cJSON *warnings = cJSON_CreateArray();
@@ -1494,6 +1685,11 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
             break;
         }
         models[model_count++] = lod;
+    }
+    bool impostor = ok && boolean(c, "impostor", false);
+    if (impostor) {
+        models[model_count] = make_far(scene, &models[0], string(c, "name", name), far_size);
+        model_count++;
     }
     g3d_mesh *collisions = NULL;
     ok = ok && make_collisions(scene, use, choice("none|hull|box|per_object", string(c, "collision", "hull")),
@@ -1512,6 +1708,8 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
             cJSON *entry = cJSON_CreateObject();
             cJSON_AddNumberToObject(entry, "triangles", g3d_model_triangles(&models[i]));
             cJSON_AddNumberToObject(entry, "vertices", g3d_model_vertices(&models[i]));
+            if (impostor && i == model_count - 1)
+                cJSON_AddBoolToObject(entry, "impostor", true);
             cJSON_AddItemToArray(lods, entry);
         }
         g3d_bounds bounds = g3d_model_bounds(&models[0]);
@@ -1527,6 +1725,7 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
             if (models[0].parts[p].vertex_count > 65535)
                 put_warning(result, "a part has more than 65,535 vertices, which some phones draw slowly");
         }
+        put_empty(scene, &models[0], result);
         ok = g3d_gltf_write(scene, &options, result, warnings);
         cJSON *item;
         cJSON_ArrayForEach(item, warnings) put_warning(result, "%s", item->valuestring);
@@ -1534,6 +1733,7 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
     cJSON_Delete(warnings);
     for (int i = 0; i < model_count; i++)
         g3d_model_free(&models[i]);
+    g3d_scene_free(&copy);
     for (int i = 0; i < collision_count; i++)
         g3d_mesh_free(&collisions[i]);
     free(collisions);
@@ -1637,7 +1837,7 @@ typedef struct {
 #define SELECT_REQUIRED { "select", ANY, true, 0, 0, NULL, SELECT_HELP }
 #define AXIS(text) { "axis", CHOICE, false, 0, 0, "x|y|z", text }
 #define SURFACE_PARAMETERS \
-    { "pattern", CHOICE, true, 0, 0, PATTERNS, "rough suits stone, plaster, rust and soil. planks has grain along U. metal is lightly scratched." }, \
+    { "pattern", CHOICE, true, 0, 0, PATTERNS, "rough suits stone, plaster, rust and soil. planks has grain along U, bark along V. metal is lightly scratched." }, \
     { "color", COLOR, false, 0, 0, NULL, "Main color, like #a8743f." }, \
     { "color2", COLOR, false, 0, 0, NULL, "Color of joints, dirt and grain." }, \
     { "roughness", NUMBER, false, 0, 1, NULL, "0 is a mirror, 1 is chalk. Default 0.75, metal 0.45." }, \
@@ -1738,6 +1938,37 @@ P boolean_parameters[] = {
     { "type", CHOICE, true, 0, 0, "subtract|union|intersect", "subtract cuts the others out. union joins them and removes what is hidden inside. intersect keeps only what they share." },
     { "with", NAMES, false, 0, 0, NULL, "The other objects, which are used up. For union you can leave it out, to join the object's own overlapping pieces." },
     { "keep", BOOLEAN, false, 0, 0, NULL, "Leave the other objects in the scene. Default false." }, END };
+P cutout_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "Name of the material." },
+    { "pattern", CHOICE, true, 0, 0, CUTOUTS, "leaves, needles and grass hold 4 different twigs or tufts for 'scatter'. The rest are for 'decal': stain runs down from the top, stripes and arrow are worn paint." },
+    { "color", COLOR, false, 0, 0, NULL, "Main color." },
+    { "color2", COLOR, false, 0, 0, NULL, "Mixed in from leaf to leaf, or the other stripes." },
+    { "roughness", NUMBER, false, 0, 1, NULL, "Default 0.75 for plants, else 0.85." },
+    { "wear", NUMBER, false, 0, 1, NULL, "stripes and arrow: how much paint has come off. Default 0.4." },
+    { "size", INTEGER, false, 64, 2048, NULL, "Pixels; a power of two. Default 512 for plants, else 256." },
+    { "seed", INTEGER, false, 0, 1000000, NULL, "Changes the drawing." }, END };
+P scatter_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "Name of the new object that holds the cards." },
+    { "object", STRING, true, 0, 0, NULL, "The shape they go on." }, SELECT,
+    { "material", STRING, true, 0, 0, NULL, "From 'cutout', or any with a see-through color image." },
+    { "place", CHOICE, false, 0, 0, "crown|stand|lie", "crown fills the shape with leaves and then removes it: use a rough ball. stand is for grass, upright on the surface. lie is for ivy and fallen leaves, flat against it. Default crown." },
+    { "count", INTEGER, true, 1, 5000, NULL, "Number of cards; each costs 4 to 8 triangles, or half that with lie. 40 to 90 make a tree for a phone." },
+    { "size", NUMBER, true, 1e-3, 1e3, NULL, "Metres across a whole twig or tuft. Large cards look fuller for less: about 0.6 times the crown's width." },
+    { "vary", NUMBER, false, 0, 0.9, NULL, "How much sizes differ. Default 0.3." },
+    { "cells", INTEGER, false, 1, 8, NULL, "Drawings along each side of the image. Known for 'cutout'; else 1." },
+    { "keep", BOOLEAN, false, 0, 0, NULL, "Keep the shape. Default true, but false for crown." },
+    { "seed", INTEGER, false, 0, 1000000, NULL, "Changes the arrangement." }, END };
+P decal_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "Name of the new object." },
+    { "object", STRING, true, 0, 0, NULL, "The object it is laid on. Do this after shaping it: the decal does not follow later edits." },
+    { "material", STRING, true, 0, 0, NULL, "From 'cutout', or any other." },
+    { "strip", STRING, false, 0, 0, NULL, "Use this strip of a trim sheet, which saves a draw call." },
+    { "at", VECTOR, true, 0, 0, NULL, "Its centre, on or near the surface." },
+    { "size", ANY, true, 0, 0, NULL, "[width, height] in metres." },
+    { "rotate", NUMBER, false, -360, 360, NULL, "Degrees counter-clockwise, seen from the front." },
+    { "direction", VECTOR, false, 0, 0, NULL, "The way it faces. Default: like the nearest face." },
+    { "depth", NUMBER, false, 1e-4, 1e4, NULL, "How far the surface may lie in front of or behind 'at'. Default half the size." },
+    { "offset", NUMBER, false, 1e-5, 1, NULL, "Height above the surface, so that they do not flicker. Default 0.003 metres." }, END };
 P shadow_parameters[] = {
     { "strength", NUMBER, false, 0, 1, NULL, "0 turns them off. Default 0.7." },
     { "reach", NUMBER, false, 1e-3, 100, NULL, "How far apart surfaces can be and still darken each other, in metres. Default 0.3." }, END };
@@ -1774,12 +2005,15 @@ P render_parameters[] = {
     { "mode", CHOICE, false, 0, 0, "shaded|wireframe|uv|normals|density", "wireframe shows polygon edges, with selected faces in orange. uv shows a checker: squares should look square and even. density colours texture pixels per metre: blue below 256, green near 512, red above 1024." },
     OBJECTS,
     { "lod", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Draw this distance version. Default 0, the nearest." },
+    { "impostor", BOOLEAN, false, 0, 0, NULL, "Draw the flat pictures that stand in for the model far away." },
     { "collision", BOOLEAN, false, 0, 0, NULL, "Outline the collision hull in green." }, END };
 P export_parameters[] = {
     { "file", STRING, true, 0, 0, NULL, "Ends in .glb." }, OBJECTS,
     { "name", STRING, false, 0, 0, NULL, "Name inside the file. Default: the file name." },
     { "textures", STRING, false, 0, 0, NULL, "Folder beside the file for textures shared between assets. Default: inside the file." },
     { "lods", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Distance versions, each with half the triangles. Default 2." },
+    { "impostor", BOOLEAN, false, 0, 0, NULL, "Add a last version of 8 triangles: two crossed pictures of the asset. For trees and buildings that are seen from afar. Default false." },
+    { "impostor_size", INTEGER, false, 64, 2048, NULL, "Pixels of its image, which holds 4 sides; a power of two. Default 512." },
     { "collision", CHOICE, false, 0, 0, "none|hull|box|per_object", "Default hull. per_object suits shapes with gaps, like a table." },
     { "max_triangles", INTEGER, false, 4, 500000, NULL, "Default 5000. Above it the model is simplified." },
     { "max_texture", INTEGER, false, 16, 4096, NULL, "Pixels. Default 1024. Larger textures are scaled down." },
@@ -1808,6 +2042,9 @@ static const command commands[] = {
     { "surface", run_surface, CHANGES_SCENE, "Make a tiling material with matching color, normal and roughness images.", surface_parameters },
     { "trim_sheet", run_trim_sheet, CHANGES_SCENE, "Make one material from several surfaces, for a whole kit of assets to share.", trim_sheet_parameters },
     { "assign", run_assign, CHANGES_SCENE, "Give faces a material.", assign_parameters },
+    { "cutout", run_cutout, CHANGES_SCENE, "Make a see-through material: plants, cracks, stains and markings.", cutout_parameters },
+    { "scatter", run_scatter, CHANGES_SCENE, "Spread leaves or grass over a shape, as flat cards lit as one soft mass.", scatter_parameters },
+    { "decal", run_decal, CHANGES_SCENE, "Lay a sign, stain or crack over a surface, following its shape.", decal_parameters },
     { "boolean", run_boolean, CHANGES_SCENE, "Cut windows and holes, or fuse shapes. Let cutters stick out of the surface. The new faces are selected, for 'assign' or 'bevel' with 'last'.", boolean_parameters },
     { "shadow", run_shadow, CHANGES_SCENE, "Soft shadows in corners, stored in the vertices of every object. Costs no texture, so it suits trim sheets.", shadow_parameters },
     { "bake", run_bake, CHANGES_SCENE, "Turn detail, shadows, wear and dirt into one set of textures. Do this last: later edits that add faces break it.", bake_parameters },

@@ -20,22 +20,30 @@ worn edges and dirt baked on ([examples/ammo_box.json](examples/ammo_box.json)).
 The passage and windows are cut out of solid walls, and the bricks run on around them.
 It is 724 triangles and one material ([examples/gatehouse.json](examples/gatehouse.json)).
 
+![A tree with leaf cards, and a brick wall with ivy, soot and a crack](docs/images/plants.png)
+
+Leaves are flat pictures cut close to their outline and lit as one soft mass. From far
+away the whole tree becomes 8 triangles ([examples/tree.json](examples/tree.json)). The soot, crack and
+ivy are laid over a plain wall ([examples/old_wall.json](examples/old_wall.json)).
+
 ## What works now
 
 - **Modelling:** boxes, round shapes, lathe, tube, outlines with depth and custom
   meshes; cutting, joining and overlapping shapes; extrude, inset, bevel, subdivide, mirror, repeat, taper, twist and roughen.
-- **Materials:** generated wood, brick, stone and metal, each with matching color,
+- **Materials:** generated wood, bark, brick, stone and metal, each with matching color,
   normal, roughness and occlusion maps; your own PNG and JPEG files.
 - **Trim sheets:** one material and one set of images for a whole kit of assets.
 - **Baking:** the detail of a heavy model on a light one, all materials combined into
   one, soft shadows, worn edges and dirt.
 - **Soft shadows without textures:** stored in the vertices, for trim sheet assets.
+- **Plants:** generated leaves, needles and grass, spread over any shape.
+- **Decals:** cracks, stains, stripes, arrows or your own images, laid over a surface.
 - **UVs:** worked out automatically, and again after every edit.
 - **Preview images:** from any side, with wireframe, UV, normal and texture sharpness views.
-- **Export:** GLB with LODs, a collision shape, and a report against mobile limits.
+- **Export:** GLB with LODs, a flat picture for far away, a collision shape, and a report against mobile limits.
 - **Import:** GLB and glTF models, without their skeleton and animation.
 
-Not there yet: decals, leaf cards, skeletons, animation and texture compression. [docs/PROMPTS.md](docs/PROMPTS.md)
+Not there yet: skeletons, animation and texture compression. [docs/PROMPTS.md](docs/PROMPTS.md)
 has the plan and a prompt for each.
 
 ## Build
