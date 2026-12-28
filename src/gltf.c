@@ -1,4 +1,5 @@
 #include "gltf.h"
+#include "animation.h"
 
 #include "cgltf.h"
 #include "meshoptimizer.h"
@@ -355,6 +356,128 @@ static int write_skeleton(writer *w, const g3d_scene *scene, int root, cJSON *no
     return first;
 }
 
+/* One channel: times, values and where they go. Returns the size of its data. */
+static int write_track(writer *w, const g3d_track *track, g3d_vec3 rest, int node, cJSON *samplers, cJSON *channels)
+{
+    static const char *const paths[] = { "rotation", "translation", "scale" };
+    int width = track->channel == G3D_TURN ? 4 : 3, before = w->size;
+    float *times = g3d_alloc((size_t)track->count, sizeof *times), *values = g3d_alloc((size_t)track->count * 4, sizeof *values);
+    for (int k = 0; k < track->count; k++) {
+        times[k] = track->keys[k].time;
+        for (int i = 0; i < width; i++)
+            values[k * width + i] = track->keys[k].value[i] + (track->channel == G3D_MOVE ? g3d_axis(rest, i) : 0);
+    }
+    cJSON *sampler = cJSON_CreateObject(), *channel = cJSON_CreateObject();
+    cJSON *input = add_accessor(w, add_view(w, times, (size_t)track->count * sizeof *times, 0, 0), 0, 5126, track->count, "SCALAR");
+    cJSON_AddItemToObject(input, "min", float_array(times, 1));
+    cJSON_AddItemToObject(input, "max", float_array(times + track->count - 1, 1));
+    cJSON_AddNumberToObject(sampler, "input", last_accessor(w));
+    add_accessor(w, add_view(w, values, (size_t)(track->count * width) * sizeof *values, 0, 0), 0, 5126, track->count,
+                 width == 4 ? "VEC4" : "VEC3");
+    cJSON_AddNumberToObject(sampler, "output", last_accessor(w));
+    cJSON_AddStringToObject(sampler, "interpolation", "LINEAR");
+    cJSON_AddItemToArray(samplers, sampler);
+    cJSON_AddNumberToObject(channel, "sampler", cJSON_GetArraySize(samplers) - 1);
+    cJSON *target = cJSON_AddObjectToObject(channel, "target");
+    cJSON_AddNumberToObject(target, "node", node);
+    cJSON_AddStringToObject(target, "path", paths[track->channel]);
+    cJSON_AddItemToArray(channels, channel);
+    free(times);
+    free(values);
+    return w->size - before;
+}
+
+/* Whether any chosen clip really moves a joint in this way. */
+static bool channel_in_use(const g3d_scene *scene, const g3d_export *options, int joint, g3d_channel channel, float size)
+{
+    for (int c = 0; c < scene->clip_count; c++)
+        for (int t = 0; options->clips[c] && t < scene->clips[c].track_count; t++) {
+            const g3d_track *track = &scene->clips[c].tracks[t];
+            if (track->joint == joint && track->channel == channel && !g3d_track_is_rest(track, size))
+                return true;
+        }
+    return false;
+}
+
+/* `first` is the node of the first joint, and `number` the place of each after it. */
+static void write_clips(writer *w, const g3d_scene *scene, const g3d_export *options, int root, int first, const int *number,
+                        float size, cJSON *report)
+{
+    static const float rest_values[G3D_CHANNEL_COUNT][4] = { { 0, 0, 0, 1 }, { 0, 0, 0, 0 }, { 1, 1, 1, 0 } };
+    cJSON *animations = cJSON_CreateArray(), *listed = cJSON_CreateArray();
+    for (int c = 0; c < scene->clip_count; c++) {
+        const g3d_clip *clip = &scene->clips[c];
+        if (!options->clips[c])
+            continue;
+        cJSON *samplers = cJSON_CreateArray(), *channels = cJSON_CreateArray();
+        int bytes = 0, keys = 0;
+        float reached = 0;
+        for (int j = 0; j < scene->joint_count; j++)
+            for (int channel = 0; channel < G3D_CHANNEL_COUNT; channel++) {
+                if (!g3d_joint_is_under(scene, j, root) || !channel_in_use(scene, options, j, (g3d_channel)channel, size))
+                    continue;
+                const g3d_track *track = NULL;
+                for (int t = 0; t < clip->track_count; t++)
+                    if (clip->tracks[t].joint == j && clip->tracks[t].channel == (g3d_channel)channel)
+                        track = &clip->tracks[t];
+                /* A joint that only other clips move is put back by this one, or
+                   it would stay where the last clip left it. */
+                g3d_clip still = { .length = clip->length };
+                g3d_track out = { 0 };
+                if (track)
+                    out = g3d_track_reduce(track, size);
+                if (!out.count) {
+                    g3d_clip_key(&still, j, (g3d_channel)channel, 0, rest_values[channel]);
+                    out = g3d_track_reduce(&still.tracks[0], size);
+                }
+                g3d_clip_free(&still);
+                const g3d_joint *joint = &scene->joints[j];
+                g3d_vec3 at = j == root ? joint->at : g3d_sub(joint->at, scene->joints[joint->parent].at);
+                bytes += write_track(w, &out, at, first + number[j], samplers, channels);
+                keys += out.count;
+                reached = fmaxf(reached, out.keys[out.count - 1].time);
+                free(out.keys);
+            }
+        if (!cJSON_GetArraySize(channels)) {
+            cJSON_Delete(samplers);
+            cJSON_Delete(channels);
+            continue;
+        }
+        if (reached < clip->length * 0.999f && !channel_in_use(scene, options, root, G3D_SCALE, size)) {
+            /* Nothing moves at the end: hold the root, so that the clip keeps
+               its length. */
+            g3d_clip hold = { .length = clip->length };
+            g3d_clip_key(&hold, root, G3D_SCALE, 0, rest_values[G3D_SCALE]);
+            g3d_clip_key(&hold, root, G3D_SCALE, clip->length, rest_values[G3D_SCALE]);
+            bytes += write_track(w, &hold.tracks[0], g3d_v3(0, 0, 0), first + number[root], samplers, channels);
+            keys += 2;
+            g3d_clip_free(&hold);
+        }
+        cJSON *animation = cJSON_CreateObject(), *entry = cJSON_CreateObject();
+        char name[G3D_NAME_MAX + 8];
+        /* Godot repeats clips with this ending, and leaves it out of the name. */
+        snprintf(name, sizeof name, "%s%s", clip->name, options->godot && clip->loop ? "-loop" : "");
+        cJSON_AddStringToObject(animation, "name", name);
+        cJSON_AddItemToObject(animation, "samplers", samplers);
+        cJSON_AddItemToObject(animation, "channels", channels);
+        cJSON_AddBoolToObject(cJSON_AddObjectToObject(animation, "extras"), "loop", clip->loop);
+        cJSON_AddItemToArray(animations, animation);
+        cJSON_AddStringToObject(entry, "name", clip->name);
+        cJSON_AddNumberToObject(entry, "seconds", floor(clip->length * 1000 + 0.5) / 1000);
+        cJSON_AddBoolToObject(entry, "loop", clip->loop);
+        cJSON_AddNumberToObject(entry, "keys", keys);
+        cJSON_AddNumberToObject(entry, "bytes", bytes);
+        cJSON_AddItemToArray(listed, entry);
+    }
+    if (cJSON_GetArraySize(animations)) {
+        cJSON_AddItemToObject(w->root, "animations", animations);
+        cJSON_AddItemToObject(report, "clips", listed);
+    } else {
+        cJSON_Delete(animations);
+        cJSON_Delete(listed);
+    }
+}
+
 static cJSON *add_scene(cJSON *scenes, const char *name)
 {
     cJSON *scene = cJSON_CreateObject();
@@ -475,6 +598,11 @@ bool g3d_gltf_write(const g3d_scene *scene, const g3d_export *options, cJSON *re
             cJSON_AddItemToArray(main_scene, cJSON_CreateNumber(skeleton));
         if (skeleton >= 0 && all && all != main_scene)
             cJSON_AddItemToArray(all, cJSON_CreateNumber(skeleton));
+        if (skeleton >= 0 && options->clips) {
+            g3d_bounds bounds = g3d_model_bounds(&options->models[0]);
+            g3d_vec3 size = g3d_sub(bounds.max, bounds.min);
+            write_clips(&w, scene, options, root, skeleton, number, fmaxf(size.x, fmaxf(size.y, size.z)), report);
+        }
         free(number);
         cJSON *buffer = cJSON_CreateObject();
         cJSON_AddNumberToObject(buffer, "byteLength", w.size);
@@ -665,6 +793,186 @@ static bool read_joint(g3d_scene *scene, const cgltf_data *data, const cgltf_nod
     return *place > 0;
 }
 
+/* ---- Reading clips ---- */
+
+static g3d_quat node_turn(const cgltf_node *node)
+{
+    g3d_quat q = { 0, 0, 0, 1 };
+    if (node->has_rotation) {
+        q.x = node->rotation[0], q.y = node->rotation[1], q.z = node->rotation[2], q.w = node->rotation[3];
+    } else if (node->has_matrix) {
+        const float *m = node->matrix;
+        g3d_vec3 x = g3d_normalize(g3d_v3(m[0], m[1], m[2])), y = g3d_normalize(g3d_v3(m[4], m[5], m[6]));
+        g3d_quat first = g3d_quat_between(g3d_v3(1, 0, 0), x);
+        q = g3d_quat_mul(g3d_quat_between(g3d_quat_rotate(first, g3d_v3(0, 1, 0)), y), first);
+    }
+    return g3d_quat_normalize(q);
+}
+
+/* How far a node is turned at rest, seen from outside the model. */
+static g3d_quat world_turn(const cgltf_node *node)
+{
+    g3d_quat q = { 0, 0, 0, 1 };
+    for (; node; node = node->parent)
+        q = g3d_quat_mul(node_turn(node), q);
+    return q;
+}
+
+/* Our joints are not turned at rest, so what a file says in the axes of a node
+   is changed to the axes of the scene. */
+typedef struct {
+    g3d_channel channel;
+    g3d_quat before, after; /* put around a turn */
+    float above[16];        /* the parent's transform */
+    g3d_vec3 rest, axes[3];
+    float scale[3];
+} rest_frame;
+
+static rest_frame rest_of(const cgltf_node *node, g3d_channel channel)
+{
+    rest_frame f = { .channel = channel, .above = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } };
+    g3d_quat whole = world_turn(node);
+    f.before = world_turn(node->parent);
+    f.after = g3d_quat_inverse(whole);
+    if (node->parent)
+        cgltf_node_transform_world(node->parent, f.above);
+    f.rest = node->has_matrix ? g3d_v3(node->matrix[12], node->matrix[13], node->matrix[14])
+                              : g3d_v3(node->translation[0], node->translation[1], node->translation[2]);
+    for (int i = 0; i < 3; i++) {
+        f.axes[i] = g3d_quat_rotate(whole, g3d_v3(i == 0 ? 1.0f : 0.0f, i == 1 ? 1.0f : 0.0f, i == 2 ? 1.0f : 0.0f));
+        f.scale[i] = node->has_scale && fabsf(node->scale[i]) > 1e-6f ? node->scale[i] : 1;
+    }
+    return f;
+}
+
+static void rest_key(const rest_frame *f, const float *value, float *out)
+{
+    if (f->channel == G3D_TURN) {
+        g3d_quat q = { value[0], value[1], value[2], value[3] };
+        q = g3d_quat_mul(f->before, g3d_quat_mul(g3d_quat_normalize(q), f->after));
+        memcpy(out, &q, sizeof q);
+    } else if (f->channel == G3D_MOVE) {
+        g3d_vec3 to = transform_point(f->above, g3d_v3(value[0], value[1], value[2])), from = transform_point(f->above, f->rest);
+        to = g3d_sub(to, from);
+        memcpy(out, &to, sizeof to);
+    } else {
+        for (int i = 0; i < 3; i++) {
+            out[i] = 0;
+            for (int k = 0; k < 3; k++) {
+                float part = g3d_axis(f->axes[k], i);
+                out[i] += part * part * value[k] / f->scale[k];
+            }
+        }
+    }
+}
+
+static bool channel_of(const cgltf_animation_channel *source, g3d_channel *out)
+{
+    *out = source->target_path == cgltf_animation_path_type_rotation      ? G3D_TURN
+           : source->target_path == cgltf_animation_path_type_translation ? G3D_MOVE
+                                                                          : G3D_SCALE;
+    return source->target_node && (*out != G3D_SCALE || source->target_path == cgltf_animation_path_type_scale);
+}
+
+enum { MAX_FILE_KEYS = 2000000 };
+
+/* Curves become short straight pieces, and steps become very steep ones. */
+static bool read_channel(const cgltf_animation_channel *source, int joint, g3d_clip *clip, int *budget)
+{
+    const cgltf_animation_sampler *sampler = source->sampler;
+    g3d_channel channel;
+    channel_of(source, &channel);
+    size_t width = channel == G3D_TURN ? 4 : 3, count = sampler->input->count;
+    bool cubic = sampler->interpolation == cgltf_interpolation_type_cubic_spline;
+    bool step = sampler->interpolation == cgltf_interpolation_type_step;
+    if (!count || sampler->output->count < count * (cubic ? 3 : 1) || cgltf_num_components(sampler->output->type) != width ||
+        sampler->input->type != cgltf_type_scalar)
+        return g3d_fail("the animation has damaged data");
+    g3d_clip_drop_track(clip, joint, channel);
+    rest_frame frame = rest_of(source->target_node, channel);
+    float last = -1, before[12] = { 0 };
+    for (size_t k = 0; k < count; k++) {
+        float time = 0, values[12] = { 0 }, out[4]; /* incoming slope, value and outgoing slope */
+        if (--*budget < 0)
+            return g3d_fail("the animation has more than %d keys", MAX_FILE_KEYS);
+        cgltf_accessor_read_float(sampler->input, k, &time, 1);
+        for (size_t i = 0; i < (cubic ? 3U : 1U); i++)
+            cgltf_accessor_read_float(sampler->output, cubic ? 3 * k + i : k, values + (cubic ? i : 1) * width, width);
+        bool valid = time >= 0 && time <= 3600 && time > last;
+        for (size_t i = 0; i < 3 * width; i++)
+            valid = valid && fabsf(values[i]) < 1e6f;
+        if (!valid)
+            return g3d_fail("the animation has keys that are not in order, or not valid numbers");
+        if (k && step && time - last > 2e-4f) {
+            rest_key(&frame, before + width, out);
+            g3d_clip_key(clip, joint, channel, time - 1e-4f, out);
+        }
+        int pieces = k && cubic ? (int)ceilf((time - last) * G3D_FRAMES_PER_SECOND) : 1;
+        *budget -= pieces - 1;
+        for (int p = 1; p < pieces && *budget >= 0; p++) {
+            float t = (float)p / (float)pieces, t2 = t * t, t3 = t2 * t, span = time - last, mixed[4] = { 0 };
+            for (size_t i = 0; i < width; i++)
+                mixed[i] = (2 * t3 - 3 * t2 + 1) * before[width + i] + span * (t3 - 2 * t2 + t) * before[2 * width + i] +
+                           (3 * t2 - 2 * t3) * values[width + i] + span * (t3 - t2) * values[i];
+            rest_key(&frame, mixed, out);
+            g3d_clip_key(clip, joint, channel, last + span * t, out);
+        }
+        rest_key(&frame, values + width, out);
+        g3d_clip_key(clip, joint, channel, time, out);
+        memcpy(before, values, sizeof before);
+        last = time;
+    }
+    clip->length = fmaxf(clip->length, last);
+    return true;
+}
+
+/* Clips on the joints that were read. */
+static bool read_clips(g3d_scene *scene, const cgltf_data *data, const int *joints, cJSON *warnings)
+{
+    int budget = MAX_FILE_KEYS;
+    for (size_t a = 0; a < data->animations_count; a++) {
+        const cgltf_animation *source = &data->animations[a];
+        char name[G3D_NAME_MAX];
+        snprintf(name, sizeof name, "%.50s", source->name && *source->name ? source->name : "clip");
+        size_t length = strlen(name);
+        bool marked = length > 5 && !strcmp(name + length - 5, "-loop");
+        if (marked)
+            name[length - 5] = 0;
+        g3d_clip clip = { .length = 0 };
+        unique_name(scene, g3d_scene_find_clip, name, "clip", clip.name);
+        for (size_t i = 0; i < source->channels_count; i++) {
+            const cgltf_animation_channel *channel = &source->channels[i];
+            g3d_channel kind;
+            if (channel->target_path == cgltf_animation_path_type_weights)
+                warn(warnings, "animated morph targets were not kept");
+            if (!channel_of(channel, &kind))
+                continue;
+            int joint = joints[channel->target_node - data->nodes] - 1;
+            if (joint >= 0 && !read_channel(channel, joint, &clip, &budget)) {
+                g3d_clip_free(&clip);
+                return false;
+            }
+        }
+        if (!clip.track_count) {
+            g3d_clip_free(&clip);
+            continue;
+        }
+        clip.length = fmaxf(clip.length, 1e-3f);
+        /* The format has no way to say that a clip repeats. */
+        const char *extras = source->extras.data;
+        cJSON *own = extras ? cJSON_Parse(extras) : NULL;
+        const cJSON *loop = cJSON_GetObjectItemCaseSensitive(own, "loop");
+        float reach = 0;
+        for (int j = 0; j < scene->joint_count; j++)
+            if (scene->joints[j].parent >= 0)
+                reach = fmaxf(reach, g3d_length(g3d_sub(scene->joints[j].at, scene->joints[scene->joints[j].parent].at)));
+        clip.loop = marked || (cJSON_IsBool(loop) ? cJSON_IsTrue(loop) : g3d_clip_jump(scene, &clip) < 0.02f * reach);
+        cJSON_Delete(own);
+        g3d_scene_put_clip(scene, clip);
+    }
+    return true;
+}
+
 /* The first joint of a skin. Its joints may have come without a common one. */
 static bool skin_root(g3d_scene *scene, const cgltf_data *data, const cgltf_skin *skin, int *joints, int *out)
 {
@@ -718,6 +1026,15 @@ static bool read_node(g3d_scene *scene, const cgltf_data *data, const cgltf_node
     int root = -1;
     if (node->skin && !skin_root(scene, data, node->skin, joint_places, &root))
         return false;
+    /* A mesh on a moving node follows it as a whole. */
+    int follows = -1;
+    for (const cgltf_node *up = node; up && !node->skin && follows < 0; up = up->parent) {
+        if (joint_places[up - data->nodes] && !read_joint(scene, data, up, joint_places))
+            return false;
+        follows = joint_places[up - data->nodes] - 1;
+    }
+    for (int up = follows; up >= 0; up = scene->joints[up].parent)
+        root = up;
     float world[16];
     cgltf_node_transform_world(node, world);
     g3d_mesh mesh = g3d_mesh_new();
@@ -758,6 +1075,10 @@ static bool read_node(g3d_scene *scene, const cgltf_data *data, const cgltf_node
             if (node->skin && joints && weights) {
                 g3d_mesh_need_skin(&mesh);
                 mesh.skin[at] = read_weights(data, node->skin, joints, weights, v, joint_places);
+            } else if (follows >= 0) {
+                g3d_mesh_need_skin(&mesh);
+                mesh.skin[at].joint[0] = (uint8_t)follows;
+                mesh.skin[at].weight[0] = 255;
             }
         }
         g3d_face like = { .material = primitive->material ? materials[primitive->material - data->materials] : -1,
@@ -840,6 +1161,12 @@ static bool read_scene(g3d_scene *scene, const cgltf_options *options, const cgl
     for (size_t i = 0; i < data->skins_count; i++)
         for (size_t k = 0; k < data->skins[i].joints_count; k++)
             joints[data->skins[i].joints[k] - data->nodes] = -1;
+    for (size_t i = 0; i < data->animations_count; i++)
+        for (size_t k = 0; k < data->animations[i].channels_count; k++) {
+            g3d_channel ignored;
+            if (channel_of(&data->animations[i].channels[k], &ignored))
+                joints[data->animations[i].channels[k].target_node - data->nodes] = -1;
+        }
     for (size_t i = 0; ok && i < data->images_count; i++)
         ok = read_image(scene, options, folder, &data->images[i], &images[i]);
     for (size_t i = 0; ok && i < data->materials_count; i++)
@@ -848,8 +1175,7 @@ static bool read_scene(g3d_scene *scene, const cgltf_options *options, const cgl
     for (size_t i = 0; ok && i < data->nodes_count; i++)
         if (data->nodes[i].mesh && (!shown || in_scene(&data->nodes[i], shown)))
             ok = read_node(scene, data, &data->nodes[i], materials, joints, objects, warnings);
-    if (ok && data->animations_count)
-        warn(warnings, "the animation was not kept");
+    ok = ok && read_clips(scene, data, joints, warnings);
     free(joints);
     free(images);
     free(materials);

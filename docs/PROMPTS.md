@@ -5,7 +5,7 @@ repository so that it reads [AGENTS.md](../AGENTS.md). Check the "Done when"
 line before moving on. Prompts 1 to 7 make the first usable version. 8 to 15 add
 the remaining realism, animation and compression.
 
-**Status:** 1 to 12 are built. Continue with 13.
+**Status:** 1 to 13 are built. Continue with 14.
 
 Start every session with:
 
@@ -175,7 +175,7 @@ the report shows how much of each card is empty.
 
 *As built:* the `skeleton` and `attach` commands, and `pose`, `joints` and mode `weights`
 in `render`. Joints are not turned at rest, so a clip's rotations are around the axes of
-the scene. Clips from imported files will need converting to that.
+the scene. Clips from imported files are converted to that.
 
 ### 13. Animation
 
@@ -185,6 +185,10 @@ the scene. Clips from imported files will need converting to that.
 > animation on import, and remove keyframes that change nothing on export.
 
 **Done when:** a character walks in a loop without a jump, and the clip plays in a glTF viewer.
+
+*As built:* the `animate` command, with `motion` or `keys` or both, and `clip` and `time` in
+`render`. There is also a run. Feet stay planted: the legs are worked out backwards from where
+the feet should be, and the result says how fast the game must move the character.
 
 ### 14. Compression
 

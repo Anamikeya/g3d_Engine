@@ -39,6 +39,17 @@ static inline float g3d_axis(g3d_vec3 v, int axis) { return axis == 0 ? v.x : ax
 /* Rotation by Euler angles in degrees, applied around X, then Y, then Z. */
 g3d_vec3 g3d_rotate(g3d_vec3 v, g3d_vec3 degrees);
 
+/* Rotations as unit quaternions, which blend without surprises. */
+typedef struct { float x, y, z, w; } g3d_quat;
+g3d_quat g3d_quat_from_degrees(g3d_vec3 degrees);
+g3d_quat g3d_quat_between(g3d_vec3 from, g3d_vec3 to); /* the shortest way */
+g3d_quat g3d_quat_mul(g3d_quat a, g3d_quat b);         /* b first */
+g3d_quat g3d_quat_inverse(g3d_quat q);
+g3d_quat g3d_quat_normalize(g3d_quat q);
+g3d_quat g3d_quat_blend(g3d_quat a, g3d_quat b, float t);
+float g3d_quat_angle(g3d_quat a, g3d_quat b); /* degrees from one to the other */
+g3d_vec3 g3d_quat_rotate(g3d_quat q, g3d_vec3 v);
+
 /* Smooth noise in [-1, 1], identical on every platform for the same seed. */
 float g3d_noise(g3d_vec3 p, int seed);
 uint32_t g3d_hash(uint32_t x);

@@ -33,7 +33,7 @@ images of its work, and exports a file a game engine can load.
 | LODs | Simpler versions for distance, sharing the same materials |
 | Collision | A simple closed shape: box or convex hull |
 | Skeleton | For assets that bend: joints with at most 4 weights per vertex |
-| Animation (planned) | Named clips on the skeleton |
+| Animation | Named clips on the skeleton |
 | Report | Triangles, vertices, materials, texture sizes, file size, and warnings |
 
 ## Realism on a mobile budget
@@ -146,6 +146,7 @@ Dependencies point downwards only. `src/` is C11, in this order:
 | `surface.c` | Reading a material and its normal map at a point |
 | `model.c` | Turning the scene into triangles; LODs; collision hull |
 | `cards.c` | Flat pieces: scattering leaves and grass, laying decals, thinning them for LODs |
+| `animation.c` | Clips: keys, blending, ready-made motions, leaving out needless keys |
 | `skeleton.c` | Which joints move each vertex, and test poses |
 | `scene.c` | Objects, materials, images, trim sheet strips, joints |
 | `cutout.c` | Drawing see-through images: plants, cracks, stains, markings |
@@ -186,6 +187,13 @@ automatic again. At rest no joint is turned, only placed, so a pose is given aro
 of the scene. Before LODs are made the weights are fixed, and simplifying also looks at two
 bent poses, which keeps the rows of vertices that elbows need.
 
+A clip stores how each joint differs from rest: a turn, a move and a scale, as many keys with
+straight blends between them. Curves are turned into such keys when the clip is made, and keys
+that make no visible difference are left out at export. A joint moved by only some of the
+exported clips is put back to rest by the others. Things that move without bending, like a lid,
+are also joints, with `weights` naming one joint, so that the asset stays one draw call. On
+import, moving parts of a model become joints in the same way.
+
 The far-away picture (`impostor`) is drawn at export from the nearest version, front,
 right, back and left, into one image. It is added to a copy of the scene, never to the
 scene itself.
@@ -208,6 +216,9 @@ scene itself.
 - The far-away picture is made for looking from the side, not from above.
 - A joint that twists far narrows the surface around it, as in all games. Spread large
   twists over two joints.
+- glTF cannot say that a clip repeats. Layout `godot` marks it in the name, which Godot reads;
+  in other engines, turn on looping there.
+- Ready-made `walk` and `run` are for two legs. Animate four legs with `keys`.
 - Godot 4 leaves out what is not in the main scene, and Godot 3 shows everything at once.
   Use the export layouts `godot` and `separate`.
 - Imported normals are replaced by ones worked out from a 60 degree angle.

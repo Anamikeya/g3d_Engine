@@ -29,10 +29,12 @@ static bool bone_line(const g3d_scene *scene, int joint, int index, g3d_vec3 *en
     return true;
 }
 
-/* How far a joint's bones are from a point on the surface. */
-static float bone_distance(const g3d_scene *scene, int joint, g3d_vec3 p, g3d_vec3 normal)
+/* How far a joint's bones are from a point on the surface. `straight` ignores
+   the way it faces. */
+static float bone_distance(const g3d_scene *scene, int joint, g3d_vec3 p, g3d_vec3 normal, float *straight)
 {
     float best = FLT_MAX;
+    *straight = FLT_MAX;
     g3d_vec3 from = scene->joints[joint].at, end;
     for (int i = 0; bone_line(scene, joint, i, &end); i++) {
         g3d_vec3 line = g3d_sub(end, from);
@@ -42,6 +44,7 @@ static float bone_distance(const g3d_scene *scene, int joint, g3d_vec3 p, g3d_ve
         /* A bone in front of the surface belongs to another part of the body,
            like the arm that hangs beside a chest. */
         float outside = distance > 0 ? g3d_dot(to, normal) / distance : 0;
+        *straight = fminf(*straight, distance);
         best = fminf(best, distance * (1 + 4 * g3d_clamp(outside + 0.1f, 0, 1)));
     }
     return best;
@@ -130,11 +133,19 @@ g3d_skin *g3d_skin_object(const g3d_scene *scene, const g3d_object *object)
                 normals[v] = g3d_add(normals[v], g3d_face_area_normal(mesh, f));
             }
         float *weights = g3d_alloc((size_t)mesh->vert_count * (size_t)joints, sizeof *weights);
-        float *reach = g3d_alloc((size_t)mesh->vert_count, sizeof *reach), *distance = g3d_alloc((size_t)joints, sizeof *distance);
+        float *reach = g3d_alloc((size_t)mesh->vert_count, sizeof *reach), *distance = g3d_alloc((size_t)joints * 2, sizeof *distance);
+        float *straight = distance + joints;
         for (int v = 0; v < mesh->vert_count; v++) {
             int nearest = 0;
+            float closest = FLT_MAX;
             for (int j = 0; j < joints; j++) {
-                distance[j] = bone_distance(scene, joint_of[j], mesh->verts[v], g3d_normalize(normals[v]));
+                distance[j] = bone_distance(scene, joint_of[j], mesh->verts[v], g3d_normalize(normals[v]), &straight[j]);
+                closest = fminf(closest, straight[j]);
+            }
+            for (int j = 0; j < joints; j++) {
+                /* The inside of a belt faces the body, and still belongs to it. */
+                if (straight[j] > 2 * closest)
+                    distance[j] = 5 * straight[j];
                 nearest = distance[j] < distance[nearest] ? j : nearest;
             }
             /* Only joints next to the nearest one may help, so that one leg
@@ -169,19 +180,31 @@ static g3d_vec3 turn(const g3d_matrix *m, g3d_vec3 d)
     return g3d_add(g3d_mul(m->x, d.x), g3d_add(g3d_mul(m->y, d.y), g3d_mul(m->z, d.z)));
 }
 
-void g3d_pose_matrices(const g3d_scene *scene, const g3d_vec3 *degrees, g3d_matrix *out)
+g3d_pose *g3d_pose_new(const g3d_scene *scene)
+{
+    g3d_pose *pose = g3d_alloc((size_t)scene->joint_count + 1, sizeof *pose);
+    for (int j = 0; j < scene->joint_count; j++) {
+        pose[j].turn.w = 1;
+        pose[j].scale = g3d_v3(1, 1, 1);
+    }
+    return pose;
+}
+
+void g3d_pose_matrices(const g3d_scene *scene, const g3d_pose *pose, g3d_matrix *out)
 {
     /* Parents always come before their children in the list. */
     for (int j = 0; j < scene->joint_count; j++) {
-        g3d_matrix m = { g3d_rotate(g3d_v3(1, 0, 0), degrees[j]), g3d_rotate(g3d_v3(0, 1, 0), degrees[j]),
-                         g3d_rotate(g3d_v3(0, 0, 1), degrees[j]), { 0, 0, 0 } };
-        g3d_vec3 at = scene->joints[j].at, moved = at;
+        const g3d_pose *p = &pose[j];
+        g3d_matrix m = { g3d_mul(g3d_quat_rotate(p->turn, g3d_v3(1, 0, 0)), p->scale.x),
+                         g3d_mul(g3d_quat_rotate(p->turn, g3d_v3(0, 1, 0)), p->scale.y),
+                         g3d_mul(g3d_quat_rotate(p->turn, g3d_v3(0, 0, 1)), p->scale.z), { 0, 0, 0 } };
+        g3d_vec3 at = scene->joints[j].at, moved = g3d_add(at, p->move);
         int parent = scene->joints[j].parent;
         if (parent >= 0) {
             m.x = turn(&out[parent], m.x);
             m.y = turn(&out[parent], m.y);
             m.z = turn(&out[parent], m.z);
-            moved = g3d_add(turn(&out[parent], at), out[parent].at);
+            moved = g3d_add(turn(&out[parent], moved), out[parent].at);
         }
         m.at = g3d_sub(moved, turn(&m, at));
         out[j] = m;

@@ -61,5 +61,17 @@
   {"op": "render", "file": "explorer.png", "view": ["iso", "front"], "joints": true, "size": 768},
   {"op": "render", "file": "explorer_pose.png", "view": ["iso", "right"], "size": 768,
    "pose": {"arm_l": [0, 0, -55], "elbow_l": [0, -60, 0], "arm_r": [0, 30, 25], "elbow_r": [0, 70, 20], "leg_l": [-55, 0, 0], "knee_l": [70, 0, 0], "leg_r": [20, 0, 0], "knee_r": [25, 0, 0], "chest": [0, 15, 0], "head": [0, -15, 0]}},
+  {"op": "animate", "name": "idle", "motion": "idle"},
+  {"op": "animate", "name": "walk", "motion": "walk"},
+  {"op": "animate", "name": "run", "motion": "run"},
+  {"op": "animate", "name": "wave", "motion": "idle", "length": 1.6, "keys": [
+    {"time": 0, "pose": {"arm_r": [0, 0, -60], "elbow_r": [0, 0, -70]}},
+    {"time": 0.4, "pose": {"elbow_r": [0, 0, -35]}},
+    {"time": 0.8, "pose": {"elbow_r": [0, 0, -70]}},
+    {"time": 1.2, "pose": {"elbow_r": [0, 0, -35]}}
+  ]},
+  {"op": "render", "file": "explorer_walk.png", "clip": "walk", "view": ["right", "iso"], "size": 384},
+  {"op": "render", "file": "explorer_run.png", "clip": "run", "view": ["right", "iso"], "size": 384},
+  {"op": "render", "file": "explorer_wave.png", "clip": "wave", "time": [0, 0.4], "view": ["front"], "size": 384},
   {"op": "export", "file": "explorer.glb", "collision": "hull"}
 ]

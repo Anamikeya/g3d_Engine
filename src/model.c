@@ -248,14 +248,14 @@ static void bend_test(const g3d_scene *scene, g3d_vec3 p, const g3d_skin *skin, 
 
 static g3d_matrix *bend_poses(const g3d_scene *scene)
 {
-    g3d_vec3 *degrees = g3d_alloc((size_t)scene->joint_count, sizeof *degrees);
+    g3d_pose *pose = g3d_pose_new(scene);
     g3d_matrix *poses = g3d_alloc((size_t)scene->joint_count * 2, sizeof *poses);
     for (int i = 0; i < 2; i++) {
         for (int j = 0; j < scene->joint_count; j++)
-            degrees[j] = i ? g3d_v3(0, 0, 35) : g3d_v3(35, 0, 0);
-        g3d_pose_matrices(scene, degrees, poses + i * scene->joint_count);
+            pose[j].turn = g3d_quat_from_degrees(i ? g3d_v3(0, 0, 35) : g3d_v3(35, 0, 0));
+        g3d_pose_matrices(scene, pose, poses + i * scene->joint_count);
     }
-    free(degrees);
+    free(pose);
     return poses;
 }
 
@@ -654,6 +654,19 @@ g3d_model g3d_model_reduced(g3d_scene *scene, const bool *use, int triangles, fl
     g3d_model model = reduced(&fixed, use, triangles, max_error, error);
     g3d_scene_free(&fixed);
     return model;
+}
+
+g3d_model g3d_model_clone(const g3d_model *model)
+{
+    g3d_model copy = { g3d_copy(model->parts, (size_t)model->part_count, sizeof *model->parts), model->part_count };
+    for (int p = 0; p < copy.part_count; p++) {
+        g3d_part *part = &copy.parts[p];
+        part->vertices = g3d_copy(part->vertices, (size_t)part->vertex_count, sizeof *part->vertices);
+        part->indices = g3d_copy(part->indices, (size_t)part->index_count, sizeof *part->indices);
+        if (part->flags)
+            part->flags = g3d_copy(part->flags, (size_t)part->index_count / 3, sizeof *part->flags);
+    }
+    return copy;
 }
 
 void g3d_model_pose(g3d_model *model, const g3d_matrix *joints)

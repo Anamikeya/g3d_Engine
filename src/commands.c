@@ -1,5 +1,6 @@
 #include "commands.h"
 
+#include "animation.h"
 #include "bake.h"
 #include "cards.h"
 #include "cutout.h"
@@ -1368,9 +1369,9 @@ static bool read_shares(const g3d_scene *scene, const cJSON *weights, int root, 
     return ok;
 }
 
-static bool run_attach(g3d_session *session, const cJSON *c, cJSON *result)
+/* The skeleton a command is about: the only one, or the one named in 'root'. */
+static bool need_root(const g3d_scene *scene, const cJSON *c, int *out)
 {
-    g3d_scene *scene = &session->scene;
     int root = -1, roots = 0;
     if (!scene->joint_count)
         return g3d_fail("there are no joints yet; make them with 'skeleton'");
@@ -1388,6 +1389,16 @@ static bool run_attach(g3d_session *session, const cJSON *c, cJSON *result)
     } else if (roots > 1) {
         return g3d_fail("there are %d skeletons; name the first joint of one in 'root'", roots);
     }
+    *out = root;
+    return true;
+}
+
+static bool run_attach(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_scene *scene = &session->scene;
+    int root;
+    if (!need_root(scene, c, &root))
+        return false;
     const cJSON *weights = get(c, "weights");
     g3d_skin shares = { { 0 }, { 0 } };
     if (weights && !read_shares(scene, weights, root, &shares))
@@ -1435,6 +1446,248 @@ static bool run_attach(g3d_session *session, const cJSON *c, cJSON *result)
     }
     free(moves);
     return ok;
+}
+
+/* ---- Animation ---- */
+
+#define MOTIONS "idle|walk|run|bob|spin|open|close"
+enum { BOB = 3, SPIN, OPEN, CLOSE };
+
+/* Largest side of what a skeleton moves, to judge distances by. */
+static float skeleton_size(const g3d_scene *scene, int root)
+{
+    g3d_bounds bounds = g3d_bounds_empty();
+    g3d_bounds_add(&bounds, scene->joints[root].at);
+    for (int j = 0; j < scene->joint_count; j++)
+        if (g3d_joint_is_under(scene, j, root))
+            g3d_bounds_add(&bounds, scene->joints[j].at);
+    for (int o = 0; o < scene->object_count; o++)
+        if (scene->objects[o].root == root && scene->objects[o].mesh.vert_count) {
+            g3d_bounds own = g3d_mesh_bounds(&scene->objects[o].mesh);
+            g3d_bounds_add(&bounds, own.min);
+            g3d_bounds_add(&bounds, own.max);
+        }
+    g3d_vec3 size = g3d_sub(bounds.max, bounds.min);
+    return fmaxf(fmaxf(size.x, size.y), fmaxf(size.z, 1e-4f));
+}
+
+/* What one joint does in a list of keys, turned into frames. */
+static bool read_channel(const g3d_scene *scene, const cJSON *keys, int joint, g3d_channel channel, bool linear, g3d_clip *clip)
+{
+    static const char *const names[] = { "pose", "move", "scale" };
+    int total = cJSON_GetArraySize(keys), count = 0;
+    float *times = g3d_alloc((size_t)total + 1, sizeof *times), *values = g3d_alloc(3 * ((size_t)total + 1), sizeof *values);
+    const cJSON *key;
+    bool ok = true;
+    cJSON_ArrayForEach(key, keys)
+    {
+        const cJSON *value = get(get(key, names[channel]), scene->joints[joint].name);
+        float v[3] = { 0, 0, 0 };
+        if (!value)
+            continue;
+        if (channel == G3D_SCALE && cJSON_IsNumber(value) && fabs(value->valuedouble) < 1e6)
+            v[0] = v[1] = v[2] = (float)value->valuedouble;
+        else if (!numbers(value, v, 3))
+            ok = g3d_fail("at %g seconds, the %s of '%s' must be [x, y, z]%s", number(key, "time", 0), names[channel], scene->joints[joint].name,
+                          channel == G3D_TURN ? " in degrees" : channel == G3D_MOVE ? " in metres" : " or one number");
+        if (ok && channel == G3D_SCALE && !(v[0] > 0 && v[1] > 0 && v[2] > 0))
+            ok = g3d_fail("the scale of '%s' must be above 0; use 0.001 to make it vanish", scene->joints[joint].name);
+        if (!ok)
+            break;
+        times[count] = number(key, "time", 0);
+        for (int i = 0; i < 3; i++)
+            values[i * (total + 1) + count] = v[i];
+        count++;
+    }
+    if (ok && count) {
+        /* A loop goes on from the last key to the first one. */
+        bool closed = clip->loop && count > 1 && times[count - 1] < times[0] + clip->length * 0.9999f;
+        if (closed) {
+            times[count] = times[0] + clip->length;
+            for (int i = 0; i < 3; i++)
+                values[i * (total + 1) + count] = values[i * (total + 1)];
+            count++;
+        }
+        /* Frames that also hit every key. */
+        float *stops = g3d_alloc((size_t)count + 2, sizeof *stops);
+        int stop_count = 0;
+        stops[stop_count++] = 0;
+        for (int k = 0; k < count; k++)
+            if (times[k] > stops[stop_count - 1] + 1e-5f && times[k] < clip->length - 1e-5f)
+                stops[stop_count++] = times[k];
+        stops[stop_count++] = clip->length;
+        g3d_clip_drop_track(clip, joint, channel);
+        for (int s = 0; s + 1 < stop_count; s++) {
+            float span = stops[s + 1] - stops[s], turned = 0;
+            for (int k = 0; k + 1 < count; k++)
+                for (int i = 0; i < 3 && channel == G3D_TURN; i++) {
+                    const float *v = values + i * (total + 1) + k;
+                    turned = fmaxf(turned, fabsf(v[1] - v[0]) / (times[k + 1] - times[k]) * span);
+                }
+            int steps = (int)ceilf(fminf(fmaxf(span * G3D_FRAMES_PER_SECOND, turned / 45), 4000));
+            steps = count == 1 || steps < 1 ? 1 : steps;
+            for (int i = 0; i <= steps; i++) {
+                if (i == steps && s + 2 < stop_count)
+                    break; /* the next piece starts with it */
+                float time = i == steps ? stops[s + 1] : stops[s] + span * (float)i / (float)steps, out[3];
+                float at = clip->loop && time < times[0] ? time + clip->length : time;
+                for (int a = 0; a < 3; a++) {
+                    const float *v = values + a * (total + 1);
+                    int k = 0;
+                    while (k + 2 < count && times[k + 1] < at)
+                        k++;
+                    if (linear && count > 1)
+                        out[a] = v[k] + (v[k + 1] - v[k]) * g3d_clamp((at - times[k]) / (times[k + 1] - times[k]), 0, 1);
+                    else
+                        out[a] = g3d_curve(times, v, count, clip->loop ? clip->length : 0, at);
+                }
+                if (channel == G3D_TURN)
+                    g3d_clip_turn(clip, joint, time, g3d_quat_from_degrees(g3d_v3(out[0], out[1], out[2])));
+                else
+                    g3d_clip_key(clip, joint, channel, time, out);
+            }
+        }
+        free(stops);
+    }
+    free(times);
+    free(values);
+    return ok;
+}
+
+static bool read_keys(const g3d_scene *scene, const cJSON *keys, int root, bool linear, g3d_clip *clip)
+{
+    static const char *const names[] = { "pose", "move", "scale" };
+    const cJSON *key, *item;
+    float last = -1;
+    int index = 0;
+    bool any = false, *used = g3d_alloc((size_t)scene->joint_count * G3D_CHANNEL_COUNT, sizeof *used), ok = true;
+    cJSON_ArrayForEach(key, keys)
+    {
+        char where[40];
+        snprintf(where, sizeof where, "key %d: ", index++);
+        ok = ok && (cJSON_IsObject(key) || g3d_fail("%severy key must be an object", where)) && check_parameters("key", key, where);
+        if (!ok)
+            break;
+        float time = number(key, "time", 0);
+        ok = (time > last + 1e-4f || g3d_fail("%skeys must be in order of 'time'", where)) &&
+             (time <= clip->length * 1.0001f || g3d_fail("%s'time' is after the end, which is at %g seconds", where, clip->length));
+        last = time;
+        for (int channel = 0; channel < G3D_CHANNEL_COUNT && ok; channel++) {
+            const cJSON *values = get(key, names[channel]);
+            if (values && !cJSON_IsObject(values))
+                ok = g3d_fail("%s'%s' must be an object like {\"knee_l\": [40, 0, 0]}", where, names[channel]);
+            for (item = ok && values ? values->child : NULL; item && ok; item = item->next) {
+                int joint = need_joint(scene, item->string);
+                ok = joint >= 0 && (g3d_joint_is_under(scene, joint, root) ||
+                                    g3d_fail("joint '%s' belongs to another skeleton", item->string));
+                if (ok)
+                    any = used[joint * G3D_CHANNEL_COUNT + channel] = true;
+            }
+        }
+    }
+    ok = ok && (any || g3d_fail("the keys move no joint; give each a 'pose', 'move' or 'scale'"));
+    for (int j = 0; j < scene->joint_count; j++)
+        for (int channel = 0; channel < G3D_CHANNEL_COUNT; channel++)
+            if (ok && used[j * G3D_CHANNEL_COUNT + channel])
+                ok = read_channel(scene, keys, j, (g3d_channel)channel, linear, clip);
+    free(used);
+    return ok;
+}
+
+static bool make_motion(const g3d_scene *scene, const cJSON *c, int motion, int root, g3d_clip *clip, cJSON *result)
+{
+    if (motion < BOB) {
+        int roles[G3D_ROLE_COUNT];
+        const cJSON *item;
+        g3d_find_roles(scene, root, roles);
+        cJSON_ArrayForEach(item, get(c, "joints"))
+        {
+            int role = 0;
+            while (role < G3D_ROLE_COUNT && item->string && strcmp(g3d_role_names[role], item->string))
+                role++;
+            if (role == G3D_ROLE_COUNT || !cJSON_IsString(item))
+                return g3d_fail("'joints' must be like {\"leg_l\": \"your joint\"}, with these on the left: hips, spine, chest, neck, "
+                                "head, and arm, elbow, hand, leg, knee, foot ending in _l or _r");
+            roles[role] = need_joint(scene, item->valuestring);
+            if (roles[role] < 0)
+                return false;
+            if (!g3d_joint_is_under(scene, roles[role], root))
+                return g3d_fail("joint '%s' belongs to another skeleton", item->valuestring);
+        }
+        float stride = number(c, "stride", 0);
+        if (!g3d_make_gait(scene, root, roles, (g3d_gait)motion, &clip->length, &stride, clip))
+            return false;
+        if (motion) /* so that the game can move it without the feet sliding */
+            put_number(result, "metres_per_second", stride / clip->length);
+        return true;
+    }
+    int joint = get(c, "joint") ? need_joint(scene, string(c, "joint", "")) : root;
+    if (joint < 0)
+        return false;
+    if (!g3d_joint_is_under(scene, joint, root))
+        return g3d_fail("joint '%s' belongs to another skeleton", scene->joints[joint].name);
+    if (motion >= OPEN && !get(c, "joint"))
+        return g3d_fail("'open' and 'close' need the 'joint' that turns, placed at the hinge");
+    int axis = axis_of(c, motion >= OPEN ? "x" : "y");
+    g3d_vec3 along = g3d_v3(axis == 0 ? 1.0f : 0.0f, axis == 1 ? 1.0f : 0.0f, axis == 2 ? 1.0f : 0.0f);
+    float angle = number(c, "angle", motion == SPIN ? 360.0f : 90.0f);
+    float amount = number(c, "amount", 0.05f * skeleton_size(scene, root));
+    clip->length = clip->length > 0 ? clip->length : motion >= OPEN ? 0.8f : 2;
+    clip->loop = motion < OPEN;
+    int frames = (int)ceilf(fmaxf(clip->length * G3D_FRAMES_PER_SECOND, motion == SPIN ? fabsf(angle) / 45 : 8));
+    for (int i = 0; i <= frames; i++) {
+        float t = (float)i / (float)frames, ease = t * t * (3 - 2 * t);
+        if (motion == BOB)
+            g3d_clip_move(clip, joint, t * clip->length, g3d_mul(along, amount * sinf(2 * G3D_PI * t)));
+        else
+            g3d_clip_turn(clip, joint, t * clip->length,
+                          g3d_quat_from_degrees(g3d_mul(along, angle * (motion == SPIN ? t : motion == OPEN ? ease : 1 - ease))));
+    }
+    return true;
+}
+
+static bool run_animate(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    /* Which motions take a parameter, by their place in MOTIONS. */
+    static const struct { const char *name; int motions; const char *text; } only[] = {
+        { "stride", 1 << G3D_WALK | 1 << G3D_RUN, "walk and run" }, { "joints", 1 << G3D_IDLE | 1 << G3D_WALK | 1 << G3D_RUN, "idle, walk and run" },
+        { "joint", 1 << BOB | 1 << SPIN | 1 << OPEN | 1 << CLOSE, "bob, spin, open and close" },
+        { "axis", 1 << BOB | 1 << SPIN | 1 << OPEN | 1 << CLOSE, "bob, spin, open and close" },
+        { "angle", 1 << SPIN | 1 << OPEN | 1 << CLOSE, "spin, open and close" }, { "amount", 1 << BOB, "bob" } };
+    g3d_scene *scene = &session->scene;
+    const cJSON *keys = get(c, "keys");
+    int root, motion = get(c, "motion") ? choice(MOTIONS, string(c, "motion", "")) : -1, count = cJSON_GetArraySize(keys);
+    if (!need_root(scene, c, &root) || !check_new_name(string(c, "name", ""), -1))
+        return false;
+    if (motion < 0 && !keys)
+        return g3d_fail("give a ready-made 'motion', or your own 'keys', or both");
+    if (keys && (!cJSON_IsArray(keys) || !count || count > 1000))
+        return g3d_fail("'keys' must be a list of 1 to 1000 keys, like {\"time\": 0.5, \"pose\": {\"knee_l\": [40, 0, 0]}}");
+    for (size_t i = 0; i < sizeof only / sizeof *only; i++)
+        if (get(c, only[i].name) && (motion < 0 || !(only[i].motions & 1 << motion)))
+            return g3d_fail("'%s' is only for the motions %s", only[i].name, only[i].text);
+
+    g3d_clip clip = { .length = number(c, "length", 0) };
+    snprintf(clip.name, sizeof clip.name, "%s", string(c, "name", ""));
+    bool ok = motion < 0 || make_motion(scene, c, motion, root, &clip, result);
+    clip.loop = boolean(c, "loop", clip.loop);
+    if (ok && clip.length <= 0) {
+        const cJSON *last = cJSON_GetArrayItem(keys, count - 1), *time = get(last, "time");
+        clip.length = cJSON_IsNumber(time) ? (float)time->valuedouble : 0;
+        ok = clip.length > 0.001f || g3d_fail("give the 'length' of the clip in seconds, or a key with a later 'time'");
+    }
+    ok = ok && (!keys || read_keys(scene, keys, root, !strcmp(string(c, "blend", "smooth"), "linear"), &clip));
+    if (!ok) {
+        g3d_clip_free(&clip);
+        return false;
+    }
+    put_number(result, "seconds", clip.length);
+    cJSON_AddBoolToObject(result, "loop", clip.loop);
+    float jump = clip.loop ? g3d_clip_jump(scene, &clip) : 0;
+    if (jump > 0.01f * skeleton_size(scene, root))
+        put_warning(result, "the loop jumps by %.3g metres from its end to its start; make the last key like the first, or leave it out", jump);
+    g3d_scene_put_clip(scene, clip);
+    return true;
 }
 
 /* ---- Baking ---- */
@@ -1618,6 +1871,16 @@ static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
             cJSON_AddItemToArray(joints, entry);
         }
     }
+    if (scene->clip_count) {
+        cJSON *clips = cJSON_AddArrayToObject(result, "clips");
+        for (int i = 0; i < scene->clip_count; i++) {
+            cJSON *entry = cJSON_CreateObject();
+            cJSON_AddStringToObject(entry, "name", scene->clips[i].name);
+            put_number(entry, "seconds", scene->clips[i].length);
+            cJSON_AddBoolToObject(entry, "loop", scene->clips[i].loop);
+            cJSON_AddItemToArray(clips, entry);
+        }
+    }
     cJSON_AddNumberToObject(result, "triangles", triangles);
     cJSON *names = cJSON_AddArrayToObject(result, "materials");
     for (int m = 0; m < scene->material_count; m++)
@@ -1760,7 +2023,7 @@ static bool find_skeleton(const g3d_scene *scene, const bool *use, int *root)
     return true;
 }
 
-static bool read_pose(const g3d_scene *scene, const cJSON *pose, g3d_vec3 *degrees)
+static bool read_pose(const g3d_scene *scene, const cJSON *pose, g3d_pose *out)
 {
     const cJSON *item;
     if (pose && !cJSON_IsObject(pose))
@@ -1773,7 +2036,58 @@ static bool read_pose(const g3d_scene *scene, const cJSON *pose, g3d_vec3 *degre
             return false;
         if (!numbers(item, angles, 3))
             return g3d_fail("the pose of '%s' must be [x, y, z] in degrees", item->string);
-        degrees[joint] = g3d_v3(angles[0], angles[1], angles[2]);
+        out[joint].turn = g3d_quat_from_degrees(g3d_v3(angles[0], angles[1], angles[2]));
+    }
+    return true;
+}
+
+enum { MAX_MOMENTS = 16 };
+
+static int need_clip(const g3d_scene *scene, const char *name)
+{
+    int clip = g3d_scene_find_clip(scene, name);
+    if (clip >= 0)
+        return clip;
+    char names[400] = "";
+    for (int i = 0; i < scene->clip_count && strlen(names) < 300; i++)
+        snprintf(names + strlen(names), sizeof names - strlen(names), "%s%s", i ? ", " : "", scene->clips[i].name);
+    g3d_fail("there is no clip '%s'; %s%s", name, *names ? "the clips are: " : "make one with 'animate'", names);
+    return -1;
+}
+
+/* The moments of a clip to draw: one, a list, or 8 spread over all of it. */
+static bool read_moments(const g3d_scene *scene, const cJSON *c, int *clip, float *moments, int *count)
+{
+    const cJSON *time = get(c, "time"), *item;
+    *clip = -1;
+    *count = 1;
+    if (!get(c, "clip"))
+        return !time || g3d_fail("'time' needs a 'clip'");
+    if (boolean(c, "impostor", false))
+        return g3d_fail("the far-away picture does not move; leave out 'clip'");
+    *clip = need_clip(scene, string(c, "clip", ""));
+    if (*clip < 0)
+        return false;
+    float length = scene->clips[*clip].length;
+    if (!time) {
+        *count = 8;
+        for (int i = 0; i < 8; i++) /* the end of a loop is its start again */
+            moments[i] = length * (float)i / (scene->clips[*clip].loop ? 8.0f : 7.0f);
+        return true;
+    }
+    if (cJSON_IsNumber(time)) {
+        moments[0] = (float)time->valuedouble;
+        return true;
+    }
+    *count = cJSON_GetArraySize(time);
+    if (!cJSON_IsArray(time) || !*count || *count > MAX_MOMENTS)
+        return g3d_fail("'time' must be a number of seconds, or a list of up to %d", MAX_MOMENTS);
+    int i = 0;
+    cJSON_ArrayForEach(item, time)
+    {
+        if (!cJSON_IsNumber(item))
+            return g3d_fail("'time' must list numbers of seconds");
+        moments[i++] = (float)item->valuedouble;
     }
     return true;
 }
@@ -1808,9 +2122,17 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
         cameras[0][0] = number(c, "azimuth", 0);
         cameras[0][1] = number(c, "elevation", 0);
     }
-    int columns = count == 1 ? 1 : count <= 4 ? 2 : count <= 6 ? 3 : 4, rows = (count + columns - 1) / columns;
-    if (size * columns > 4096)
-        return g3d_fail("the image would be %d pixels wide; use a smaller 'size'", size * columns);
+    /* Several moments are drawn as a row for each view. */
+    float moments[MAX_MOMENTS] = { 0 };
+    int clip, moment_count;
+    if (!read_moments(&session->scene, c, &clip, moments, &moment_count))
+        return false;
+    int tiles = count * moment_count, columns = tiles == 1 ? 1 : tiles <= 4 ? 2 : tiles <= 6 ? 3 : 4;
+    if (count > 1 && moment_count > 1)
+        columns = moment_count;
+    int rows = (tiles + columns - 1) / columns;
+    if (size * columns > 4096 || size * rows > 8192)
+        return g3d_fail("the image would be %d x %d pixels; use a smaller 'size'", size * columns, size * rows);
 
     char *path = NULL;
     bool *use;
@@ -1832,25 +2154,37 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
     g3d_mesh *collisions = NULL;
     bool ok = model.part_count || g3d_fail("there is nothing to draw");
     g3d_scene shown = g3d_scene_clone(&session->scene);
-    g3d_mesh bones = g3d_mesh_new();
-    g3d_vec3 *degrees = g3d_alloc((size_t)shown.joint_count, sizeof *degrees);
-    g3d_matrix *joints = g3d_alloc((size_t)shown.joint_count, sizeof *joints);
     int root = -1;
-    ok = ok && find_skeleton(&shown, use, &root) && read_pose(&shown, get(c, "pose"), degrees);
-    ok = ok && (root >= 0 || !(get(c, "pose") || boolean(c, "joints", false)) ||
+    ok = ok && find_skeleton(&shown, use, &root);
+    ok = ok && (root >= 0 || !(get(c, "pose") || get(c, "clip") || boolean(c, "joints", false)) ||
                 g3d_fail("no skeleton moves these objects yet; use 'skeleton' and then 'attach'"));
-    if (ok && root >= 0) {
-        g3d_pose_matrices(&shown, degrees, joints);
-        g3d_model_pose(&model, joints);
+    g3d_model posed[MAX_MOMENTS];
+    g3d_mesh bones[MAX_MOMENTS];
+    int posed_count = 0;
+    g3d_matrix *joints = g3d_alloc((size_t)shown.joint_count, sizeof *joints);
+    for (; ok && root >= 0 && posed_count < moment_count; posed_count++) {
+        g3d_pose *pose = g3d_pose_new(&shown);
+        if (clip >= 0)
+            g3d_clip_sample(&shown.clips[clip], moments[posed_count], pose);
+        ok = read_pose(&shown, get(c, "pose"), pose);
+        g3d_pose_matrices(&shown, pose, joints);
+        free(pose);
+        posed[posed_count] = g3d_model_clone(&model);
+        bones[posed_count] = g3d_mesh_new();
+        g3d_model_pose(&posed[posed_count], joints);
         if (boolean(c, "joints", false))
-            g3d_skeleton_outline(&shown, root, joints, &bones);
+            g3d_skeleton_outline(&shown, root, joints, &bones[posed_count]);
     }
     free(joints);
-    free(degrees);
     if (ok && boolean(c, "impostor", false)) {
-        g3d_model far = make_far(&shown, &model, "preview", 512);
+        g3d_model far = make_far(&shown, posed_count ? &posed[0] : &model, "preview", 512);
         g3d_model_free(&model);
         model = far;
+        for (int i = 0; i < posed_count; i++) {
+            g3d_model_free(&posed[i]);
+            g3d_mesh_free(&bones[i]);
+        }
+        posed_count = 0;
     }
     ok = ok && make_collisions(&session->scene, use, boolean(c, "collision", false), true, &collisions, &collision_count,
                                result);
@@ -1858,13 +2192,15 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
         g3d_view view = { .size = size, .zoom = number(c, "zoom", 1) };
         view.mode = (g3d_render_mode)choice("shaded|wireframe|uv|normals|density|weights", string(c, "mode", "shaded"));
         view.overlay = collision_count ? &collisions[0] : NULL;
-        view.bones = bones.face_count ? &bones : NULL;
+        g3d_view_fit(&view, posed_count ? posed : &model, posed_count ? posed_count : 1);
         int stride = size * columns * 3;
         uint8_t *image = g3d_alloc((size_t)stride * (size_t)(size * rows), 1);
-        for (int i = 0; i < count; i++) {
-            view.azimuth = cameras[i][0];
-            view.elevation = cameras[i][1];
-            g3d_render(&model, &shown, &view,
+        for (int i = 0; i < tiles; i++) {
+            int moment = i % moment_count;
+            view.azimuth = cameras[i / moment_count][0];
+            view.elevation = cameras[i / moment_count][1];
+            view.bones = posed_count && bones[moment].face_count ? &bones[moment] : NULL;
+            g3d_render(posed_count ? &posed[moment] : &model, &shown, &view,
                        image + (size_t)(i / columns * size) * (size_t)stride + (size_t)(i % columns * size * 3), stride);
         }
         G3D_RESERVE(session->previews, session->preview_capacity, session->preview_count + 1);
@@ -1877,14 +2213,22 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
             cJSON_AddStringToObject(result, "file", string(c, "file", ""));
         cJSON_AddNumberToObject(result, "triangles", g3d_model_triangles(&model));
         if (count > 1)
-            cJSON_AddItemToObject(result, "views_left_to_right", cJSON_Duplicate(views, true));
+            cJSON_AddItemToObject(result, moment_count > 1 ? "views_top_to_bottom" : "views_left_to_right", cJSON_Duplicate(views, true));
+        if (moment_count > 1) {
+            cJSON *list = cJSON_AddArrayToObject(result, "seconds_left_to_right");
+            for (int i = 0; i < moment_count; i++)
+                add_rounded(list, moments[i]);
+        }
     }
     for (int i = 0; i < collision_count; i++)
         g3d_mesh_free(&collisions[i]);
     free(collisions);
     g3d_model_free(&model);
     g3d_scene_free(&shown);
-    g3d_mesh_free(&bones);
+    for (int i = 0; i < posed_count; i++) {
+        g3d_model_free(&posed[i]);
+        g3d_mesh_free(&bones[i]);
+    }
     free(use);
     free(path);
     return ok;
@@ -1990,11 +2334,24 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
                             scene->joints[root].name);
     }
 
+    bool *clips = g3d_alloc((size_t)scene->clip_count + 1, sizeof *clips);
+    const cJSON *wanted = get(c, "clips"), *one = cJSON_IsArray(wanted) ? wanted->child : wanted;
+    for (int i = 0; i < scene->clip_count; i++)
+        clips[i] = !wanted;
+    for (; ok && one; one = cJSON_IsArray(wanted) ? one->next : NULL) {
+        int clip = need_clip(scene, one->valuestring);
+        ok = clip >= 0;
+        if (ok)
+            clips[clip] = true;
+    }
+    if (ok && scene->clip_count && root < 0)
+        put_warning(result, "no clips were written, because these objects are not attached to a skeleton");
+
     if (ok) {
         g3d_export options = { .path = path, .name = string(c, "name", name), .textures = textures,
                                .max_texture = integer(c, "max_texture", 1024), .models = models,
                                .model_count = model_count, .collisions = collisions, .collision_count = collision_count,
-                               .root = root, .godot = layout == GODOT };
+                               .root = root, .clips = clips, .godot = layout == GODOT };
         cJSON_AddStringToObject(result, "file", file);
         cJSON *lods = cJSON_AddArrayToObject(result, "lods");
         for (int i = 0; i < model_count; i++) {
@@ -2036,6 +2393,7 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
             sprintf(other, "%.*s%s.glb", (int)strlen(path) - 4, path, ending);
             g3d_export extra = options;
             extra.path = other;
+            extra.clips = NULL;
             extra.name = part;
             extra.models = &models[i % model_count];
             extra.model_count = !last;
@@ -2056,6 +2414,7 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
         cJSON_ArrayForEach(item, warnings) put_warning(result, "%s", item->valuestring);
     }
     cJSON_Delete(warnings);
+    free(clips);
     for (int i = 0; i < model_count; i++)
         g3d_model_free(&models[i]);
     g3d_scene_free(&copy);
@@ -2073,6 +2432,7 @@ static bool run_import(g3d_session *session, const cJSON *c, cJSON *result)
     if (!resolve_path(session, string(c, "file", ""), &path))
         return false;
     cJSON *objects = cJSON_CreateArray(), *warnings = cJSON_CreateArray(), *item, *entries;
+    int clips = session->scene.clip_count;
     bool ok = g3d_gltf_read(&session->scene, path, session->confined, objects, warnings);
     if (ok) {
         entries = cJSON_AddArrayToObject(result, "objects");
@@ -2081,6 +2441,11 @@ static bool run_import(g3d_session *session, const cJSON *c, cJSON *result)
             cJSON *entry = cJSON_CreateObject();
             put_object(entry, &session->scene.objects[g3d_scene_find_object(&session->scene, item->valuestring)]);
             cJSON_AddItemToArray(entries, entry);
+        }
+        if (session->scene.clip_count > clips) {
+            entries = cJSON_AddArrayToObject(result, "clips");
+            for (int i = clips; i < session->scene.clip_count; i++)
+                cJSON_AddItemToArray(entries, cJSON_CreateString(session->scene.clips[i].name));
         }
         cJSON_ArrayForEach(item, warnings) put_warning(result, "%s", item->valuestring);
     }
@@ -2265,6 +2630,25 @@ P attach_parameters[] = { OBJECTS,
     { "softness", NUMBER, false, 0.05, 1, NULL, "How wide it bends around joints. Default 0.5; 0.1 suits robots and armour." },
     { "weights", ANY, false, 0, 0, NULL, "Set by hand: a joint, for parts that do not bend such as a helmet, or up to 4 like {\"neck\": 0.3, \"head\": 0.7}. Default: worked out from the distance to the bones." },
     { "select", ANY, false, 0, 0, NULL, SELECT_HELP " Only these faces get 'weights', or go back to automatic without it. Default: all." }, END };
+P key_parameters[] = {
+    { "time", NUMBER, true, 0, G3D_CLIP_SECONDS, NULL, "" },
+    { "pose", ANY, false, 0, 0, NULL, "" },
+    { "move", ANY, false, 0, 0, NULL, "" },
+    { "scale", ANY, false, 0, 0, NULL, "" }, END };
+P animate_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "Name of the clip, for the game. An existing clip is replaced." },
+    { "motion", CHOICE, false, 0, 0, MOTIONS, "Ready-made. idle, walk and run suit a body with two legs that faces +Z, and move on the spot: the result says how fast the game should move it. bob floats up and down, spin turns on the spot. open and close turn one joint, such as a lid." },
+    { "keys", ANY, false, 0, 0, NULL, "Your own: a list like {\"time\": 0.5, \"pose\": {\"arm_l\": [0, 0, -40]}, \"move\": {\"hips\": [0, -0.05, 0]}, \"scale\": {\"head\": 1.1}}. time is in seconds. pose is in degrees as in 'render', and may pass 180. move is in metres from the rest pose. Name in each key only the joints that have one there. With 'motion', these joints follow the keys instead." },
+    { "length", NUMBER, false, 0.05, G3D_CLIP_SECONDS, NULL, "Seconds. Default: the time of the last key, or what suits the motion; longer legs step more slowly." },
+    { "loop", BOOLEAN, false, 0, 0, NULL, "Repeats: the last key blends into the first. Default true for idle, walk, run, bob and spin." },
+    { "blend", CHOICE, false, 0, 0, "smooth|linear", "How keys run into each other. Default smooth." },
+    { "stride", NUMBER, false, 1e-3, 1e3, NULL, "walk, run: metres covered in one cycle of two steps. Default from the length of the legs." },
+    { "joints", ANY, false, 0, 0, NULL, "idle, walk, run: which joints are which, if their names are unusual: {\"leg_l\": \"your joint\"}. Known are hips, spine, chest, neck, head, and arm, elbow, hand, leg, knee, foot with _l or _r." },
+    { "joint", STRING, false, 0, 0, NULL, "bob, spin, open, close: the joint that moves. Default the first." },
+    AXIS("bob, spin, open, close: Default y, or x for open and close."),
+    { "angle", NUMBER, false, -36000, 36000, NULL, "open, close: degrees from the rest pose, which is shut; default 90. A lid hinged at the back opens with a negative angle around x. spin: default 360." },
+    { "amount", NUMBER, false, 0, 1e3, NULL, "bob: metres up and down. Default 5% of the size." },
+    { "root", STRING, false, 0, 0, NULL, "First joint of the skeleton. Needed only when there are several." }, END };
 P strip_parameters[] = {
     { "name", STRING, true, 0, 0, NULL, "" },
     { "height", NUMBER, false, 0.01, 100, NULL, "" }, SURFACE_PARAMETERS, END };
@@ -2345,6 +2729,8 @@ P render_parameters[] = {
     OBJECTS,
     { "lod", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Draw this distance version. Default 0, the nearest." },
     { "pose", ANY, false, 0, 0, NULL, "Bend it to test a skeleton: {\"elbow_l\": [0, 0, 60], ...}, in degrees around X, then Y, then Z. Children follow." },
+    { "clip", STRING, false, 0, 0, NULL, "Draw moments of this clip, in one image. 'pose' then changes some of its joints." },
+    { "time", ANY, false, 0, 0, NULL, "Seconds into the clip: a number, or a list of up to 16. Default: 8 spread over the clip." },
     { "joints", BOOLEAN, false, 0, 0, NULL, "Draw the skeleton in orange on top." },
     { "impostor", BOOLEAN, false, 0, 0, NULL, "Draw the flat pictures that stand in for the model far away." },
     { "collision", BOOLEAN, false, 0, 0, NULL, "Outline the collision hull in green." }, END };
@@ -2354,6 +2740,7 @@ P export_parameters[] = {
     { "textures", STRING, false, 0, 0, NULL, "Folder beside the file for textures shared between assets. Default: inside the file." },
     { "lods", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Distance versions, each with half the triangles. Default 2." },
     { "layout", CHOICE, false, 0, 0, "one_file|godot|separate", "one_file holds everything, with only the nearest version in its main scene. godot is for Godot 4: the collision becomes a physics body, and Godot makes its own distance versions, so none are written. separate writes them as extra files ending in _LOD1.glb and _collision.glb, for any other engine. Default one_file." },
+    { "clips", NAMES, false, 0, 0, NULL, "Clips to write. Default: all. With layout godot, repeating clips are marked so that Godot loops them." },
     { "impostor", BOOLEAN, false, 0, 0, NULL, "Add a last version of 8 triangles: two crossed pictures of the asset. For trees and buildings that are seen from afar. Default false." },
     { "impostor_size", INTEGER, false, 64, 2048, NULL, "Pixels of its image, which holds 4 sides; a power of two. Default 512." },
     { "collision", CHOICE, false, 0, 0, "none|hull|box|per_object", "Default hull. per_object suits shapes with gaps, like a table." },
@@ -2389,6 +2776,7 @@ static const command commands[] = {
     { "decal", run_decal, CHANGES_SCENE, "Lay a sign, stain or crack over a surface, following its shape.", decal_parameters },
     { "skeleton", run_skeleton, CHANGES_SCENE, "Make joints, so that a game can move the asset.", skeleton_parameters },
     { "attach", run_attach, CHANGES_SCENE, "Let a skeleton move objects. Do this after shaping. Check it with render, using pose and mode weights.", attach_parameters },
+    { "animate", run_animate, CHANGES_SCENE, "Make a clip that moves the joints of a skeleton. Look at it with render and 'clip'.", animate_parameters },
     { "boolean", run_boolean, CHANGES_SCENE, "Cut windows and holes, or fuse shapes. Let cutters stick out of the surface. The new faces are selected, for 'assign' or 'bevel' with 'last'.", boolean_parameters },
     { "shadow", run_shadow, CHANGES_SCENE, "Soft shadows in corners, stored in the vertices of every object. Costs no texture, so it suits trim sheets.", shadow_parameters },
     { "bake", run_bake, CHANGES_SCENE, "Turn detail, shadows, wear and dirt into one set of textures. Do this last: later edits that add faces break it.", bake_parameters },
@@ -2444,15 +2832,20 @@ static bool check_value(const parameter *p, const cJSON *value, const char *wher
 static bool check_parameters(const char *op, const cJSON *c, const char *where)
 {
     /* Items in the lists that some commands take are checked like commands. */
+    bool item_of_list = true;
     const parameter *list = !strcmp(op, "strip") ? strip_parameters : !strcmp(op, "joint") ? joint_parameters
-                                                                                      : find_command(op)->parameters;
+                            : !strcmp(op, "key") ? key_parameters : NULL;
+    if (!list) {
+        list = find_command(op)->parameters;
+        item_of_list = false;
+    }
     const cJSON *item;
     cJSON_ArrayForEach(item, c)
     {
         const parameter *p = list;
         while (p->name && strcmp(p->name, item->string))
             p++;
-        if (!strcmp(item->string, "op") && list != strip_parameters && list != joint_parameters)
+        if (!strcmp(item->string, "op") && !item_of_list)
             continue;
         if (!p->name) {
             char names[300] = "";

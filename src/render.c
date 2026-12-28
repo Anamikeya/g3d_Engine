@@ -216,6 +216,26 @@ static int far_first(const void *a, const void *b)
     return x > y ? -1 : x < y;
 }
 
+void g3d_view_fit(g3d_view *view, const g3d_model *models, int count)
+{
+    g3d_bounds bounds = g3d_bounds_empty();
+    for (int m = 0; m < count; m++) {
+        g3d_bounds own = g3d_model_bounds(&models[m]);
+        g3d_bounds_add(&bounds, own.min);
+        g3d_bounds_add(&bounds, own.max);
+    }
+    for (int i = 0; view->overlay && i < view->overlay->vert_count; i++)
+        g3d_bounds_add(&bounds, view->overlay->verts[i]);
+    view->center = g3d_mul(g3d_add(bounds.min, bounds.max), 0.5f);
+    view->radius = 1e-4f;
+    for (int m = 0; m < count; m++)
+        for (int i = 0; i < models[m].part_count; i++)
+            for (int v = 0; v < models[m].parts[i].vertex_count; v++) {
+                float away = g3d_length(g3d_sub(models[m].parts[i].vertices[v].position, view->center));
+                view->radius = fmaxf(view->radius, away);
+            }
+}
+
 void g3d_render(const g3d_model *model, const g3d_scene *scene, const g3d_view *view, uint8_t *image, int stride)
 {
     canvas c = { 0 };
@@ -229,15 +249,11 @@ void g3d_render(const g3d_model *model, const g3d_scene *scene, const g3d_view *
         c.color[3 * i + 2] = 0.58f - 0.25f * t;
     }
 
-    g3d_bounds bounds = g3d_model_bounds(model);
-    for (int i = 0; view->overlay && i < view->overlay->vert_count; i++)
-        g3d_bounds_add(&bounds, view->overlay->verts[i]);
-    g3d_vec3 center = g3d_mul(g3d_add(bounds.min, bounds.max), 0.5f);
-    float radius = 0;
-    for (int i = 0; i < model->part_count; i++)
-        for (int v = 0; v < model->parts[i].vertex_count; v++)
-            radius = fmaxf(radius, g3d_length(g3d_sub(model->parts[i].vertices[v].position, center)));
-    radius = fmaxf(radius, 1e-4f);
+    g3d_view fitted = *view;
+    if (view->radius <= 0)
+        g3d_view_fit(&fitted, model, 1);
+    g3d_vec3 center = fitted.center;
+    float radius = fitted.radius;
     float azimuth = g3d_radians(view->azimuth), elevation = g3d_radians(g3d_clamp(view->elevation, -90, 90));
     c.back = g3d_v3(sinf(azimuth) * cosf(elevation), sinf(elevation), cosf(azimuth) * cosf(elevation));
     c.right = g3d_v3(cosf(azimuth), 0, -sinf(azimuth));

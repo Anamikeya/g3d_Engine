@@ -31,6 +31,7 @@ typedef struct { g3d_part *parts; int part_count; } g3d_model;
    NULL means all of them. */
 g3d_model g3d_model_new(g3d_scene *scene, const bool *use);
 void g3d_model_free(g3d_model *model);
+g3d_model g3d_model_clone(const g3d_model *model);
 int g3d_model_triangles(const g3d_model *model);
 int g3d_model_vertices(const g3d_model *model);
 g3d_bounds g3d_model_bounds(const g3d_model *model);

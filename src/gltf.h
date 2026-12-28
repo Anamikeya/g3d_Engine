@@ -16,6 +16,7 @@ typedef struct {
     const g3d_model *models; /* nearest first, at most G3D_MAX_LODS + 2 */
     int model_count;
     int root; /* first joint of the skeleton, or -1 */
+    const bool *clips; /* which of the scene's clips to write, or NULL for none */
     const g3d_mesh *collisions;
     int collision_count;
     /* Name the collision the way Godot turns into a body, and put it in the
@@ -27,7 +28,7 @@ typedef struct {
    knowing to `warnings`. */
 bool g3d_gltf_write(const g3d_scene *scene, const g3d_export *options, cJSON *report, cJSON *warnings);
 
-/* Adds the joints, and one object per mesh in the default scene. With `confined`, files next
+/* Adds the joints and clips, and one object per mesh in the default scene. With `confined`, files next
    to the model may be read, but nothing outside its folder. The names of the
    new objects go in `objects`. */
 bool g3d_gltf_read(g3d_scene *scene, const char *path, bool confined, cJSON *objects, cJSON *warnings);

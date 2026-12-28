@@ -1,0 +1,75 @@
+[
+  {"op": "trim_sheet", "name": "treasure", "size": 1024, "covers": 0.8, "strips": [
+    {"name": "boards", "pattern": "planks", "height": 4, "color": "#7a4a26", "color2": "#24140a", "roughness": 0.62, "repeat": 4, "bump": 0.9, "seed": 7},
+    {"name": "iron", "pattern": "metal", "height": 1, "color": "#6d6e72", "color2": "#53331f", "roughness": 0.45, "bump": 0.7},
+    {"name": "gold", "pattern": "metal", "height": 1, "color": "#f0b93a", "color2": "#a86f1c", "roughness": 0.28, "bump": 0.3, "seed": 3}
+  ]},
+
+  {"op": "add", "name": "base", "shape": "box", "size": [0.9, 0.42, 0.55], "at": [0, 0.21, 0]},
+  {"op": "add", "name": "space", "shape": "box", "size": [0.82, 0.42, 0.47], "at": [0, 0.27, 0]},
+  {"op": "assign", "object": ["base", "space"], "material": "treasure", "strip": "boards", "along": "x"},
+  {"op": "boolean", "object": "base", "type": "subtract", "with": "space"},
+  {"op": "add", "name": "band", "shape": "box", "size": [0.07, 0.425, 0.58], "at": [-0.3, 0.2075, 0]},
+  {"op": "add", "name": "space", "shape": "box", "size": [0.2, 0.44, 0.468], "at": [-0.3, 0.26, 0]},
+  {"op": "boolean", "object": "band", "type": "subtract", "with": "space"},
+  {"op": "array", "object": "band", "count": 2, "move": [0.6, 0, 0]},
+  {"op": "assign", "object": "band", "material": "treasure", "strip": "iron"},
+  {"op": "join", "object": ["base", "band"]},
+
+  {"op": "add", "name": "lid", "shape": "prism", "depth": 0.9, "rotate": [0, 90, 0], "at": [0, 0.422, 0],
+   "points": [[-0.275, 0], [0.275, 0], [0.275, 0.05], [0.238, 0.14], [0.16, 0.2], [0.055, 0.23], [-0.055, 0.23], [-0.16, 0.2], [-0.238, 0.14], [-0.275, 0.05]]},
+  {"op": "add", "name": "space", "shape": "prism", "depth": 0.82, "rotate": [0, 90, 0], "at": [0, 0.4, 0],
+   "points": [[-0.235, 0], [0.235, 0], [0.235, 0.07], [0.2, 0.14], [0.12, 0.19], [0, 0.205], [-0.12, 0.19], [-0.2, 0.14], [-0.235, 0.07]]},
+  {"op": "assign", "object": ["lid", "space"], "material": "treasure", "strip": "boards", "along": "x"},
+  {"op": "boolean", "object": "lid", "type": "subtract", "with": "space"},
+  {"op": "add", "name": "strap", "shape": "prism", "depth": 0.07, "rotate": [0, 90, 0], "at": [-0.3, 0.422, 0],
+   "points": [[-0.29, 0.001], [-0.24, 0.001], [-0.24, 0.05], [-0.2, 0.12], [0, 0.18], [0.2, 0.12], [0.24, 0.05], [0.24, 0.001], [0.29, 0.001], [0.29, 0.055], [0.25, 0.152], [0.168, 0.216], [0.058, 0.246], [-0.058, 0.246], [-0.168, 0.216], [-0.25, 0.152], [-0.29, 0.055]]},
+  {"op": "array", "object": "strap", "count": 2, "move": [0.6, 0, 0]},
+  {"op": "assign", "object": "strap", "material": "treasure", "strip": "iron"},
+  {"op": "add", "name": "lock", "shape": "prism", "depth": 0.03, "at": [0, 0.44, 0.288],
+   "points": [[-0.06, 0.06], [-0.06, -0.05], [0, -0.09], [0.06, -0.05], [0.06, 0.06]]},
+  {"op": "assign", "object": "lock", "material": "treasure", "strip": "gold"},
+  {"op": "join", "object": ["lid", "strap", "lock"]},
+
+  {"op": "add", "name": "gold", "shape": "plane", "size": [0.82, 1, 0.47], "at": [0, 0.3, 0]},
+  {"op": "subdivide", "object": "gold", "smooth": false},
+  {"op": "subdivide", "object": "gold", "smooth": false},
+  {"op": "subdivide", "object": "gold", "smooth": false},
+  {"op": "deform", "object": "gold", "type": "roughen", "amount": 0.05, "size": 0.12},
+  {"op": "shade", "object": "gold", "angle": 0},
+  {"op": "add", "name": "coin", "shape": "cylinder", "radius": 0.09, "height": 0.022, "segments": 20, "rotate": [90, 0, 0], "at": [0, 0.52, 0]},
+  {"op": "inset", "object": "coin", "select": {"direction": [0, 0, 1], "angle": 10}, "amount": 0.014, "depth": -0.005},
+  {"op": "inset", "object": "coin", "select": {"direction": [0, 0, -1], "angle": 10}, "amount": 0.014, "depth": -0.005},
+  {"op": "assign", "object": ["gold", "coin"], "material": "treasure", "strip": "gold"},
+
+  {"op": "skeleton", "joints": [
+    {"name": "chest", "at": [0, 0, 0]},
+    {"name": "lid", "parent": "chest", "at": [0, 0.422, -0.28]},
+    {"name": "coin", "parent": "chest", "at": [0, 0.52, 0]}
+  ]},
+  {"op": "attach", "object": ["base", "gold"], "weights": "chest"},
+  {"op": "attach", "object": "lid", "weights": "lid"},
+  {"op": "attach", "object": "coin", "weights": "coin"},
+  {"op": "animate", "name": "open", "keys": [
+    {"time": 0, "pose": {"lid": [0, 0, 0]}, "move": {"coin": [0, -0.15, 0]}, "scale": {"coin": 0.01}},
+    {"time": 0.15, "pose": {"lid": [3, 0, 0]}},
+    {"time": 0.6, "pose": {"lid": [-112, 0, 0]}},
+    {"time": 0.75, "pose": {"lid": [-103, 0, 0]}, "move": {"coin": [0, -0.15, 0]}, "scale": {"coin": 0.01}},
+    {"time": 0.9, "pose": {"lid": [-106, 0, 0]}},
+    {"time": 1.4, "pose": {"coin": [0, 0, 0]}, "move": {"coin": [0, 0.25, 0]}, "scale": {"coin": 1}}
+  ]},
+  {"op": "animate", "name": "opened", "length": 2.4, "loop": true, "keys": [
+    {"time": 0, "pose": {"lid": [-106, 0, 0], "coin": [0, 0, 0]}, "move": {"coin": [0, 0.25, 0]}},
+    {"time": 1.2, "move": {"coin": [0, 0.29, 0]}},
+    {"time": 2.4, "pose": {"coin": [0, 360, 0]}, "move": {"coin": [0, 0.25, 0]}}
+  ]},
+  {"op": "animate", "name": "shut", "motion": "close", "joint": "lid", "angle": -106, "length": 0.5, "keys": [
+    {"time": 0, "scale": {"coin": 0.01}}
+  ]},
+
+  {"op": "shadow", "reach": 0.15},
+  {"op": "render", "file": "treasure.png", "clip": "open", "time": [0, 0.35, 0.6, 1.4], "azimuth": 30, "elevation": 25, "size": 512},
+  {"op": "render", "file": "treasure_opened.png", "clip": "opened", "azimuth": 30, "elevation": 25, "size": 320},
+  {"op": "export", "file": "treasure.glb"},
+  {"op": "export", "file": "treasure_godot.glb", "layout": "godot"}
+]

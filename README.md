@@ -31,6 +31,11 @@ ivy are laid over a plain wall ([examples/old_wall.json](examples/old_wall.json)
 A character with 17 joints. The skeleton is given as a list of points, and the engine works
 out which joints move each part ([examples/explorer.json](examples/explorer.json)).
 
+![The character walking, and a treasure chest that opens](docs/images/animation.png)
+
+The same character with the ready-made walk, and a chest that opens
+([examples/treasure.json](examples/treasure.json)).
+
 ## What works now
 
 - **Modelling:** boxes, round shapes, lathe, tube, outlines with depth and custom
@@ -46,11 +51,12 @@ out which joints move each part ([examples/explorer.json](examples/explorer.json
 - **UVs:** worked out automatically, and again after every edit.
 - **Preview images:** from any side, with wireframe, UV, normal and texture sharpness views.
 - **Skeletons:** joints, automatic weights, parts that stay stiff, and test poses.
+- **Animation:** ready-made idle, walk, run, bob, spin, open and close, or your own keys,
+  with previews of several moments in one image.
 - **Export:** GLB with LODs, a flat picture for far away, a collision shape, and a report against mobile limits.
-- **Import:** GLB and glTF models with their skeleton, without animation.
+- **Import:** GLB and glTF models with their skeleton and animation.
 
-Not there yet: animation and texture compression. [docs/PROMPTS.md](docs/PROMPTS.md)
-has the plan and a prompt for each.
+Not there yet: texture compression. [docs/PROMPTS.md](docs/PROMPTS.md) has the plan.
 
 ## Build
 

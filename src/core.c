@@ -74,6 +74,72 @@ g3d_vec3 g3d_rotate(g3d_vec3 v, g3d_vec3 degrees)
     return g3d_v3(c * v.x - s * v.y, s * v.x + c * v.y, v.z);
 }
 
+g3d_quat g3d_quat_mul(g3d_quat a, g3d_quat b)
+{
+    g3d_quat q = { a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                   a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z };
+    return q;
+}
+
+g3d_quat g3d_quat_inverse(g3d_quat q)
+{
+    g3d_quat out = { -q.x, -q.y, -q.z, q.w };
+    return out;
+}
+
+g3d_quat g3d_quat_normalize(g3d_quat q)
+{
+    float length = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    g3d_quat none = { 0, 0, 0, 1 }, out = { q.x / length, q.y / length, q.z / length, q.w / length };
+    return length > 1e-10f && isfinite(length) ? out : none;
+}
+
+g3d_quat g3d_quat_from_degrees(g3d_vec3 degrees)
+{
+    float x = g3d_radians(degrees.x) / 2, y = g3d_radians(degrees.y) / 2, z = g3d_radians(degrees.z) / 2;
+    g3d_quat about_x = { sinf(x), 0, 0, cosf(x) }, about_y = { 0, sinf(y), 0, cosf(y) }, about_z = { 0, 0, sinf(z), cosf(z) };
+    return g3d_quat_mul(about_z, g3d_quat_mul(about_y, about_x));
+}
+
+g3d_quat g3d_quat_between(g3d_vec3 from, g3d_vec3 to)
+{
+    from = g3d_normalize(from);
+    to = g3d_normalize(to);
+    float along = g3d_dot(from, to);
+    g3d_vec3 axis = g3d_cross(from, to);
+    if (along < -0.9999f) { /* opposite: any axis across will do */
+        axis = g3d_normalize(g3d_cross(from, fabsf(from.x) < 0.7f ? g3d_v3(1, 0, 0) : g3d_v3(0, 1, 0)));
+        along = -1;
+    }
+    g3d_quat q = { axis.x, axis.y, axis.z, 1 + along };
+    return g3d_quat_normalize(q);
+}
+
+g3d_quat g3d_quat_blend(g3d_quat a, g3d_quat b, float t)
+{
+    float along = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w, side = along < 0 ? -1.0f : 1.0f;
+    float angle = acosf(g3d_clamp(fabsf(along), 0, 1)), from = 1 - t, to = t;
+    if (angle > 1e-3f) {
+        from = sinf((1 - t) * angle) / sinf(angle);
+        to = sinf(t * angle) / sinf(angle);
+    }
+    to *= side;
+    g3d_quat q = { from * a.x + to * b.x, from * a.y + to * b.y, from * a.z + to * b.z, from * a.w + to * b.w };
+    return g3d_quat_normalize(q);
+}
+
+float g3d_quat_angle(g3d_quat a, g3d_quat b)
+{
+    g3d_quat d = g3d_quat_mul(g3d_quat_inverse(a), b);
+    return 2 * atan2f(sqrtf(d.x * d.x + d.y * d.y + d.z * d.z), fabsf(d.w)) * (180 / G3D_PI);
+}
+
+g3d_vec3 g3d_quat_rotate(g3d_quat q, g3d_vec3 v)
+{
+    g3d_vec3 u = { q.x, q.y, q.z }, t = g3d_mul(g3d_cross(u, v), 2);
+    return g3d_add(v, g3d_add(g3d_mul(t, q.w), g3d_cross(u, t)));
+}
+
 uint32_t g3d_hash(uint32_t x)
 {
     x ^= x >> 16;

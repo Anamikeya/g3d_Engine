@@ -12,16 +12,36 @@ g3d_scene g3d_scene_clone(const g3d_scene *scene)
     copy.images = g3d_copy(scene->images, (size_t)scene->image_count, sizeof *scene->images);
     copy.strips = g3d_copy(scene->strips, (size_t)scene->strip_count, sizeof *scene->strips);
     copy.joints = g3d_copy(scene->joints, (size_t)scene->joint_count, sizeof *scene->joints);
+    copy.clips = g3d_copy(scene->clips, (size_t)scene->clip_count, sizeof *scene->clips);
     copy.joint_capacity = scene->joint_count;
+    copy.clip_capacity = scene->clip_count;
     copy.strip_capacity = scene->strip_count;
     copy.object_capacity = scene->object_count;
     copy.material_capacity = scene->material_count;
     copy.image_capacity = scene->image_count;
     for (int i = 0; i < copy.object_count; i++)
         copy.objects[i].mesh = g3d_mesh_clone(&scene->objects[i].mesh);
+    for (int i = 0; i < copy.clip_count; i++) {
+        g3d_clip *clip = &copy.clips[i];
+        clip->tracks = g3d_copy(clip->tracks, (size_t)clip->track_count, sizeof *clip->tracks);
+        clip->track_capacity = clip->track_count;
+        for (int t = 0; t < clip->track_count; t++) {
+            g3d_track *track = &clip->tracks[t];
+            track->keys = g3d_copy(track->keys, (size_t)track->count, sizeof *track->keys);
+            track->capacity = track->count;
+        }
+    }
     for (int i = 0; i < copy.image_count; i++)
         g3d_image_retain(copy.images[i]);
     return copy;
+}
+
+void g3d_clip_free(g3d_clip *clip)
+{
+    for (int t = 0; t < clip->track_count; t++)
+        free(clip->tracks[t].keys);
+    free(clip->tracks);
+    memset(clip, 0, sizeof *clip);
 }
 
 void g3d_scene_free(g3d_scene *scene)
@@ -30,6 +50,9 @@ void g3d_scene_free(g3d_scene *scene)
         g3d_mesh_free(&scene->objects[i].mesh);
     for (int i = 0; i < scene->image_count; i++)
         g3d_image_release(scene->images[i]);
+    for (int i = 0; i < scene->clip_count; i++)
+        g3d_clip_free(&scene->clips[i]);
+    free(scene->clips);
     free(scene->objects);
     free(scene->materials);
     free(scene->images);
@@ -66,6 +89,14 @@ int g3d_scene_find_joint(const g3d_scene *scene, const char *name)
 {
     for (int i = 0; i < scene->joint_count; i++)
         if (!strcmp(scene->joints[i].name, name))
+            return i;
+    return -1;
+}
+
+int g3d_scene_find_clip(const g3d_scene *scene, const char *name)
+{
+    for (int i = 0; i < scene->clip_count; i++)
+        if (!strcmp(scene->clips[i].name, name))
             return i;
     return -1;
 }
@@ -119,6 +150,18 @@ int g3d_scene_add_joint(g3d_scene *scene, g3d_joint joint)
     G3D_RESERVE(scene->joints, scene->joint_capacity, scene->joint_count + 1);
     scene->joints[scene->joint_count] = joint;
     return scene->joint_count++;
+}
+
+void g3d_scene_put_clip(g3d_scene *scene, g3d_clip clip)
+{
+    int known = g3d_scene_find_clip(scene, clip.name);
+    if (known >= 0) {
+        g3d_clip_free(&scene->clips[known]);
+        scene->clips[known] = clip;
+        return;
+    }
+    G3D_RESERVE(scene->clips, scene->clip_capacity, scene->clip_count + 1);
+    scene->clips[scene->clip_count++] = clip;
 }
 
 void g3d_scene_remove_object(g3d_scene *scene, int index)

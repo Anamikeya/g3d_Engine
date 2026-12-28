@@ -1,5 +1,6 @@
 /* Run with ctest. Prints each failed check and returns how many there were. */
 #include "commands.h"
+#include "animation.h"
 #include "bake.h"
 #include "gltf.h"
 #include "render.h"
@@ -620,17 +621,13 @@ static void test_cards(void)
 /* Largest distance from the axis of a bent arm to its surface. */
 static float bent_reach(const g3d_model *arm, const g3d_scene *scene)
 {
-    g3d_vec3 degrees[3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 90 } };
+    g3d_pose *pose = g3d_pose_new(scene);
+    pose[2].turn = g3d_quat_from_degrees(g3d_v3(0, 0, 90));
     g3d_matrix joints[3];
-    g3d_pose_matrices(scene, degrees, joints);
-    g3d_model posed = { g3d_alloc((size_t)arm->part_count, sizeof *posed.parts), arm->part_count };
+    g3d_pose_matrices(scene, pose, joints);
+    free(pose);
+    g3d_model posed = g3d_model_clone(arm);
     float most = 0;
-    for (int p = 0; p < arm->part_count; p++) {
-        posed.parts[p] = arm->parts[p];
-        posed.parts[p].flags = NULL;
-        posed.parts[p].vertices = g3d_copy(arm->parts[p].vertices, (size_t)arm->parts[p].vertex_count, sizeof(g3d_vertex));
-        posed.parts[p].indices = g3d_copy(arm->parts[p].indices, (size_t)arm->parts[p].index_count, sizeof(unsigned));
-    }
     g3d_model_pose(&posed, joints);
     for (int p = 0; p < posed.part_count; p++)
         for (int i = 0; i < posed.parts[p].index_count; i += 3) {
@@ -821,6 +818,135 @@ static void test_bake(void)
     g3d_session_free(&s);
 }
 
+/* Where a point that belongs to one joint is, at a moment of a clip. */
+static g3d_vec3 clip_point(const g3d_scene *scene, const char *clip, float time, const char *joint, g3d_vec3 point)
+{
+    g3d_pose *pose = g3d_pose_new(scene);
+    g3d_matrix joints[G3D_MAX_JOINTS];
+    g3d_clip_sample(&scene->clips[g3d_scene_find_clip(scene, clip)], time, pose);
+    g3d_pose_matrices(scene, pose, joints);
+    free(pose);
+    g3d_skin whole = { { (uint8_t)g3d_scene_find_joint(scene, joint), 0, 0, 0 }, { 255, 0, 0, 0 } };
+    return g3d_skin_point(joints, &whole, point);
+}
+
+static void test_animation(void)
+{
+    g3d_session s = g3d_session_new("test_output", true);
+    const float times[4] = { 0, 1, 2, 3 }, values[4] = { 0, 1, 1, 5 };
+    NEAR(g3d_curve(times, values, 4, 0, 1.5f), 1, 1e-6); /* never swings past a point */
+    NEAR(g3d_curve(times, values, 4, 0, 0.5f), 0.5, 1e-6);
+    NEAR(g3d_curve(times, values, 4, 0, 9), 5, 1e-6);
+    g3d_quat turn = g3d_quat_from_degrees(g3d_v3(20, 130, -70));
+    g3d_vec3 a = g3d_quat_rotate(turn, g3d_v3(1, 2, 3)), b = g3d_rotate(g3d_v3(1, 2, 3), g3d_v3(20, 130, -70));
+    NEAR(g3d_length(g3d_sub(a, b)), 0, 1e-5);
+
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"motion\":\"spin\"}]", "skeleton");
+    /* Legs that lean, so that the rest pose is not a special case. */
+    const char *body = "{\"op\":\"skeleton\",\"joints\":[{\"name\":\"Root\",\"at\":[0,0,0],\"bone\":false},{\"name\":\"pelvis\",\"parent\":\"Root\",\"at\":[0,1,0]},"
+        "{\"name\":\"thigh_l\",\"parent\":\"pelvis\",\"at\":[0.1,0.95,0],\"mirror\":true},{\"name\":\"shin_l\",\"parent\":\"thigh_l\",\"at\":[0.1,0.55,0.06],\"mirror\":true},"
+        "{\"name\":\"foot_l\",\"parent\":\"shin_l\",\"at\":[0.1,0.1,-0.02],\"tail\":[0.1,0,0.15],\"mirror\":true}]}";
+    char list[1600];
+    snprintf(list, sizeof list, "[{\"op\":\"add\",\"name\":\"leg\",\"shape\":\"box\",\"size\":[0.1,1,0.1],\"at\":[0.1,0.5,0]},"
+        "{\"op\":\"add\",\"name\":\"shoe\",\"shape\":\"box\",\"size\":[0.1,0.1,0.25],\"at\":[0.1,0.05,0.05]},%s,{\"op\":\"attach\"},"
+        "{\"op\":\"attach\",\"object\":\"shoe\",\"weights\":\"foot_l\"},{\"op\":\"animate\",\"name\":\"walk\",\"motion\":\"walk\"},"
+        "{\"op\":\"animate\",\"name\":\"run\",\"motion\":\"run\",\"length\":0.6,\"stride\":1.5}]", body);
+    expect_ok(&s, list);
+    CHECK(s.scene.clip_count == 2);
+    for (int c = 0; c < 2 && s.scene.clip_count == 2; c++) {
+        const g3d_clip *clip = &s.scene.clips[c];
+        CHECK(clip->loop && g3d_clip_jump(&s.scene, clip) < 1e-4f);
+        /* In the middle of the time on the ground the sole is flat and moves back
+           at one speed. It never goes through the floor. */
+        float from = clip->length * (c ? 0.08f : 0.12f), to = clip->length * (c ? 0.16f : 0.33f), speed = c ? 2.5f : 0;
+        g3d_vec3 heel = g3d_v3(0.1f, 0, -0.075f), toe = g3d_v3(0.1f, 0, 0.175f);
+        g3d_vec3 first = clip_point(&s.scene, clip->name, from, "foot_l", heel), last = clip_point(&s.scene, clip->name, to, "foot_l", heel);
+        if (c)
+            NEAR((first.z - last.z) / (to - from), speed, 0.15);
+        else
+            speed = (first.z - last.z) / (to - from);
+        for (int i = 0; i <= 200; i++) {
+            float time = clip->length * (float)i / 200;
+            g3d_vec3 h = clip_point(&s.scene, clip->name, time, "foot_l", heel), t = clip_point(&s.scene, clip->name, time, "foot_l", toe);
+            CHECK(h.y > -0.004f && t.y > -0.004f);
+            if (!c && time > from && time < to) {
+                NEAR(h.y, 0, 0.004);
+                NEAR(h.z, first.z - speed * (time - from), 0.004);
+            }
+        }
+    }
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"motion\":\"walk\",\"stride\":9}]", "too long");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"motion\":\"walk\",\"joints\":{\"leg\":\"thigh_l\"}}]", "leg_l");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"motion\":\"walk\",\"angle\":9}]", "only for");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\"}]", "keys");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"motion\":\"open\"}]", "hinge");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"keys\":[{\"time\":0,\"pose\":{\"tail\":[0,0,0]}}]}]", "length");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"keys\":[{\"time\":1,\"pose\":{\"tail\":[0,0,0]}}]}]", "no joint");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"keys\":[{\"time\":1,\"pose\":{\"Root\":[0,0]}}]}]", "degrees");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"keys\":[{\"time\":1,\"bend\":{}}]}]", "pose");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"length\":5,\"keys\":[{\"time\":1,\"move\":{\"Root\":[0,0,0]}},{\"time\":0.5}]}]", "order");
+    expect_error(&s, "[{\"op\":\"animate\",\"name\":\"x\",\"keys\":[{\"time\":1,\"scale\":{\"Root\":0}}]}]", "above 0");
+    expect_error(&s, "[{\"op\":\"render\",\"clip\":\"swim\"}]", "walk");
+    expect_error(&s, "[{\"op\":\"render\",\"time\":1}]", "clip");
+    expect_error(&s, "[{\"op\":\"export\",\"file\":\"x.glb\",\"clips\":\"swim\"}]", "walk");
+
+    /* Keys: the values at their times, whole turns, and loops that close. */
+    expect_ok(&s, "[{\"op\":\"animate\",\"name\":\"own\",\"length\":2,\"loop\":true,\"keys\":["
+        "{\"time\":0.5,\"pose\":{\"thigh_l\":[-30,0,0]},\"move\":{\"pelvis\":[0,0.1,0]}},{\"time\":1,\"pose\":{\"thigh_l\":[50,0,0]},\"scale\":{\"pelvis\":2}}]},"
+        "{\"op\":\"animate\",\"name\":\"turn\",\"blend\":\"linear\",\"keys\":[{\"time\":0,\"pose\":{\"Root\":[0,0,0]}},{\"time\":1,\"pose\":{\"Root\":[0,360,0]}}]},"
+        "{\"op\":\"animate\",\"name\":\"spin\",\"motion\":\"spin\",\"angle\":-720},{\"op\":\"animate\",\"name\":\"bob\",\"motion\":\"bob\",\"amount\":0.2},"
+        "{\"op\":\"animate\",\"name\":\"open\",\"motion\":\"open\",\"joint\":\"foot_l\",\"angle\":90,\"length\":1}]");
+    const g3d_clip *own = &s.scene.clips[g3d_scene_find_clip(&s.scene, "own")];
+    CHECK(g3d_clip_jump(&s.scene, own) < 1e-4f);
+    g3d_pose *pose = g3d_pose_new(&s.scene);
+    int thigh = g3d_scene_find_joint(&s.scene, "thigh_l"), pelvis = g3d_scene_find_joint(&s.scene, "pelvis");
+    g3d_clip_sample(own, 0.5f, pose);
+    NEAR(g3d_quat_angle(pose[thigh].turn, g3d_quat_from_degrees(g3d_v3(-30, 0, 0))), 0, 0.1);
+    NEAR(pose[pelvis].move.y, 0.1, 1e-5);
+    NEAR(pose[pelvis].scale.y, 2, 1e-5);
+    g3d_clip_sample(own, 1, pose);
+    NEAR(g3d_quat_angle(pose[thigh].turn, g3d_quat_from_degrees(g3d_v3(50, 0, 0))), 0, 0.1);
+    free(pose);
+    g3d_vec3 half = clip_point(&s.scene, "turn", 0.25f, "Root", g3d_v3(1, 0, 0)); /* a quarter turn to the left */
+    NEAR(half.z, -1, 1e-3);
+    half = clip_point(&s.scene, "spin", 0.25f, "Root", g3d_v3(1, 0, 0));
+    NEAR(half.z, 1, 1e-3);
+    half = clip_point(&s.scene, "bob", 0.5f, "Root", g3d_v3(0, 0, 0));
+    NEAR(half.y, 0.2, 1e-3);
+
+    /* The file gives the same motion back, from fewer keys. */
+    g3d_scene before = g3d_scene_clone(&s.scene);
+    cJSON *answer = run(&s, "[{\"op\":\"render\",\"clip\":\"walk\",\"size\":64,\"view\":[\"front\",\"left\"]},{\"op\":\"render\",\"clip\":\"own\",\"time\":0.3,\"size\":64},"
+        "{\"op\":\"export\",\"file\":\"walk.glb\",\"clips\":[\"walk\",\"own\",\"open\"]},{\"op\":\"export\",\"file\":\"walk2.glb\",\"layout\":\"godot\"},"
+        "{\"op\":\"clear\"},{\"op\":\"import\",\"file\":\"walk2.glb\"},{\"op\":\"inspect\"},{\"op\":\"clear\"},{\"op\":\"import\",\"file\":\"walk.glb\"}]");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+    cJSON_Delete(answer);
+    CHECK(s.scene.clip_count == 3 && s.scene.joint_count == before.joint_count);
+    static const char *const clips[3] = { "walk", "own", "open" };
+    for (int c = 0; c < 3 && s.scene.clip_count == 3; c++) {
+        int was = g3d_scene_find_clip(&before, clips[c]), is = g3d_scene_find_clip(&s.scene, clips[c]);
+        CHECK(is >= 0);
+        if (is < 0)
+            continue;
+        CHECK(s.scene.clips[is].loop == before.clips[was].loop);
+        NEAR(s.scene.clips[is].length, before.clips[was].length, 1e-4);
+        int keys[2] = { 0, 0 };
+        for (int k = 0; k < before.clips[was].track_count; k++)
+            keys[0] += before.clips[was].tracks[k].count;
+        for (int k = 0; k < s.scene.clips[is].track_count; k++)
+            keys[1] += s.scene.clips[is].tracks[k].count;
+        CHECK(c || keys[1] < keys[0]);
+        for (int i = 0; i <= 40; i++) {
+            float time = before.clips[was].length * (float)i / 40;
+            g3d_vec3 one = clip_point(&before, clips[c], time, "foot_l", g3d_v3(0.1f, 0, 0.1f));
+            g3d_vec3 two = clip_point(&s.scene, clips[c], time, "foot_l", g3d_v3(0.1f, 0, 0.1f));
+            NEAR(g3d_length(g3d_sub(one, two)), 0, 0.006);
+        }
+    }
+    g3d_scene_free(&before);
+    g3d_session_free(&s);
+}
+
 int main(void)
 {
     test_shapes();
@@ -834,6 +960,7 @@ int main(void)
     test_boolean();
     test_cards();
     test_skeleton();
+    test_animation();
     if (!failures)
         puts("all checks passed");
     return failures != 0;
