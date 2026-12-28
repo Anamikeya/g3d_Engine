@@ -121,7 +121,9 @@ sheet, written once to `out/kit/textures`.
 In `third_party/`, unmodified: [cJSON](https://github.com/DaveGamble/cJSON),
 [cgltf](https://github.com/jkuhlmann/cgltf) and
 [meshoptimizer](https://github.com/zeux/meshoptimizer) (MIT),
-[stb](https://github.com/nothings/stb) (MIT or public domain), and
-[MikkTSpace](https://github.com/mmikk/MikkTSpace) (zlib).
+[stb](https://github.com/nothings/stb) (MIT or public domain),
+[MikkTSpace](https://github.com/mmikk/MikkTSpace) (zlib), and the needed parts of
+[Basis Universal](https://github.com/BinomialLLC/basis_universal) 1.16.4 (Apache 2.0, with
+[Zstandard](https://github.com/facebook/zstd) under BSD).
 
 Coding agents should read [AGENTS.md](AGENTS.md) before changing the engine.

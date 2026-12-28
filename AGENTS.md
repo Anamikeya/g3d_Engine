@@ -226,8 +226,9 @@ scene itself.
 ### Libraries
 
 All are in `third_party/`, unmodified, so a build needs no download:
-cJSON (JSON), cgltf (reading glTF), MikkTSpace (tangents), stb_image and stb_image_write (images), and
-meshoptimizer (LODs; C++ inside, called through its C interface). Ask before
+cJSON (JSON), cgltf (reading glTF), MikkTSpace (tangents), stb_image and stb_image_write (images),
+meshoptimizer (LODs and compressed meshes; C++ inside, called through its C interface), and
+Basis Universal (KTX2 textures; C++, only used by `ktx2.cpp`). Ask before
 adding another. Never add one with a GPL licence.
 
 ## Coding rules

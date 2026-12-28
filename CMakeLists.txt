@@ -32,6 +32,32 @@ else()
   target_compile_options(third_party PRIVATE -w -fno-sanitize=shift)
 endif()
 
+# Textures for phones (KTX2). Only the parts for writing them and reading them
+# back as plain pixels; what other graphics chips need is switched off.
+set(basis third_party/basis_universal)
+add_library(basis STATIC
+  ${basis}/encoder/basisu_backend.cpp ${basis}/encoder/basisu_basis_file.cpp ${basis}/encoder/basisu_bc7enc.cpp
+  ${basis}/encoder/basisu_comp.cpp ${basis}/encoder/basisu_enc.cpp ${basis}/encoder/basisu_etc.cpp
+  ${basis}/encoder/basisu_frontend.cpp ${basis}/encoder/basisu_gpu_texture.cpp
+  ${basis}/encoder/basisu_kernels_sse.cpp ${basis}/encoder/basisu_opencl.cpp
+  ${basis}/encoder/basisu_pvrtc1_4.cpp ${basis}/encoder/basisu_resample_filters.cpp
+  ${basis}/encoder/basisu_resampler.cpp ${basis}/encoder/basisu_ssim.cpp ${basis}/encoder/basisu_uastc_enc.cpp
+  ${basis}/encoder/jpgd.cpp ${basis}/encoder/pvpngreader.cpp ${basis}/transcoder/basisu_transcoder.cpp
+  ${basis}/zstd/zstd.c)
+target_include_directories(basis SYSTEM PUBLIC ${basis})
+target_compile_definitions(basis PUBLIC BASISU_SUPPORT_SSE=0 BASISU_SUPPORT_OPENCL=0
+  BASISD_SUPPORT_ATC=0 BASISD_SUPPORT_PVRTC2=0 BASISD_SUPPORT_FXT1=0 BASISD_SUPPORT_ASTC=0
+  BASISD_SUPPORT_DXT1=0 BASISD_SUPPORT_DXT5A=0 BASISD_SUPPORT_BC7_MODE5=0)
+if(MSVC)
+  target_compile_options(basis PRIVATE /W0)
+  target_compile_definitions(basis PRIVATE _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(basis PRIVATE -w -fno-strict-aliasing)
+endif()
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(basis PUBLIC Threads::Threads)
+
 add_library(g3d_engine STATIC
   src/core.c src/mesh.c src/shapes.c src/edit.c src/boolean.c src/uv.c src/texture.c src/cutout.c src/cards.c src/scene.c src/skeleton.c
   src/animation.c src/model.c src/bake.c src/surface.c src/render.c src/gltf.c src/commands.c src/mcp.c)
