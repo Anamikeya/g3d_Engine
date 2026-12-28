@@ -1,0 +1,181 @@
+#include "core.h"
+
+#include <errno.h>
+#include <float.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#define make_folder(path) _mkdir(path)
+#else
+#include <sys/stat.h>
+#define make_folder(path) mkdir(path, 0777)
+#endif
+
+static char last_error[512];
+
+bool g3d_fail(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    vsnprintf(last_error, sizeof last_error, format, args);
+    va_end(args);
+    return false;
+}
+
+const char *g3d_error(void) { return last_error; }
+
+static void *checked(void *memory)
+{
+    if (!memory) {
+        fprintf(stderr, "g3d: out of memory\n");
+        exit(70);
+    }
+    return memory;
+}
+
+void *g3d_alloc(size_t count, size_t size)
+{
+    return checked(calloc(count ? count : 1, size ? size : 1));
+}
+
+void *g3d_copy(const void *source, size_t count, size_t size)
+{
+    void *copy = g3d_alloc(count, size);
+    if (count && size)
+        memcpy(copy, source, count * size);
+    return copy;
+}
+
+void g3d_reserve(void **array, int *capacity, int needed, size_t size)
+{
+    if (needed >= 0 && needed <= *capacity)
+        return;
+    int grown = *capacity < 16 ? 16 : *capacity > INT_MAX / 2 ? INT_MAX : *capacity * 2;
+    if (grown < needed)
+        grown = needed;
+    if (needed < 0 || (size_t)grown > SIZE_MAX / size)
+        checked(NULL);
+    *array = checked(realloc(*array, (size_t)grown * size));
+    *capacity = grown;
+}
+
+g3d_vec3 g3d_rotate(g3d_vec3 v, g3d_vec3 degrees)
+{
+    float c = cosf(g3d_radians(degrees.x)), s = sinf(g3d_radians(degrees.x));
+    v = g3d_v3(v.x, c * v.y - s * v.z, s * v.y + c * v.z);
+    c = cosf(g3d_radians(degrees.y)), s = sinf(g3d_radians(degrees.y));
+    v = g3d_v3(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+    c = cosf(g3d_radians(degrees.z)), s = sinf(g3d_radians(degrees.z));
+    return g3d_v3(c * v.x - s * v.y, s * v.x + c * v.y, v.z);
+}
+
+uint32_t g3d_hash(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    return x ^ (x >> 16);
+}
+
+static float lattice(int x, int y, int z, int seed)
+{
+    uint32_t h = g3d_hash((uint32_t)seed);
+    h = g3d_hash(h ^ (uint32_t)x);
+    h = g3d_hash(h ^ (uint32_t)y);
+    h = g3d_hash(h ^ (uint32_t)z);
+    return (float)(h >> 8) / 8388607.5f - 1.0f;
+}
+
+float g3d_noise(g3d_vec3 p, int seed)
+{
+    float fx = floorf(p.x), fy = floorf(p.y), fz = floorf(p.z);
+    int x = (int)fx, y = (int)fy, z = (int)fz;
+    float u = p.x - fx, v = p.y - fy, w = p.z - fz;
+    u = u * u * (3 - 2 * u);
+    v = v * v * (3 - 2 * v);
+    w = w * w * (3 - 2 * w);
+    float sum = 0;
+    for (int i = 0; i < 8; i++) {
+        int dx = i & 1, dy = i >> 1 & 1, dz = i >> 2 & 1;
+        sum += (dx ? u : 1 - u) * (dy ? v : 1 - v) * (dz ? w : 1 - w) * lattice(x + dx, y + dy, z + dz, seed);
+    }
+    return sum;
+}
+
+g3d_bounds g3d_bounds_empty(void)
+{
+    g3d_bounds b = { { FLT_MAX, FLT_MAX, FLT_MAX }, { -FLT_MAX, -FLT_MAX, -FLT_MAX } };
+    return b;
+}
+
+void g3d_bounds_add(g3d_bounds *b, g3d_vec3 p)
+{
+    b->min = g3d_v3(fminf(b->min.x, p.x), fminf(b->min.y, p.y), fminf(b->min.z, p.z));
+    b->max = g3d_v3(fmaxf(b->max.x, p.x), fmaxf(b->max.y, p.y), fmaxf(b->max.z, p.z));
+}
+
+bool g3d_read_file(const char *path, uint8_t **data, size_t *size)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return g3d_fail("cannot open '%s': %s", path, strerror(errno));
+    size_t used = 0, capacity = 1 << 16;
+    uint8_t *buffer = g3d_alloc(capacity, 1);
+    for (;;) {
+        used += fread(buffer + used, 1, capacity - used - 1, file);
+        if (used < capacity - 1)
+            break;
+        capacity *= 2;
+        buffer = checked(realloc(buffer, capacity));
+    }
+    bool failed = ferror(file) != 0;
+    fclose(file);
+    if (failed) {
+        free(buffer);
+        return g3d_fail("cannot read '%s'", path);
+    }
+    buffer[used] = 0;
+    *data = buffer;
+    *size = used;
+    return true;
+}
+
+bool g3d_write_file(const char *path, const void *data, size_t size)
+{
+    size_t length = strlen(path);
+    char *folder = g3d_copy(path, length + 1, 1);
+    for (size_t i = 1; i < length; i++)
+        if (path[i] == '/' || path[i] == '\\') {
+            folder[i] = 0;
+            make_folder(folder); /* a real problem shows up in fopen below */
+            folder[i] = path[i];
+        }
+    free(folder);
+    FILE *file = fopen(path, "wb");
+    if (!file)
+        return g3d_fail("cannot write '%s': %s", path, strerror(errno));
+    bool ok = fwrite(data, 1, size, file) == size;
+    ok = fclose(file) == 0 && ok;
+    return ok || g3d_fail("cannot write '%s': the disk may be full", path);
+}
+
+bool g3d_path_is_inside(const char *path)
+{
+    if (*path == '/' || *path == '\\' || strchr(path, ':'))
+        return false;
+    for (const char *p = path; *p;) {
+        size_t length = strcspn(p, "/\\");
+        /* Windows ignores trailing dots and spaces, so ".. " is ".." too. */
+        if (length >= 2 && p[0] == '.' && p[1] == '.' && strspn(p, ". ") >= length)
+            return false;
+        p += length;
+        p += *p != 0;
+    }
+    return true;
+}

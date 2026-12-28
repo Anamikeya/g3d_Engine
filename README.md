@@ -1,0 +1,89 @@
+# g3d
+
+A 3D modelling engine in C that AI agents use to make game-ready assets for
+mobile games. It has no window: an agent sends commands, looks at rendered
+images of its work, and exports a file for a game engine.
+
+![A treasure chest made by examples/chest.json](docs/images/chest.png)
+
+This chest is one material and 996 triangles, with lighter versions of 450 and
+232. The script that makes it is [examples/chest.json](examples/chest.json).
+
+## What works now
+
+- **Modelling:** boxes, round shapes, lathe, tube, outlines with depth and custom
+  meshes; extrude, inset, bevel, subdivide, mirror, repeat, taper, twist and roughen.
+- **Materials:** generated wood, brick, stone and metal, each with matching color,
+  normal, roughness and occlusion maps; your own PNG and JPEG files.
+- **Trim sheets:** one material and one set of images for a whole kit of assets.
+- **UVs:** worked out automatically, and again after every edit.
+- **Preview images:** from any side, with wireframe, UV and normal views.
+- **Export:** GLB with LODs, a collision shape, and a report against mobile limits.
+- **Import:** GLB and glTF models, without their skeleton and animation.
+
+Not there yet: baking, edge wear, cutting shapes out of each other, decals, leaf
+cards, skeletons, animation and texture compression. [docs/PROMPTS.md](docs/PROMPTS.md)
+has the plan and a prompt for each.
+
+## Build
+
+You need CMake 3.16 or newer and a C and C++ compiler. On Windows, Visual Studio
+with "Desktop development with C++" has both. Nothing else is downloaded.
+
+```
+cmake -S . -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release
+```
+
+The program is `build/g3d`, or `build\Release\g3d.exe` with Visual Studio.
+
+## Use it from an AI agent
+
+Add it to an MCP client, such as Claude Code, Claude Desktop or Cursor. Files are
+read and written only inside the `--root` folder.
+
+```json
+{
+  "mcpServers": {
+    "g3d": {
+      "command": "C:\\path\\to\\g3d.exe",
+      "args": ["mcp", "--root", "C:\\path\\to\\assets"]
+    }
+  }
+}
+```
+
+Then ask for an asset, for example with the prompt at the end of
+[docs/PROMPTS.md](docs/PROMPTS.md).
+
+## Use it from the command line
+
+```
+g3d run examples/kit.json --root out    run a script
+g3d help                                list the commands
+g3d help bevel                          explain one command
+```
+
+![A rock, crate and barrel made by examples/kit.json](docs/images/kit.png)
+
+`examples/kit.json` makes three assets. The crate and the barrel share one trim
+sheet, written once to `out/kit/textures`.
+
+## Using the exported files
+
+- The default scene holds the nearest version. The `all_parts` scene also has the
+  LODs (`_LOD1`, `_LOD2`) and the collision shape (`_collision`).
+- LODs are linked with the `MSFT_lod` extension. Engines that do not know it show
+  only the nearest version, so connect the LODs by name there.
+- Phones cannot use PNG directly. Let your game engine compress the textures to
+  ASTC or ETC2 when it builds the game.
+
+## Libraries
+
+In `third_party/`, unmodified: [cJSON](https://github.com/DaveGamble/cJSON),
+[cgltf](https://github.com/jkuhlmann/cgltf) and
+[meshoptimizer](https://github.com/zeux/meshoptimizer) (MIT), and
+[stb](https://github.com/nothings/stb) (MIT or public domain).
+
+Coding agents should read [AGENTS.md](AGENTS.md) before changing the engine.

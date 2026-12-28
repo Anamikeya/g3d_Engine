@@ -1,0 +1,1848 @@
+#include "commands.h"
+
+#include "gltf.h"
+#include "render.h"
+
+#include <float.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define HISTORY_LIMIT 20
+
+/* ---- Reading parameters. The table has already checked their types. ---- */
+
+static const cJSON *get(const cJSON *c, const char *key) { return cJSON_GetObjectItemCaseSensitive(c, key); }
+
+static float number(const cJSON *c, const char *key, float fallback)
+{
+    const cJSON *item = get(c, key);
+    return item ? (float)item->valuedouble : fallback;
+}
+
+static int integer(const cJSON *c, const char *key, int fallback)
+{
+    const cJSON *item = get(c, key);
+    return item ? item->valueint : fallback;
+}
+
+static bool boolean(const cJSON *c, const char *key, bool fallback)
+{
+    const cJSON *item = get(c, key);
+    return item ? cJSON_IsTrue(item) : fallback;
+}
+
+static const char *string(const cJSON *c, const char *key, const char *fallback)
+{
+    const cJSON *item = get(c, key);
+    return item ? item->valuestring : fallback;
+}
+
+static bool numbers(const cJSON *item, float *out, int count)
+{
+    if (!cJSON_IsArray(item) || cJSON_GetArraySize(item) != count)
+        return false;
+    const cJSON *value;
+    cJSON_ArrayForEach(value, item)
+    {
+        if (!cJSON_IsNumber(value) || !(fabs(value->valuedouble) <= 1e6))
+            return false;
+        *out++ = (float)value->valuedouble;
+    }
+    return true;
+}
+
+static g3d_vec3 vector(const cJSON *c, const char *key, g3d_vec3 fallback)
+{
+    numbers(get(c, key), &fallback.x, 3);
+    return fallback;
+}
+
+static bool parse_color(const char *text, float *rgba)
+{
+    size_t length = strlen(text);
+    if (text[0] != '#' || (length != 7 && length != 9) || strspn(text + 1, "0123456789abcdefABCDEF") != length - 1)
+        return false;
+    for (size_t i = 0; i < 4; i++) {
+        char pair[3] = { 'f', 'f', 0 };
+        if (1 + 2 * i < length)
+            memcpy(pair, text + 1 + 2 * i, 2);
+        rgba[i] = (float)strtol(pair, NULL, 16) / 255.0f;
+    }
+    return true;
+}
+
+static uint32_t color_code(const cJSON *c, const char *key, const char *fallback)
+{
+    return (uint32_t)strtoul(string(c, key, fallback) + 1, NULL, 16);
+}
+
+static int axis_of(const cJSON *c, const char *fallback) { return string(c, "axis", fallback)[0] - 'x'; }
+
+/* Position of a string in a list like "a|b|c", or -1. */
+static int choice(const char *choices, const char *value)
+{
+    size_t length = strlen(value);
+    for (int i = 0;; i++) {
+        size_t size = strcspn(choices, "|");
+        if (size == length && !strncmp(choices, value, length))
+            return i;
+        if (!choices[size])
+            return -1;
+        choices += size + 1;
+    }
+}
+
+/* ---- Results ---- */
+
+static void add_rounded(cJSON *array, double value)
+{
+    cJSON_AddItemToArray(array, cJSON_CreateNumber(floor(value * 10000 + 0.5) / 10000));
+}
+
+static void put_number(cJSON *result, const char *key, double value)
+{
+    cJSON_AddNumberToObject(result, key, floor(value * 10000 + 0.5) / 10000);
+}
+
+static void put_vector(cJSON *result, const char *key, g3d_vec3 v)
+{
+    cJSON *array = cJSON_AddArrayToObject(result, key);
+    add_rounded(array, v.x);
+    add_rounded(array, v.y);
+    add_rounded(array, v.z);
+}
+
+static void put_warning(cJSON *result, const char *format, ...)
+{
+    char text[400];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    cJSON *list = cJSON_GetObjectItemCaseSensitive(result, "warnings");
+    if (!list)
+        list = cJSON_AddArrayToObject(result, "warnings");
+    cJSON_AddItemToArray(list, cJSON_CreateString(text));
+}
+
+static void put_object(cJSON *result, const g3d_object *object)
+{
+    g3d_bounds bounds = g3d_mesh_bounds(&object->mesh);
+    cJSON_AddStringToObject(result, "object", object->name);
+    cJSON_AddNumberToObject(result, "faces", object->mesh.face_count);
+    cJSON_AddNumberToObject(result, "triangles", g3d_mesh_triangles(&object->mesh));
+    if (!object->mesh.face_count)
+        return;
+    put_vector(result, "min", bounds.min);
+    put_vector(result, "max", bounds.max);
+    g3d_check check = g3d_mesh_check(&object->mesh);
+    if (check.open_edges)
+        cJSON_AddNumberToObject(result, "open_edges", check.open_edges);
+    if (check.bad_edges)
+        cJSON_AddNumberToObject(result, "bad_edges", check.bad_edges);
+}
+
+/* ---- Finding things ---- */
+
+static bool resolve_path(const g3d_session *session, const char *path, char **out)
+{
+    if (!*path)
+        return g3d_fail("the file name is empty");
+    if (session->confined && !g3d_path_is_inside(path))
+        return g3d_fail("'%s' is outside the project folder; use a relative path without '..'", path);
+    bool absolute = path[0] == '/' || path[0] == '\\' || (path[0] && path[1] == ':');
+    const char *root = absolute ? "" : session->root;
+    size_t size = strlen(root) + strlen(path) + 2;
+    *out = g3d_alloc(size, 1);
+    snprintf(*out, size, "%s%s%s", root, *root ? "/" : "", path);
+    return true;
+}
+
+static g3d_object *find_object(g3d_session *session, const char *name)
+{
+    int index = g3d_scene_find_object(&session->scene, name);
+    if (index >= 0)
+        return &session->scene.objects[index];
+    char list[300] = "";
+    for (int i = 0; i < session->scene.object_count && strlen(list) < 200; i++) {
+        strcat(list, i ? ", " : "");
+        strcat(list, session->scene.objects[i].name);
+    }
+    g3d_fail("there is no object '%s'; the scene has: %s", name, *list ? list : "nothing yet");
+    return NULL;
+}
+
+static g3d_object *target(g3d_session *session, const cJSON *c) { return find_object(session, string(c, "object", "")); }
+
+/* Flags for the objects named by a string or list; all when it is absent. */
+static bool find_objects(g3d_session *session, const cJSON *names, bool **out)
+{
+    int count = session->scene.object_count;
+    bool *use = g3d_alloc((size_t)count, sizeof *use);
+    bool ok = true;
+    if (!names) {
+        for (int i = 0; i < count; i++)
+            use[i] = true;
+    } else if (cJSON_IsString(names)) {
+        const g3d_object *object = find_object(session, names->valuestring);
+        ok = object != NULL;
+        if (ok)
+            use[object - session->scene.objects] = true;
+    } else {
+        const cJSON *name;
+        cJSON_ArrayForEach(name, names)
+        {
+            const g3d_object *object = ok ? find_object(session, name->valuestring) : NULL;
+            ok = ok && object;
+            if (object)
+                use[object - session->scene.objects] = true;
+        }
+    }
+    if (ok && !count)
+        ok = g3d_fail("the scene is empty; use 'add' first");
+    if (!ok) {
+        free(use);
+        return false;
+    }
+    *out = use;
+    return true;
+}
+
+static bool check_new_name(const char *name, int taken)
+{
+    if (!*name || strlen(name) >= G3D_NAME_MAX - 12)
+        return g3d_fail("a name needs 1 to %d characters", G3D_NAME_MAX - 13);
+    return taken < 0 || g3d_fail("the name '%s' is already used", name);
+}
+
+/* ---- Selecting faces ---- */
+
+#define SIDES "right|left|top|bottom|front|back"
+#define SELECT_HELP \
+    "Which faces. A word: all, last (made by the last edit), rest (all others), top, bottom, left, right, front, back, sides. Or an " \
+    "object whose conditions must all hold: direction [x,y,z] or a side, angle (degrees from it, default 45), " \
+    "furthest (a side: only faces at that end), min and max [x,y,z] (region holding the face centre), material, " \
+    "faces [ids from inspect]."
+
+static bool side_direction(const char *name, g3d_vec3 *out)
+{
+    int side = choice(SIDES, name);
+    if (side < 0)
+        return false;
+    float sign = side & 1 ? -1.0f : 1.0f;
+    *out = g3d_v3(side / 2 == 0 ? sign : 0, side / 2 == 1 ? sign : 0, side / 2 == 2 ? sign : 0);
+    return true;
+}
+
+static void keep_direction(g3d_mesh *mesh, g3d_vec3 direction, float angle)
+{
+    float limit = cosf(g3d_radians(angle)) - 1e-4f;
+    for (int f = 0; f < mesh->face_count; f++)
+        if (g3d_dot(g3d_face_normal(mesh, f), g3d_normalize(direction)) < limit)
+            mesh->faces[f].selected = false;
+}
+
+static bool keep_furthest(g3d_mesh *mesh, const char *side)
+{
+    g3d_vec3 direction;
+    if (!side_direction(side, &direction))
+        return g3d_fail("'furthest' must be one of: " SIDES);
+    float limit = -FLT_MAX;
+    g3d_bounds bounds = g3d_mesh_bounds(mesh);
+    float tolerance = 1e-3f * g3d_length(g3d_sub(bounds.max, bounds.min));
+    for (int f = 0; f < mesh->face_count; f++)
+        if (mesh->faces[f].selected)
+            limit = fmaxf(limit, g3d_dot(g3d_face_center(mesh, f), direction));
+    for (int f = 0; f < mesh->face_count; f++)
+        if (g3d_dot(g3d_face_center(mesh, f), direction) < limit - tolerance)
+            mesh->faces[f].selected = false;
+    return true;
+}
+
+static bool select_word(g3d_mesh *mesh, const char *word)
+{
+    g3d_vec3 direction;
+    if (!strcmp(word, "last"))
+        return true;
+    bool rest = !strcmp(word, "rest");
+    for (int f = 0; f < mesh->face_count; f++)
+        mesh->faces[f].selected = !rest || !mesh->faces[f].selected;
+    if (rest)
+        return true;
+    if (side_direction(word, &direction))
+        keep_direction(mesh, direction, 45);
+    else if (!strcmp(word, "sides"))
+        for (int f = 0; f < mesh->face_count; f++)
+            mesh->faces[f].selected = fabsf(g3d_face_normal(mesh, f).y) < 0.7f;
+    else if (strcmp(word, "all"))
+        return g3d_fail("'select' cannot be '%s'; use all, last, rest, sides, " SIDES ", or an object", word);
+    return true;
+}
+
+static bool select_filter(const g3d_scene *scene, g3d_mesh *mesh, const cJSON *filter)
+{
+    const cJSON *item = get(filter, "faces");
+    if (item) {
+        const cJSON *id;
+        for (int f = 0; f < mesh->face_count; f++)
+            mesh->faces[f].selected = false;
+        if (!cJSON_IsArray(item))
+            return g3d_fail("'faces' must be a list of face ids");
+        cJSON_ArrayForEach(id, item)
+        {
+            if (!cJSON_IsNumber(id) || id->valueint < 0 || id->valueint >= mesh->face_count)
+                return g3d_fail("face ids go from 0 to %d; get them from inspect with faces: true",
+                                mesh->face_count - 1);
+            mesh->faces[id->valueint].selected = true;
+        }
+    }
+    float angle = 45;
+    if ((item = get(filter, "angle"))) {
+        if (!cJSON_IsNumber(item) || item->valuedouble <= 0 || item->valuedouble > 180)
+            return g3d_fail("'angle' must be a number of degrees up to 180");
+        angle = (float)item->valuedouble;
+    }
+    if ((item = get(filter, "direction"))) {
+        g3d_vec3 direction;
+        if (!numbers(item, &direction.x, 3) && !(cJSON_IsString(item) && side_direction(item->valuestring, &direction)))
+            return g3d_fail("'direction' must be [x, y, z] or one of: " SIDES);
+        keep_direction(mesh, direction, angle);
+    }
+    for (int end = 0; end < 2; end++) {
+        g3d_vec3 limit;
+        if (!(item = get(filter, end ? "max" : "min")))
+            continue;
+        if (!numbers(item, &limit.x, 3))
+            return g3d_fail("'min' and 'max' must be [x, y, z]");
+        for (int f = 0; f < mesh->face_count; f++) {
+            g3d_vec3 d = g3d_mul(g3d_sub(g3d_face_center(mesh, f), limit), end ? -1.0f : 1.0f);
+            if (d.x < -1e-5f || d.y < -1e-5f || d.z < -1e-5f)
+                mesh->faces[f].selected = false;
+        }
+    }
+    if ((item = get(filter, "material"))) {
+        int material = cJSON_IsString(item) ? g3d_scene_find_material(scene, item->valuestring) : -1;
+        if (material < 0)
+            return g3d_fail("'material' in select must name an existing material");
+        for (int f = 0; f < mesh->face_count; f++)
+            if (mesh->faces[f].material != material)
+                mesh->faces[f].selected = false;
+    }
+    if ((item = get(filter, "furthest")))
+        return keep_furthest(mesh, cJSON_IsString(item) ? item->valuestring : "");
+    return true;
+}
+
+/* Sets the `selected` flags. Returns the number of faces, or 0 on failure. */
+static int select_faces(const g3d_scene *scene, g3d_object *object, const cJSON *c)
+{
+    static const char *const known = "direction|angle|furthest|min|max|material|faces";
+    const cJSON *select = get(c, "select");
+    g3d_mesh *mesh = &object->mesh;
+    const char *word = cJSON_IsString(select) ? select->valuestring : "all";
+    if (select && !cJSON_IsString(select) && !cJSON_IsObject(select))
+        return g3d_fail("'select' must be a word or an object; see help for this command");
+    if (!select_word(mesh, word))
+        return 0;
+    if (cJSON_IsObject(select)) {
+        const cJSON *item;
+        cJSON_ArrayForEach(item, select) if (choice(known, item->string) < 0) return g3d_fail(
+            "'select' has no condition '%s'; it accepts: %s", item->string, known);
+        if (!select_filter(scene, mesh, select))
+            return 0;
+    }
+    int count = 0;
+    for (int f = 0; f < mesh->face_count; f++)
+        count += mesh->faces[f].selected;
+    return count ? count : (int)g3d_fail("no face of '%s' matches 'select'", object->name);
+}
+
+/* ---- Shapes ---- */
+
+static bool read_points(const cJSON *c, const char *key, int minimum, int width, float **out, int *count)
+{
+    const cJSON *list = get(c, key), *item;
+    int size = cJSON_GetArraySize(list), used = 0;
+    if (!cJSON_IsArray(list) || size < minimum || size > 100000)
+        return g3d_fail("'%s' must be a list of at least %d points", key, minimum);
+    float *points = g3d_alloc((size_t)size, (size_t)width * sizeof *points);
+    cJSON_ArrayForEach(item, list)
+    {
+        if (!numbers(item, points + used * width, width)) {
+            free(points);
+            return g3d_fail("point %d of '%s' must be a list of %d numbers", used, key, width);
+        }
+        used++;
+    }
+    *out = points;
+    *count = size;
+    return true;
+}
+
+static bool make_tube(const cJSON *c, g3d_mesh *mesh)
+{
+    float *path;
+    int count;
+    if (!read_points(c, "points", 2, 3, &path, &count))
+        return false;
+    float *radii = g3d_alloc((size_t)count, sizeof *radii);
+    for (int i = 0; i < count; i++)
+        radii[i] = number(c, "radius", 0.1f);
+    const cJSON *list = get(c, "radii");
+    bool ok = !list || numbers(list, radii, count) || g3d_fail("'radii' needs one number per point (%d)", count);
+    for (int i = 0; ok && i < count; i++)
+        ok = radii[i] >= 0 || g3d_fail("radius %d is negative", i);
+    ok = ok && g3d_shape_tube(mesh, (const g3d_vec3 *)path, radii, count, integer(c, "segments", 8));
+    free(radii);
+    free(path);
+    return ok;
+}
+
+static bool make_custom(const cJSON *c, g3d_mesh *mesh)
+{
+    float *points;
+    int count, index = 0;
+    if (!read_points(c, "points", 3, 3, &points, &count))
+        return false;
+    for (int i = 0; i < count; i++)
+        g3d_mesh_vertex(mesh, g3d_v3(points[3 * i], points[3 * i + 1], points[3 * i + 2]));
+    free(points);
+    const cJSON *face, *id;
+    cJSON_ArrayForEach(face, get(c, "faces"))
+    {
+        int corners[64], used = 0;
+        cJSON_ArrayForEach(id, face)
+        {
+            if (used == 64 || !cJSON_IsNumber(id) || id->valueint < 0 || id->valueint >= count)
+                return g3d_fail("face %d must list up to 64 point numbers from 0 to %d", index, count - 1);
+            corners[used++] = id->valueint;
+        }
+        if (g3d_mesh_face(mesh, corners, used, NULL) < 0)
+            return g3d_fail("face %d needs at least 3 different points", index);
+        index++;
+    }
+    return index > 0 || g3d_fail("shape 'mesh' needs 'faces': lists of point numbers, counter-clockwise from outside");
+}
+
+#define SHAPES "box|plane|cylinder|cone|sphere|icosphere|torus|lathe|tube|prism|mesh"
+
+static bool make_shape(const cJSON *c, g3d_mesh *mesh)
+{
+    int shape = choice(SHAPES, string(c, "shape", "box")), segments = integer(c, "segments", 16);
+    float radius = number(c, "radius", 0.5f), height = number(c, "height", 1), *points;
+    g3d_vec3 size = vector(c, "size", g3d_v3(1, 1, 1));
+    int count;
+    if (size.x <= 0 || size.y <= 0 || size.z <= 0)
+        return g3d_fail("'size' must be above 0 on every axis");
+    bool ok = true;
+    switch (shape) {
+    case 0: g3d_shape_box(mesh, size); return true;
+    case 1: g3d_shape_plane(mesh, size.x, size.z); return true;
+    case 2:
+    case 3: {
+        g3d_vec2 profile[2] = { { radius, -height / 2 }, { shape == 3 ? number(c, "top", 0) : number(c, "top", radius), height / 2 } };
+        return g3d_shape_lathe(mesh, profile, 2, segments, false);
+    }
+    case 4: {
+        int rings = segments / 2 < 3 ? 3 : segments / 2;
+        g3d_vec2 *profile = g3d_alloc((size_t)rings + 1, sizeof *profile);
+        for (int i = 0; i <= rings; i++) {
+            float a = G3D_PI * (float)i / (float)rings;
+            profile[i] = g3d_v2(i && i < rings ? radius * sinf(a) : 0, -radius * cosf(a));
+        }
+        ok = g3d_shape_lathe(mesh, profile, rings + 1, segments, false);
+        free(profile);
+        return ok;
+    }
+    case 5: g3d_shape_icosphere(mesh, radius, integer(c, "detail", 2)); return true;
+    case 6: {
+        float thickness = number(c, "thickness", radius / 4);
+        if (thickness >= radius)
+            return g3d_fail("'thickness' (%g) must be smaller than 'radius' (%g)", thickness, radius);
+        g3d_shape_torus(mesh, radius, thickness, segments, integer(c, "sides", 8));
+        return true;
+    }
+    case 7:
+        if (!read_points(c, "points", 2, 2, &points, &count))
+            return false;
+        ok = g3d_shape_lathe(mesh, (const g3d_vec2 *)points, count, segments, boolean(c, "loop", false));
+        free(points);
+        return ok;
+    case 8: return make_tube(c, mesh);
+    case 9:
+        if (!read_points(c, "points", 3, 2, &points, &count))
+            return false;
+        ok = g3d_shape_prism(mesh, (const g3d_vec2 *)points, count, number(c, "depth", 0.1f));
+        free(points);
+        return ok;
+    default: return make_custom(c, mesh);
+    }
+}
+
+static bool run_add(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    const char *name = string(c, "name", "");
+    if (!check_new_name(name, g3d_scene_find_object(&session->scene, name)))
+        return false;
+    g3d_mesh mesh = g3d_mesh_new();
+    if (!make_shape(c, &mesh)) {
+        g3d_mesh_free(&mesh);
+        return false;
+    }
+    g3d_vec3 at = vector(c, "at", g3d_v3(0, 0, 0)), rotate = vector(c, "rotate", g3d_v3(0, 0, 0));
+    for (int v = 0; v < mesh.vert_count; v++)
+        mesh.verts[v] = g3d_add(g3d_rotate(mesh.verts[v], rotate), at);
+    for (int f = 0; f < mesh.face_count; f++)
+        mesh.faces[f].selected = true;
+    put_object(result, g3d_scene_add_object(&session->scene, name, mesh));
+    return true;
+}
+
+/* ---- Edits ---- */
+
+static void moved(g3d_mesh *mesh)
+{
+    if (mesh->uv_method != G3D_UV_IMPORTED)
+        mesh->uv_valid = false;
+}
+
+static bool run_transform(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    if (!object || !select_faces(&session->scene, object, c))
+        return false;
+    g3d_mesh *mesh = &object->mesh;
+    bool *use = g3d_alloc((size_t)mesh->vert_count, sizeof *use);
+    g3d_bounds bounds = g3d_bounds_empty();
+    for (int f = 0; f < mesh->face_count; f++)
+        for (int i = 0; mesh->faces[f].selected && i < mesh->faces[f].count; i++) {
+            int v = mesh->corners[mesh->faces[f].first + i].vertex;
+            use[v] = true;
+            g3d_bounds_add(&bounds, mesh->verts[v]);
+        }
+    g3d_vec3 pivot = vector(c, "pivot", g3d_mul(g3d_add(bounds.min, bounds.max), 0.5f));
+    g3d_vec3 move = vector(c, "move", g3d_v3(0, 0, 0)), rotate = vector(c, "rotate", g3d_v3(0, 0, 0));
+    g3d_vec3 scale = { 1, 1, 1 };
+    const cJSON *item = get(c, "scale");
+    if (cJSON_IsNumber(item))
+        scale = g3d_mul(scale, (float)item->valuedouble);
+    else if (item && !numbers(item, &scale.x, 3)) {
+        free(use);
+        return g3d_fail("'scale' must be a number or [x, y, z]");
+    }
+    if (scale.x * scale.y * scale.z == 0) {
+        free(use);
+        return g3d_fail("'scale' cannot be 0");
+    }
+    for (int v = 0; v < mesh->vert_count; v++) {
+        if (!use[v])
+            continue;
+        g3d_vec3 p = g3d_sub(mesh->verts[v], pivot);
+        p = g3d_rotate(g3d_v3(p.x * scale.x, p.y * scale.y, p.z * scale.z), rotate);
+        mesh->verts[v] = g3d_add(g3d_add(p, pivot), move);
+    }
+    free(use);
+    if (scale.x * scale.y * scale.z < 0 && !get(c, "select"))
+        g3d_mesh_flip(mesh);
+    moved(mesh);
+    put_object(result, object);
+    return true;
+}
+
+static bool run_extrude(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    if (!object || !select_faces(&session->scene, object, c))
+        return false;
+    g3d_vec3 direction = vector(c, "direction", g3d_v3(0, 0, 0));
+    if (get(c, "direction") && g3d_length(direction) < 1e-6f)
+        return g3d_fail("'direction' cannot be zero");
+    g3d_extrude(&object->mesh, number(c, "distance", 0), get(c, "direction") ? &direction : NULL, number(c, "scale", 1));
+    put_object(result, object);
+    return true;
+}
+
+static bool run_inset(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    if (!object || !select_faces(&session->scene, object, c) ||
+        !g3d_inset(&object->mesh, number(c, "amount", 0), number(c, "depth", 0)))
+        return false;
+    put_object(result, object);
+    return true;
+}
+
+static bool run_bevel(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    float amount = number(c, "amount", 0), used = amount;
+    if (!object || !select_faces(&session->scene, object, c) || !g3d_bevel(&object->mesh, &used, number(c, "angle", 30)))
+        return false;
+    put_object(result, object);
+    if (used != amount)
+        put_warning(result, "a bevel of %g does not fit, so %.4g was used", amount, used);
+    return true;
+}
+
+static bool run_subdivide(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    if (!object)
+        return false;
+    for (int i = 0; i < integer(c, "levels", 1); i++)
+        if (!g3d_subdivide(&object->mesh, boolean(c, "smooth", true)))
+            return false;
+    put_object(result, object);
+    return true;
+}
+
+static bool run_delete_faces(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    int count = object ? select_faces(&session->scene, object, c) : 0;
+    if (!count)
+        return false;
+    if (count == object->mesh.face_count)
+        return g3d_fail("this would delete every face; use 'delete' to remove the object");
+    g3d_delete_selected(&object->mesh);
+    put_object(result, object);
+    return true;
+}
+
+static bool run_mirror(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    if (!object)
+        return false;
+    g3d_mirror(&object->mesh, axis_of(c, "x"), number(c, "offset", 0));
+    put_object(result, object);
+    return true;
+}
+
+static bool run_array(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    if (!object)
+        return false;
+    int count = integer(c, "count", 2);
+    if (object->mesh.face_count > G3D_MAX_FACES / count)
+        return g3d_fail("the result would have more than %d faces", G3D_MAX_FACES);
+    g3d_vec3 move = vector(c, "move", g3d_v3(0, 0, 0)), rotate = vector(c, "rotate", g3d_v3(0, 0, 0));
+    g3d_vec3 pivot = vector(c, "pivot", g3d_v3(0, 0, 0));
+    if (g3d_length(move) + g3d_length(rotate) == 0)
+        return g3d_fail("give 'move' or 'rotate', or the copies would all be in the same place");
+    g3d_mesh copy = g3d_mesh_clone(&object->mesh);
+    for (int i = 1; i < count; i++) {
+        for (int v = 0; v < copy.vert_count; v++)
+            copy.verts[v] = g3d_add(g3d_add(g3d_rotate(g3d_sub(copy.verts[v], pivot), rotate), pivot), move);
+        g3d_mesh_append(&object->mesh, &copy);
+    }
+    g3d_mesh_free(&copy);
+    moved(&object->mesh);
+    put_object(result, object);
+    return true;
+}
+
+static bool run_deform(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    if (!object)
+        return false;
+    int type = choice("taper|twist|roughen", string(c, "type", ""));
+    const char *needed[3] = { "factor", "angle", "amount" };
+    if (!get(c, needed[type]))
+        return g3d_fail("deform type '%s' needs '%s'", string(c, "type", ""), needed[type]);
+    if (type == 0)
+        g3d_taper(&object->mesh, axis_of(c, "y"), number(c, "factor", 1));
+    else if (type == 1)
+        g3d_twist(&object->mesh, axis_of(c, "y"), number(c, "angle", 0));
+    else
+        g3d_roughen(&object->mesh, number(c, "amount", 0), number(c, "size", 0.25f), integer(c, "seed", 1));
+    put_object(result, object);
+    return true;
+}
+
+static bool run_shade(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    bool *use;
+    if (!find_objects(session, get(c, "object"), &use))
+        return false;
+    for (int i = 0; i < session->scene.object_count; i++)
+        if (use[i])
+            session->scene.objects[i].mesh.smooth_angle = number(c, "angle", 30);
+    free(use);
+    put_number(result, "angle", number(c, "angle", 30));
+    return true;
+}
+
+static bool run_flip(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    if (!object)
+        return false;
+    g3d_mesh_flip(&object->mesh);
+    moved(&object->mesh);
+    put_object(result, object);
+    return true;
+}
+
+static bool run_duplicate(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    const char *name = string(c, "name", "");
+    if (!object || !check_new_name(name, g3d_scene_find_object(&session->scene, name)))
+        return false;
+    g3d_mesh mesh = g3d_mesh_clone(&object->mesh);
+    g3d_vec3 move = vector(c, "move", g3d_v3(0, 0, 0));
+    for (int v = 0; v < mesh.vert_count; v++)
+        mesh.verts[v] = g3d_add(mesh.verts[v], move);
+    moved(&mesh);
+    put_object(result, g3d_scene_add_object(&session->scene, name, mesh));
+    return true;
+}
+
+static bool run_join(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    bool *use;
+    const cJSON *names = get(c, "object");
+    if (!find_objects(session, names, &use))
+        return false;
+    g3d_scene *scene = &session->scene;
+    int into = -1, count = 0;
+    for (int i = 0; i < scene->object_count; i++) {
+        count += use[i];
+        into = into < 0 && use[i] ? i : into;
+    }
+    if (count < 2) {
+        free(use);
+        return g3d_fail("join needs at least two different objects");
+    }
+    for (int i = scene->object_count - 1; i > into; i--)
+        if (use[i]) {
+            g3d_mesh_append(&scene->objects[into].mesh, &scene->objects[i].mesh);
+            g3d_scene_remove_object(scene, i);
+        }
+    free(use);
+    moved(&scene->objects[into].mesh);
+    const char *name = string(c, "name", scene->objects[into].name);
+    int taken = g3d_scene_find_object(scene, name);
+    if (!check_new_name(name, taken == into ? -1 : taken))
+        return false;
+    if (name != scene->objects[into].name)
+        snprintf(scene->objects[into].name, G3D_NAME_MAX, "%s", name);
+    put_object(result, &scene->objects[into]);
+    return true;
+}
+
+static bool run_delete(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    bool *use;
+    if (!find_objects(session, get(c, "object"), &use))
+        return false;
+    int count = 0;
+    for (int i = session->scene.object_count - 1; i >= 0; i--)
+        if (use[i]) {
+            g3d_scene_remove_object(&session->scene, i);
+            count++;
+        }
+    free(use);
+    cJSON_AddNumberToObject(result, "deleted", count);
+    return true;
+}
+
+static bool run_uv(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_object *object = target(session, c);
+    if (!object)
+        return false;
+    g3d_mesh *mesh = &object->mesh;
+    mesh->uv_method = (g3d_uv_method)choice("smart|box|planar|cylinder", string(c, "method", "smart"));
+    mesh->uv_scale = number(c, "scale", 1);
+    mesh->uv_axis = axis_of(c, "y");
+    mesh->uv_valid = false;
+    g3d_mesh_update_uv(mesh, session->scene.strips);
+    g3d_bounds bounds = g3d_bounds_empty();
+    for (int i = 0; i < mesh->corner_count; i++)
+        g3d_bounds_add(&bounds, g3d_v3(mesh->corners[i].uv.x, mesh->corners[i].uv.y, 0));
+    cJSON_AddStringToObject(result, "object", object->name);
+    cJSON *range = cJSON_AddArrayToObject(result, "uv_range");
+    add_rounded(range, bounds.min.x);
+    add_rounded(range, bounds.min.y);
+    add_rounded(range, bounds.max.x);
+    add_rounded(range, bounds.max.y);
+    return true;
+}
+
+/* ---- Materials ---- */
+
+/* Existing material to change, or a new one. */
+static int material_slot(g3d_scene *scene, const char *name)
+{
+    int index = g3d_scene_find_material(scene, name);
+    if (index >= 0)
+        return index;
+    return check_new_name(name, -1) ? g3d_scene_add_material(scene, g3d_material_default(name)) : -1;
+}
+
+static bool load_map(g3d_session *session, const char *file, int *index)
+{
+    char *path;
+    uint8_t *data;
+    size_t size;
+    if (!resolve_path(session, file, &path))
+        return false;
+    bool ok = g3d_read_file(path, &data, &size);
+    free(path);
+    if (!ok)
+        return false;
+    const char *slash = strrchr(file, '/'), *back = strrchr(file, '\\');
+    slash = back > slash ? back : slash;
+    char stem[G3D_NAME_MAX], name[G3D_NAME_MAX];
+    snprintf(stem, sizeof stem, "%.40s", slash ? slash + 1 : file);
+    char *dot = strrchr(stem, '.');
+    if (dot && dot != stem)
+        *dot = 0;
+    snprintf(name, sizeof name, "%s", stem);
+    for (int i = 2; g3d_scene_find_image(&session->scene, name) >= 0; i++)
+        snprintf(name, sizeof name, "%.40s_%d", stem, i);
+    g3d_image *image;
+    ok = g3d_image_decode(data, size, name, &image);
+    free(data);
+    if (ok)
+        *index = g3d_scene_add_image(&session->scene, image);
+    return ok;
+}
+
+static bool run_material(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    int index = material_slot(&session->scene, string(c, "name", ""));
+    if (index < 0)
+        return false;
+    g3d_material m = session->scene.materials[index];
+    const char *color = string(c, "color", NULL), *emissive = string(c, "emissive", NULL);
+    float rgba[4];
+    if (color) {
+        parse_color(color, rgba);
+        for (int i = 0; i < 4; i++)
+            m.color[i] = i < 3 ? g3d_to_linear(rgba[i]) : rgba[i];
+        if (rgba[3] < 1 && !get(c, "alpha"))
+            m.alpha = G3D_BLEND;
+    }
+    if (emissive) {
+        parse_color(emissive, rgba);
+        for (int i = 0; i < 3; i++)
+            m.emissive[i] = g3d_to_linear(rgba[i]);
+    }
+    m.metallic = number(c, "metallic", m.metallic);
+    m.roughness = number(c, "roughness", m.roughness);
+    m.double_sided = boolean(c, "double_sided", m.double_sided);
+    if (get(c, "alpha"))
+        m.alpha = (g3d_alpha)choice("opaque|cutout|blend", string(c, "alpha", "opaque"));
+    static const char *const maps[G3D_MAP_COUNT] = { "color_map", "surface_map", "normal_map", "occlusion_map",
+                                                     "emissive_map" };
+    for (int i = 0; i < G3D_MAP_COUNT; i++)
+        if (get(c, maps[i]) && !load_map(session, string(c, maps[i], ""), &m.maps[i]))
+            return false;
+    session->scene.materials[index] = m;
+    cJSON_AddStringToObject(result, "material", m.name);
+    if (m.metallic > 0.05f && m.metallic < 0.95f && m.maps[G3D_MAP_SURFACE] < 0)
+        put_warning(result, "real surfaces are either metal (1) or not (0); %g looks unnatural", m.metallic);
+    return true;
+}
+
+#define PATTERNS "rough|planks|bricks|metal|checker|gradient"
+
+static g3d_surface read_surface(const cJSON *c, int seed)
+{
+    g3d_surface s = { 0 };
+    s.pattern = (g3d_pattern)choice(PATTERNS, string(c, "pattern", "rough"));
+    bool metal = s.pattern == G3D_METAL;
+    static const int repeats[] = { 6, 5, 8, 2, 8, 1 };
+    s.color = color_code(c, "color", metal ? "#9a9a98" : "#8d8272");
+    s.color2 = color_code(c, "color2", metal ? "#5d4a3a" : "#4a4138");
+    s.roughness = number(c, "roughness", metal ? 0.45f : 0.75f);
+    s.metallic = number(c, "metallic", metal ? 1.0f : 0.0f);
+    s.bump = number(c, "bump", 0.5f);
+    s.repeat = integer(c, "repeat", repeats[s.pattern]);
+    s.seed = integer(c, "seed", seed);
+    s.height = number(c, "height", 1);
+    return s;
+}
+
+/* Gives a material a freshly generated set of images. */
+static int surface_material(g3d_session *session, const char *name, const g3d_surface *surfaces, int count, int size)
+{
+    g3d_scene *scene = &session->scene;
+    int index = material_slot(scene, name);
+    if (index < 0)
+        return -1;
+    g3d_image *images[G3D_SET_COUNT];
+    int slots[G3D_SET_COUNT];
+    g3d_surface_images(name, surfaces, count, size, images);
+    for (int i = 0; i < G3D_SET_COUNT; i++) {
+        slots[i] = g3d_scene_find_image(scene, images[i]->name);
+        if (slots[i] >= 0) {
+            g3d_image_release(scene->images[slots[i]]);
+            scene->images[slots[i]] = images[i];
+        } else {
+            slots[i] = g3d_scene_add_image(scene, images[i]);
+        }
+    }
+    g3d_material *m = &scene->materials[index];
+    m->maps[G3D_MAP_COLOR] = slots[G3D_SET_COLOR];
+    m->maps[G3D_MAP_NORMAL] = slots[G3D_SET_NORMAL];
+    m->maps[G3D_MAP_SURFACE] = m->maps[G3D_MAP_OCCLUSION] = slots[G3D_SET_SURFACE];
+    m->metallic = m->roughness = 1; /* the images hold the values */
+    for (int i = 0; i < 4; i++)
+        m->color[i] = 1;
+    return index;
+}
+
+static bool power_of_two(int size) { return (size & (size - 1)) == 0 || g3d_fail("'size' must be 64, 128, 256, 512, 1024 or 2048"); }
+
+static bool run_surface(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    const char *name = string(c, "name", "");
+    g3d_surface surface = read_surface(c, 1);
+    if (!power_of_two(integer(c, "size", 512)) || surface_material(session, name, &surface, 1, integer(c, "size", 512)) < 0)
+        return false;
+    cJSON_AddStringToObject(result, "material", name);
+    return true;
+}
+
+static bool check_parameters(const char *op, const cJSON *c, const char *where);
+
+static bool run_trim_sheet(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    const cJSON *strips = get(c, "strips"), *strip;
+    const char *name = string(c, "name", "");
+    int count = cJSON_GetArraySize(strips), size = integer(c, "size", 1024), used = 0;
+    if (!cJSON_IsArray(strips) || count < 2 || count > 16)
+        return g3d_fail("'strips' must be a list of 2 to 16 strips; for a single surface use 'surface'");
+    if (!power_of_two(size))
+        return false;
+    if (g3d_scene_find_material(&session->scene, name) >= 0)
+        return g3d_fail("the name '%s' is already used by a material", name);
+    g3d_surface surfaces[16];
+    float total = 0;
+    cJSON_ArrayForEach(strip, strips)
+    {
+        char where[40];
+        snprintf(where, sizeof where, "strip %d: ", used);
+        if (!cJSON_IsObject(strip) || !check_parameters("strip", strip, where))
+            return cJSON_IsObject(strip) ? false : g3d_fail("strip %d must be an object", used);
+        surfaces[used] = read_surface(strip, used + 1);
+        total += surfaces[used++].height;
+    }
+    for (int i = 0; i < count; i++)
+        if (surfaces[i].height / total < 4 * G3D_STRIP_PADDING)
+            return g3d_fail("strip %d is too thin; raise its 'height'", i);
+    int material = surface_material(session, name, surfaces, count, size);
+    if (material < 0)
+        return false;
+    cJSON_AddStringToObject(result, "material", name);
+    cJSON *list = cJSON_AddArrayToObject(result, "strips");
+    float top = 0;
+    int i = 0;
+    cJSON_ArrayForEach(strip, strips)
+    {
+        const char *strip_name = string(strip, "name", "");
+        if (!check_new_name(strip_name, g3d_scene_find_strip(&session->scene, material, strip_name)))
+            return false;
+        g3d_strip entry = { .material = material };
+        float share = surfaces[i++].height / total;
+        snprintf(entry.name, sizeof entry.name, "%s", strip_name);
+        entry.density = 1 / number(c, "covers", 1);
+        entry.top = top + G3D_STRIP_PADDING;
+        entry.bottom = top + share - G3D_STRIP_PADDING;
+        top += share;
+        g3d_scene_add_strip(&session->scene, entry);
+        cJSON_AddItemToArray(list, cJSON_CreateString(strip_name));
+    }
+    return true;
+}
+
+static bool run_assign(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_scene *scene = &session->scene;
+    const char *name = string(c, "material", ""), *strip_name = string(c, "strip", NULL);
+    int material = g3d_scene_find_material(scene, name), strip = -1, faces = 0;
+    if (material < 0)
+        return g3d_fail("there is no material '%s'; make it with 'material', 'surface' or 'trim_sheet'", name);
+    if (strip_name) {
+        strip = g3d_scene_find_strip(scene, material, strip_name);
+        if (strip < 0)
+            return g3d_fail("material '%s' has no strip '%s'", name, strip_name);
+    }
+    g3d_vec3 along = { 0, 0, 0 };
+    if (get(c, "along")) {
+        int axis = string(c, "along", "x")[0] - 'x';
+        along = g3d_v3(axis == 0, axis == 1, axis == 2);
+    }
+    bool *use;
+    if (!find_objects(session, get(c, "object"), &use))
+        return false;
+    for (int i = 0; i < scene->object_count; i++) {
+        if (!use[i])
+            continue;
+        g3d_mesh *mesh = &scene->objects[i].mesh;
+        /* Painting is not an edit, so it leaves "last" as it was. */
+        bool *last = g3d_alloc((size_t)mesh->face_count, sizeof *last);
+        for (int f = 0; f < mesh->face_count; f++)
+            last[f] = mesh->faces[f].selected;
+        int count = select_faces(scene, &scene->objects[i], c);
+        if (!count) {
+            free(last);
+            free(use);
+            return false;
+        }
+        faces += count;
+        for (int f = 0; f < mesh->face_count; f++) {
+            g3d_face *face = &mesh->faces[f];
+            if (face->selected) {
+                face->material = material;
+                face->strip = strip;
+                face->along = along;
+            }
+            face->selected = last[f];
+        }
+        free(last);
+        moved(mesh);
+        if (strip >= 0)
+            mesh->uv_valid = false;
+    }
+    free(use);
+    cJSON_AddNumberToObject(result, "faces", faces);
+    if (strip < 0)
+        for (int i = 0; i < scene->strip_count; i++)
+            if (scene->strips[i].material == material) {
+                put_warning(result, "'%s' is a trim sheet; name a 'strip', or the faces will show all of them", name);
+                break;
+            }
+    return true;
+}
+
+/* ---- Looking ---- */
+
+static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_scene *scene = &session->scene;
+    cJSON *objects = cJSON_AddArrayToObject(result, "objects");
+    bool *use = NULL;
+    if (scene->object_count && !find_objects(session, get(c, "object"), &use))
+        return false;
+    int triangles = 0;
+    for (int i = 0; i < scene->object_count; i++) {
+        if (!use[i])
+            continue;
+        const g3d_mesh *mesh = &scene->objects[i].mesh;
+        cJSON *entry = cJSON_CreateObject(), *problems = cJSON_CreateArray();
+        cJSON_AddItemToArray(objects, entry);
+        put_object(entry, &scene->objects[i]);
+        g3d_check check = g3d_mesh_check(mesh);
+        triangles += g3d_mesh_triangles(mesh);
+        bool closed = !check.open_edges && !check.bad_edges;
+        cJSON_AddBoolToObject(entry, "closed", closed);
+        cJSON_AddNumberToObject(entry, "pieces", check.pieces);
+        if (closed)
+            put_number(entry, "volume", check.volume);
+        char text[200];
+        if (check.bad_edges) {
+            snprintf(text, sizeof text, "%d edges are shared by faces that disagree or overlap", check.bad_edges);
+            cJSON_AddItemToArray(problems, cJSON_CreateString(text));
+        }
+        if (check.open_edges) {
+            snprintf(text, sizeof text, "%d open edges: the inside can be seen unless the material is double-sided",
+                     check.open_edges);
+            cJSON_AddItemToArray(problems, cJSON_CreateString(text));
+        }
+        if (check.degenerate_faces) {
+            snprintf(text, sizeof text, "%d faces have no area", check.degenerate_faces);
+            cJSON_AddItemToArray(problems, cJSON_CreateString(text));
+        }
+        if (closed && check.volume < 0)
+            cJSON_AddItemToArray(problems, cJSON_CreateString("inside out; use 'flip'"));
+        int bare = 0;
+        bool *seen = g3d_alloc((size_t)scene->material_count, sizeof *seen);
+        for (int f = 0; f < mesh->face_count; f++) {
+            if (mesh->faces[f].material < 0)
+                bare++;
+            else
+                seen[mesh->faces[f].material] = true;
+        }
+        cJSON *materials = cJSON_AddArrayToObject(entry, "materials");
+        for (int m = 0; m < scene->material_count; m++)
+            if (seen[m])
+                cJSON_AddItemToArray(materials, cJSON_CreateString(scene->materials[m].name));
+        free(seen);
+        if (bare) {
+            snprintf(text, sizeof text, "%d faces have no material", bare);
+            cJSON_AddItemToArray(problems, cJSON_CreateString(text));
+        }
+        cJSON_AddItemToObject(entry, "problems", problems);
+        if (!boolean(c, "faces", false))
+            continue;
+        cJSON *list = cJSON_AddArrayToObject(entry, "face_list");
+        for (int f = 0; f < mesh->face_count && f < 200; f++) {
+            cJSON *face = cJSON_CreateObject();
+            cJSON_AddNumberToObject(face, "id", f);
+            put_vector(face, "center", g3d_face_center(mesh, f));
+            put_vector(face, "normal", g3d_face_normal(mesh, f));
+            put_number(face, "area", g3d_length(g3d_face_area_normal(mesh, f)) / 2);
+            cJSON_AddItemToArray(list, face);
+        }
+        if (mesh->face_count > 200)
+            put_warning(result, "'%s' has %d faces; only the first 200 are listed", scene->objects[i].name,
+                        mesh->face_count);
+    }
+    free(use);
+    cJSON_AddNumberToObject(result, "triangles", triangles);
+    cJSON *names = cJSON_AddArrayToObject(result, "materials");
+    for (int m = 0; m < scene->material_count; m++)
+        cJSON_AddItemToArray(names, cJSON_CreateString(scene->materials[m].name));
+    return true;
+}
+
+/* All collision shapes for the chosen objects: 0 none, 1 hull, 2 box, 3 one hull each. */
+static bool make_collisions(const g3d_scene *scene, const bool *use, int type, bool fallback, g3d_mesh **out,
+                            int *out_count, cJSON *result)
+{
+    g3d_mesh *list = g3d_alloc((size_t)scene->object_count + 1, sizeof *list);
+    g3d_vec3 *points = NULL;
+    int count = 0, point_count = 0, capacity = 0;
+    bool ok = true;
+    for (int i = 0; type && ok && i < scene->object_count; i++) {
+        const g3d_mesh *mesh = &scene->objects[i].mesh;
+        if (use[i]) {
+            G3D_RESERVE(points, capacity, point_count + mesh->vert_count);
+            memcpy(points + point_count, mesh->verts, (size_t)mesh->vert_count * sizeof *points);
+            point_count += mesh->vert_count;
+        }
+        if (!point_count || (type != 3 && i + 1 < scene->object_count))
+            continue;
+        list[count] = g3d_mesh_new();
+        bool hull = type != 2 && g3d_convex_hull(points, point_count, &list[count]);
+        if (type != 2 && !hull && !fallback)
+            ok = false;
+        if (!hull && ok) {
+            if (type != 2)
+                put_warning(result, "the shape is flat, so its collision is a thin box");
+            g3d_bounds b = g3d_bounds_empty();
+            for (int p = 0; p < point_count; p++)
+                g3d_bounds_add(&b, points[p]);
+            g3d_vec3 size = g3d_sub(b.max, b.min), center = g3d_mul(g3d_add(b.min, b.max), 0.5f);
+            g3d_shape_box(&list[count], g3d_v3(fmaxf(size.x, 0.01f), fmaxf(size.y, 0.01f), fmaxf(size.z, 0.01f)));
+            for (int v = 0; v < 8; v++)
+                list[count].verts[v] = g3d_add(list[count].verts[v], center);
+        }
+        count++;
+        point_count = 0;
+    }
+    free(points);
+    if (!ok) {
+        for (int i = 0; i < count; i++)
+            g3d_mesh_free(&list[i]);
+        free(list);
+        return false;
+    }
+    *out = list;
+    *out_count = count;
+    return true;
+}
+
+#define LOD_ERROR(level) (0.01f * (float)(1 << (level)))
+
+/* The nearest version, within the triangle limit. */
+static g3d_model make_model(g3d_scene *scene, const bool *use, int limit, cJSON *result)
+{
+    g3d_model model = g3d_model_new(scene, use);
+    g3d_model_optimize(&model);
+    int triangles = g3d_model_triangles(&model);
+    if (triangles <= limit)
+        return model;
+    float error;
+    g3d_model smaller = g3d_model_reduced(scene, use, limit, 1.0f, &error);
+    g3d_model_free(&model);
+    put_warning(result, "reduced from %d to %d triangles to meet the limit of %d (shape changed by %.1f%%)", triangles,
+                g3d_model_triangles(&smaller), limit, 100 * error);
+    if (g3d_model_triangles(&smaller) > limit)
+        put_warning(result, "still above the triangle limit; simplify the shape or use fewer separate pieces");
+    return smaller;
+}
+
+static g3d_model make_lod(g3d_scene *scene, const bool *use, const g3d_model *nearest, int level)
+{
+    return g3d_model_reduced(scene, use, g3d_model_triangles(nearest) >> level, LOD_ERROR(level), NULL);
+}
+
+#define VIEWS "iso|iso_back|front|back|left|right|top|bottom"
+
+static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    static const float angles[8][2] = { { 35, 25 }, { 215, 25 }, { 0, 0 }, { 180, 0 }, { -90, 0 }, { 90, 0 }, { 0, 90 }, { 0, -90 } };
+    float cameras[8][2] = { { angles[0][0], angles[0][1] } };
+    int count = 1, size = integer(c, "size", 512);
+    const cJSON *views = get(c, "view"), *item;
+    if (cJSON_IsString(views)) {
+        int view = choice(VIEWS, views->valuestring);
+        if (view < 0)
+            return g3d_fail("there is no view '%s'; use one of: " VIEWS, views->valuestring);
+        memcpy(cameras[0], angles[view], sizeof cameras[0]);
+    } else if (views) {
+        count = 0;
+        cJSON_ArrayForEach(item, views)
+        {
+            int view = cJSON_IsString(item) ? choice(VIEWS, item->valuestring) : -1;
+            if (view < 0 || count == 8)
+                return g3d_fail("'view' takes up to 8 of: " VIEWS);
+            memcpy(cameras[count++], angles[view], sizeof cameras[0]);
+        }
+        if (!count)
+            return g3d_fail("'view' is an empty list");
+    }
+    if (get(c, "azimuth") || get(c, "elevation")) {
+        count = 1;
+        cameras[0][0] = number(c, "azimuth", 0);
+        cameras[0][1] = number(c, "elevation", 0);
+    }
+    int columns = count == 1 ? 1 : count <= 4 ? 2 : count <= 6 ? 3 : 4, rows = (count + columns - 1) / columns;
+    if (size * columns > 4096)
+        return g3d_fail("the image would be %d pixels wide; use a smaller 'size'", size * columns);
+
+    char *path = NULL;
+    bool *use;
+    if (get(c, "file") && !resolve_path(session, string(c, "file", ""), &path))
+        return false;
+    if (!find_objects(session, get(c, "object"), &use)) {
+        free(path);
+        return false;
+    }
+    int level = integer(c, "lod", 0), collision_count = 0;
+    g3d_model model;
+    if (level) {
+        g3d_model nearest = make_model(&session->scene, use, INT32_MAX, result);
+        model = make_lod(&session->scene, use, &nearest, level);
+        g3d_model_free(&nearest);
+    } else {
+        model = g3d_model_new(&session->scene, use);
+    }
+    g3d_mesh *collisions = NULL;
+    bool ok = model.part_count || g3d_fail("there is nothing to draw");
+    ok = ok && make_collisions(&session->scene, use, boolean(c, "collision", false), true, &collisions, &collision_count,
+                               result);
+    if (ok) {
+        g3d_view view = { .size = size, .zoom = number(c, "zoom", 1) };
+        view.mode = (g3d_render_mode)choice("shaded|wireframe|uv|normals", string(c, "mode", "shaded"));
+        view.overlay = collision_count ? &collisions[0] : NULL;
+        int stride = size * columns * 3;
+        uint8_t *image = g3d_alloc((size_t)stride * (size_t)(size * rows), 1);
+        for (int i = 0; i < count; i++) {
+            view.azimuth = cameras[i][0];
+            view.elevation = cameras[i][1];
+            g3d_render(&model, &session->scene, &view,
+                       image + (size_t)(i / columns * size) * (size_t)stride + (size_t)(i % columns * size * 3), stride);
+        }
+        G3D_RESERVE(session->previews, session->preview_capacity, session->preview_count + 1);
+        g3d_preview *preview = &session->previews[session->preview_count];
+        ok = g3d_png_encode(image, size * columns, size * rows, 3, &preview->png, &preview->size);
+        session->preview_count += ok;
+        free(image);
+        ok = ok && (!path || g3d_write_file(path, preview->png, preview->size));
+        if (path)
+            cJSON_AddStringToObject(result, "file", string(c, "file", ""));
+        cJSON_AddNumberToObject(result, "triangles", g3d_model_triangles(&model));
+        if (count > 1)
+            cJSON_AddItemToObject(result, "views_left_to_right", cJSON_Duplicate(views, true));
+    }
+    for (int i = 0; i < collision_count; i++)
+        g3d_mesh_free(&collisions[i]);
+    free(collisions);
+    g3d_model_free(&model);
+    free(use);
+    free(path);
+    return ok;
+}
+
+/* ---- Files ---- */
+
+static void move_pivot(g3d_model *models, int count, g3d_mesh *collisions, int collision_count, int pivot)
+{
+    g3d_bounds b = g3d_model_bounds(&models[0]);
+    g3d_vec3 origin = g3d_mul(g3d_add(b.min, b.max), 0.5f);
+    if (pivot == 1)
+        origin.y = b.min.y;
+    for (int i = 0; i < count; i++)
+        for (int p = 0; p < models[i].part_count; p++)
+            for (int v = 0; v < models[i].parts[p].vertex_count; v++) {
+                g3d_vec3 *position = &models[i].parts[p].vertices[v].position;
+                *position = g3d_sub(*position, origin);
+            }
+    for (int i = 0; i < collision_count; i++)
+        for (int v = 0; v < collisions[i].vert_count; v++)
+            collisions[i].verts[v] = g3d_sub(collisions[i].verts[v], origin);
+}
+
+static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    const char *file = string(c, "file", ""), *textures = string(c, "textures", NULL);
+    size_t length = strlen(file);
+    if (length < 5 || strcmp(file + length - 4, ".glb"))
+        return g3d_fail("'file' must end in .glb");
+    if (textures && (!g3d_path_is_inside(textures) || !*textures || strlen(textures) > 200 ||
+                     strspn(textures, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/") != strlen(textures)))
+        return g3d_fail("'textures' must be a folder name beside the file, using letters, digits, '-', '_' and '/'");
+    char *path;
+    bool *use;
+    if (!resolve_path(session, file, &path))
+        return false;
+    if (!find_objects(session, get(c, "object"), &use)) {
+        free(path);
+        return false;
+    }
+    g3d_scene *scene = &session->scene;
+    char name[G3D_NAME_MAX];
+    const char *slash = strrchr(file, '/'), *back = strrchr(file, '\\');
+    slash = back > slash ? back : slash;
+    snprintf(name, sizeof name, "%.*s", G3D_NAME_MAX - 1, slash ? slash + 1 : file);
+    if (strrchr(name, '.'))
+        *strrchr(name, '.') = 0;
+
+    g3d_model models[G3D_MAX_LODS + 1];
+    int model_count = 1, collision_count = 0;
+    models[0] = make_model(scene, use, integer(c, "max_triangles", 5000), result);
+    cJSON *warnings = cJSON_CreateArray();
+    bool ok = models[0].part_count || g3d_fail("there is nothing to export");
+    for (int level = 1; ok && level <= integer(c, "lods", 2); level++) {
+        g3d_model lod = make_lod(scene, use, &models[0], level);
+        int before = g3d_model_triangles(&models[model_count - 1]), after = g3d_model_triangles(&lod);
+        if (!after || after > before * 0.85f) {
+            put_warning(result, "no LOD %d: the shape cannot lose more triangles without looking different", level);
+            g3d_model_free(&lod);
+            break;
+        }
+        models[model_count++] = lod;
+    }
+    g3d_mesh *collisions = NULL;
+    ok = ok && make_collisions(scene, use, choice("none|hull|box|per_object", string(c, "collision", "hull")),
+                               !get(c, "collision"), &collisions, &collision_count, result);
+    int pivot = choice("keep|base|center", string(c, "pivot", "keep"));
+    if (ok && pivot)
+        move_pivot(models, model_count, collisions, collision_count, pivot);
+
+    if (ok) {
+        g3d_export options = { .path = path, .name = string(c, "name", name), .textures = textures,
+                               .max_texture = integer(c, "max_texture", 1024), .models = models,
+                               .model_count = model_count, .collisions = collisions, .collision_count = collision_count };
+        cJSON_AddStringToObject(result, "file", file);
+        cJSON *lods = cJSON_AddArrayToObject(result, "lods");
+        for (int i = 0; i < model_count; i++) {
+            cJSON *entry = cJSON_CreateObject();
+            cJSON_AddNumberToObject(entry, "triangles", g3d_model_triangles(&models[i]));
+            cJSON_AddNumberToObject(entry, "vertices", g3d_model_vertices(&models[i]));
+            cJSON_AddItemToArray(lods, entry);
+        }
+        g3d_bounds bounds = g3d_model_bounds(&models[0]);
+        put_vector(result, "size_m", g3d_sub(bounds.max, bounds.min));
+        cJSON_AddNumberToObject(result, "materials", models[0].part_count);
+        cJSON_AddNumberToObject(result, "collision_shapes", collision_count);
+        if (models[0].part_count > 2)
+            put_warning(result, "%d materials means %d draw calls; a trim sheet would need one", models[0].part_count,
+                        models[0].part_count);
+        for (int p = 0; p < models[0].part_count; p++) {
+            if (models[0].parts[p].material < 0)
+                put_warning(result, "some faces have no material");
+            if (models[0].parts[p].vertex_count > 65535)
+                put_warning(result, "a part has more than 65,535 vertices, which some phones draw slowly");
+        }
+        ok = g3d_gltf_write(scene, &options, result, warnings);
+        cJSON *item;
+        cJSON_ArrayForEach(item, warnings) put_warning(result, "%s", item->valuestring);
+    }
+    cJSON_Delete(warnings);
+    for (int i = 0; i < model_count; i++)
+        g3d_model_free(&models[i]);
+    for (int i = 0; i < collision_count; i++)
+        g3d_mesh_free(&collisions[i]);
+    free(collisions);
+    free(use);
+    free(path);
+    return ok;
+}
+
+static bool run_import(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    char *path;
+    if (!resolve_path(session, string(c, "file", ""), &path))
+        return false;
+    cJSON *objects = cJSON_CreateArray(), *warnings = cJSON_CreateArray(), *item, *entries;
+    bool ok = g3d_gltf_read(&session->scene, path, session->confined, objects, warnings);
+    if (ok) {
+        entries = cJSON_AddArrayToObject(result, "objects");
+        cJSON_ArrayForEach(item, objects)
+        {
+            cJSON *entry = cJSON_CreateObject();
+            put_object(entry, &session->scene.objects[g3d_scene_find_object(&session->scene, item->valuestring)]);
+            cJSON_AddItemToArray(entries, entry);
+        }
+        cJSON_ArrayForEach(item, warnings) put_warning(result, "%s", item->valuestring);
+    }
+    cJSON_Delete(objects);
+    cJSON_Delete(warnings);
+    free(path);
+    return ok;
+}
+
+static bool run_save_script(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    char *path;
+    if (!resolve_path(session, string(c, "file", ""), &path))
+        return false;
+    char *text = cJSON_Print(session->log);
+    bool ok = g3d_write_file(path, text, strlen(text));
+    cJSON_free(text);
+    free(path);
+    cJSON_AddStringToObject(result, "file", string(c, "file", ""));
+    cJSON_AddNumberToObject(result, "commands", cJSON_GetArraySize(session->log));
+    return ok;
+}
+
+static void set_log_size(cJSON *log, int size)
+{
+    while (cJSON_GetArraySize(log) > size)
+        cJSON_DeleteItemFromArray(log, cJSON_GetArraySize(log) - 1);
+}
+
+static bool run_undo(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    (void)c;
+    if (!session->history_count)
+        return g3d_fail("there is nothing to undo");
+    g3d_snapshot *last = &session->history[--session->history_count];
+    g3d_scene_free(&session->scene);
+    session->scene = last->scene;
+    set_log_size(session->log, last->log_size);
+    cJSON_AddNumberToObject(result, "objects", session->scene.object_count);
+    return true;
+}
+
+static bool run_clear(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    (void)c;
+    (void)result;
+    g3d_scene_free(&session->scene);
+    set_log_size(session->log, 0);
+    return true;
+}
+
+/* ---- The command table ---- */
+
+typedef enum { NUMBER, INTEGER, BOOLEAN, STRING, CHOICE, COLOR, VECTOR, NAMES, ANY } parameter_type;
+
+typedef struct {
+    const char *name;
+    parameter_type type;
+    bool required;
+    double min, max;
+    const char *choices, *help;
+} parameter;
+
+enum { CHANGES_SCENE = 1, ALONE = 2 };
+
+typedef struct {
+    const char *name;
+    bool (*run)(g3d_session *, const cJSON *, cJSON *);
+    int flags;
+    const char *help;
+    const parameter *parameters;
+} command;
+
+#define P static const parameter
+#define END { 0 }
+#define OBJECT { "object", STRING, true, 0, 0, NULL, "Name of the object." }
+#define OBJECTS { "object", NAMES, false, 0, 0, NULL, "A name or a list of names. Default: all objects." }
+#define SELECT { "select", ANY, false, 0, 0, NULL, SELECT_HELP " Default: all." }
+#define SELECT_REQUIRED { "select", ANY, true, 0, 0, NULL, SELECT_HELP }
+#define AXIS(text) { "axis", CHOICE, false, 0, 0, "x|y|z", text }
+#define SURFACE_PARAMETERS \
+    { "pattern", CHOICE, true, 0, 0, PATTERNS, "rough suits stone, plaster, rust and soil. planks has grain along U. metal is lightly scratched." }, \
+    { "color", COLOR, false, 0, 0, NULL, "Main color, like #a8743f." }, \
+    { "color2", COLOR, false, 0, 0, NULL, "Color of joints, dirt and grain." }, \
+    { "roughness", NUMBER, false, 0, 1, NULL, "0 is a mirror, 1 is chalk. Default 0.75, metal 0.45." }, \
+    { "metallic", NUMBER, false, 0, 1, NULL, "0 or 1. Default 0, metal 1." }, \
+    { "bump", NUMBER, false, 0, 2, NULL, "Depth of the relief. Default 0.5." }, \
+    { "repeat", INTEGER, false, 1, 64, NULL, "Rows of boards or bricks, or size of the detail: more is finer." }, \
+    { "seed", INTEGER, false, 0, 1000000, NULL, "Changes the random detail." }
+
+P add_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "A new name." },
+    { "shape", CHOICE, true, 0, 0, SHAPES, "lathe spins 'points' around Y. tube follows 'points'. prism gives 'depth' to an outline. mesh takes 'points' and 'faces'." },
+    { "at", VECTOR, false, 0, 0, NULL, "Where the shape's centre goes; an offset for lathe, tube, prism and mesh. Default [0,0,0]." },
+    { "rotate", VECTOR, false, 0, 0, NULL, "Degrees around X, then Y, then Z, before moving to 'at'." },
+    { "size", VECTOR, false, 0, 0, NULL, "box and plane: width, height, depth. Default 1. A plane faces up." },
+    { "radius", NUMBER, false, 1e-4, 1e4, NULL, "Round shapes. Default 0.5; tube 0.1." },
+    { "top", NUMBER, false, 0, 1e4, NULL, "cylinder and cone: radius at the top." },
+    { "height", NUMBER, false, 1e-4, 1e4, NULL, "cylinder and cone. Default 1." },
+    { "thickness", NUMBER, false, 1e-4, 1e4, NULL, "torus: radius of the ring itself." },
+    { "depth", NUMBER, false, 1e-4, 1e4, NULL, "prism: thickness along Z. Default 0.1." },
+    { "segments", INTEGER, false, 3, 256, NULL, "Sides around round shapes. Default 16; tube 8. Small props need 8 to 12." },
+    { "sides", INTEGER, false, 3, 64, NULL, "torus: sides of the ring. Default 8." },
+    { "detail", INTEGER, false, 0, 5, NULL, "icosphere: 0 has 20 triangles, each step has 4 times more. Default 2." },
+    { "points", ANY, false, 0, 0, NULL, "lathe: [radius, y] list, bottom to top. prism: [x, y] outline. tube and mesh: [x, y, z] list." },
+    { "loop", BOOLEAN, false, 0, 0, NULL, "lathe: join the last point to the first, for hoops and rims. Default false closes the ends with discs." },
+    { "radii", ANY, false, 0, 0, NULL, "tube: one radius per point, instead of 'radius'." },
+    { "faces", ANY, false, 0, 0, NULL, "mesh: lists of point numbers, counter-clockwise from outside." }, END };
+P transform_parameters[] = { OBJECT, SELECT,
+    { "move", VECTOR, false, 0, 0, NULL, "Metres." },
+    { "rotate", VECTOR, false, 0, 0, NULL, "Degrees around X, then Y, then Z." },
+    { "scale", ANY, false, 0, 0, NULL, "A number or [x, y, z]." },
+    { "pivot", VECTOR, false, 0, 0, NULL, "Point that stays fixed. Default: centre of what is moved." }, END };
+P extrude_parameters[] = { OBJECT, SELECT_REQUIRED,
+    { "distance", NUMBER, true, -1e4, 1e4, NULL, "Metres outwards; negative goes inwards." },
+    { "direction", VECTOR, false, 0, 0, NULL, "Default: the way the faces point." },
+    { "scale", NUMBER, false, 0.001, 100, NULL, "Size of the new end. Default 1." }, END };
+P inset_parameters[] = { OBJECT, SELECT_REQUIRED,
+    { "amount", NUMBER, true, 1e-5, 1e4, NULL, "Width of the border." },
+    { "depth", NUMBER, false, -1e4, 1e4, NULL, "Moves the inner face out, or in when negative, which slopes the border. For straight walls, extrude 'last' afterwards instead." }, END };
+P bevel_parameters[] = { OBJECT, SELECT,
+    { "amount", NUMBER, true, 1e-5, 1e4, NULL, "How far the cut starts from the edge." },
+    { "angle", NUMBER, false, 1, 179, NULL, "Only cuts edges sharper than this. Default 30." }, END };
+P subdivide_parameters[] = { OBJECT,
+    { "levels", INTEGER, false, 1, 4, NULL, "Each level has 4 times more faces. Default 1." },
+    { "smooth", BOOLEAN, false, 0, 0, NULL, "Rounds the shape (Catmull-Clark). Default true." }, END };
+P delete_faces_parameters[] = { OBJECT, SELECT_REQUIRED, END };
+P mirror_parameters[] = { OBJECT, AXIS("Direction to mirror in. Default x."),
+    { "offset", NUMBER, false, -1e4, 1e4, NULL, "Position of the mirror. Default 0." }, END };
+P array_parameters[] = { OBJECT,
+    { "count", INTEGER, true, 2, 1000, NULL, "Total, with the original." },
+    { "move", VECTOR, false, 0, 0, NULL, "Added for each copy." },
+    { "rotate", VECTOR, false, 0, 0, NULL, "Added for each copy. For a ring of 6 use [0, 60, 0]." },
+    { "pivot", VECTOR, false, 0, 0, NULL, "Centre of the rotation. Default [0,0,0]." }, END };
+P deform_parameters[] = { OBJECT,
+    { "type", CHOICE, true, 0, 0, "taper|twist|roughen", "" },
+    AXIS("taper and twist. Default y."),
+    { "factor", NUMBER, false, 0.001, 100, NULL, "taper: size at the far end." },
+    { "angle", NUMBER, false, -3600, 3600, NULL, "twist: degrees at the far end." },
+    { "amount", NUMBER, false, 0, 1e4, NULL, "roughen: how far the surface moves." },
+    { "size", NUMBER, false, 1e-3, 1e4, NULL, "roughen: size of the lumps. Default 0.25." },
+    { "seed", INTEGER, false, 0, 1000000, NULL, "roughen. Default 1." }, END };
+P shade_parameters[] = { OBJECTS,
+    { "angle", NUMBER, true, 0, 180, NULL, "Edges sharper than this look hard. 0 is faceted, 180 is fully smooth." }, END };
+P object_parameters[] = { OBJECT, END };
+P duplicate_parameters[] = { OBJECT, { "name", STRING, true, 0, 0, NULL, "A new name." },
+    { "move", VECTOR, false, 0, 0, NULL, "Metres." }, END };
+P join_parameters[] = { OBJECTS, { "name", STRING, false, 0, 0, NULL, "Default: the first object's name." }, END };
+P delete_parameters[] = { { "object", NAMES, true, 0, 0, NULL, "A name or a list of names." }, END };
+P material_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "New or existing; only the values given are changed." },
+    { "color", COLOR, false, 0, 0, NULL, "Like #a8743f. #rrggbbaa is see-through." },
+    { "metallic", NUMBER, false, 0, 1, NULL, "0 or 1. Default 0." },
+    { "roughness", NUMBER, false, 0, 1, NULL, "0 is a mirror, 1 is chalk. Default 0.8." },
+    { "emissive", COLOR, false, 0, 0, NULL, "Glow." },
+    { "color_map", STRING, false, 0, 0, NULL, "PNG or JPEG file." },
+    { "normal_map", STRING, false, 0, 0, NULL, "Tangent space, green up." },
+    { "surface_map", STRING, false, 0, 0, NULL, "Roughness in green, metallic in blue. Set both values to 1 to use it fully." },
+    { "occlusion_map", STRING, false, 0, 0, NULL, "Red channel." },
+    { "emissive_map", STRING, false, 0, 0, NULL, "" },
+    { "alpha", CHOICE, false, 0, 0, "opaque|cutout|blend", "Prefer cutout for leaves; blend is slow on phones." },
+    { "double_sided", BOOLEAN, false, 0, 0, NULL, "" }, END };
+P surface_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "Name of the material." }, SURFACE_PARAMETERS,
+    { "size", INTEGER, false, 64, 2048, NULL, "Pixels; a power of two. Default 512." }, END };
+P trim_sheet_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "Name of the material." },
+    { "strips", ANY, true, 0, 0, NULL, "List of 2 to 16 objects, top to bottom. Each has name, height (share of the sheet) and the parameters of 'surface' except size." },
+    { "size", INTEGER, false, 64, 2048, NULL, "Pixels; a power of two. Default 1024." },
+    { "covers", NUMBER, false, 0.01, 100, NULL, "Metres of surface the whole sheet stands for at its finest. Faces lower than their strip show part of it. Default 1." }, END };
+P strip_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "" },
+    { "height", NUMBER, false, 0.01, 100, NULL, "" }, SURFACE_PARAMETERS, END };
+P assign_parameters[] = { OBJECTS, SELECT,
+    { "material", STRING, true, 0, 0, NULL, "Name of the material." },
+    { "strip", STRING, false, 0, 0, NULL, "Trim sheets: fits each face's height to this strip, repeating along its length. Neighbouring faces continue it." },
+    { "along", CHOICE, false, 0, 0, "x|y|z", "Trim sheets: the way the strip runs. Default: each face's longest edge." }, END };
+P uv_parameters[] = { OBJECT,
+    { "method", CHOICE, true, 0, 0, "smart|box|planar|cylinder", "smart never overlaps and is the default for new objects. box tiles and suits 'surface' materials. cylinder wraps around Y." },
+    { "scale", NUMBER, false, 1e-3, 1e4, NULL, "box: metres covered by one tile. Default 1." },
+    AXIS("planar: direction to project along. Default y."), END };
+P inspect_parameters[] = { OBJECTS,
+    { "faces", BOOLEAN, false, 0, 0, NULL, "Also list faces with id, center, normal and area." }, END };
+P render_parameters[] = {
+    { "file", STRING, false, 0, 0, NULL, "PNG to save. Not needed over MCP, which returns the image." },
+    { "view", ANY, false, 0, 0, NULL, "A name or a list for several in one image: " VIEWS ". Default iso." },
+    { "azimuth", NUMBER, false, -360, 360, NULL, "Own camera angle, instead of 'view'. 0 is the front, 90 the right." },
+    { "elevation", NUMBER, false, -90, 90, NULL, "Own camera height angle." },
+    { "zoom", NUMBER, false, 0.1, 20, NULL, "Default 1 fits everything." },
+    { "size", INTEGER, false, 64, 2048, NULL, "Pixels per view. Default 512." },
+    { "mode", CHOICE, false, 0, 0, "shaded|wireframe|uv|normals", "wireframe shows polygon edges, with selected faces in orange. uv shows a checker: squares should look square and even." },
+    OBJECTS,
+    { "lod", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Draw this distance version. Default 0, the nearest." },
+    { "collision", BOOLEAN, false, 0, 0, NULL, "Outline the collision hull in green." }, END };
+P export_parameters[] = {
+    { "file", STRING, true, 0, 0, NULL, "Ends in .glb." }, OBJECTS,
+    { "name", STRING, false, 0, 0, NULL, "Name inside the file. Default: the file name." },
+    { "textures", STRING, false, 0, 0, NULL, "Folder beside the file for textures shared between assets. Default: inside the file." },
+    { "lods", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Distance versions, each with half the triangles. Default 2." },
+    { "collision", CHOICE, false, 0, 0, "none|hull|box|per_object", "Default hull. per_object suits shapes with gaps, like a table." },
+    { "max_triangles", INTEGER, false, 4, 500000, NULL, "Default 5000. Above it the model is simplified." },
+    { "max_texture", INTEGER, false, 16, 4096, NULL, "Pixels. Default 1024. Larger textures are scaled down." },
+    { "pivot", CHOICE, false, 0, 0, "keep|base|center", "Where the asset's origin goes. base is the middle of the bottom. Default keep." }, END };
+P import_parameters[] = { { "file", STRING, true, 0, 0, NULL, "A .glb or .gltf file." }, END };
+P save_script_parameters[] = { { "file", STRING, true, 0, 0, NULL, "A .json file." }, END };
+P no_parameters[] = { END };
+
+static const command commands[] = {
+    { "add", run_add, CHANGES_SCENE, "Add an object.", add_parameters },
+    { "transform", run_transform, CHANGES_SCENE, "Scale, rotate and move an object or some of its faces.", transform_parameters },
+    { "extrude", run_extrude, CHANGES_SCENE, "Pull faces out, with walls behind them.", extrude_parameters },
+    { "inset", run_inset, CHANGES_SCENE, "Put a smaller face inside each face, for panels and frames.", inset_parameters },
+    { "bevel", run_bevel, CHANGES_SCENE, "Cut sharp edges, so that they catch light.", bevel_parameters },
+    { "subdivide", run_subdivide, CHANGES_SCENE, "Split every face in smaller ones.", subdivide_parameters },
+    { "delete_faces", run_delete_faces, CHANGES_SCENE, "Remove faces, such as ones that are never seen.", delete_faces_parameters },
+    { "mirror", run_mirror, CHANGES_SCENE, "Add a mirrored half, joined where it touches the mirror.", mirror_parameters },
+    { "array", run_array, CHANGES_SCENE, "Repeat an object in a row or ring.", array_parameters },
+    { "deform", run_deform, CHANGES_SCENE, "Bend the whole shape. Needs enough faces: subdivide first with smooth false.", deform_parameters },
+    { "shade", run_shade, CHANGES_SCENE, "Choose which edges look hard. New objects use 30.", shade_parameters },
+    { "flip", run_flip, CHANGES_SCENE, "Turn an object's faces the other way.", object_parameters },
+    { "duplicate", run_duplicate, CHANGES_SCENE, "Copy an object.", duplicate_parameters },
+    { "join", run_join, CHANGES_SCENE, "Combine objects into one.", join_parameters },
+    { "delete", run_delete, CHANGES_SCENE, "Remove objects.", delete_parameters },
+    { "material", run_material, CHANGES_SCENE, "Make or change a plain material, or one from image files.", material_parameters },
+    { "surface", run_surface, CHANGES_SCENE, "Make a tiling material with matching color, normal and roughness images.", surface_parameters },
+    { "trim_sheet", run_trim_sheet, CHANGES_SCENE, "Make one material from several surfaces, for a whole kit of assets to share.", trim_sheet_parameters },
+    { "assign", run_assign, CHANGES_SCENE, "Give faces a material.", assign_parameters },
+    { "uv", run_uv, CHANGES_SCENE, "Choose how textures wrap. Remembered and redone after later edits.", uv_parameters },
+    { "inspect", run_inspect, 0, "Measure objects and list problems.", inspect_parameters },
+    { "render", run_render, 0, "Draw a preview image.", render_parameters },
+    { "export", run_export, 0, "Write a game-ready GLB with LODs and collision, and report it against mobile limits.", export_parameters },
+    { "import", run_import, CHANGES_SCENE, "Add the models of a glTF file.", import_parameters },
+    { "save_script", run_save_script, 0, "Save the commands that made this scene, to run or change later.", save_script_parameters },
+    { "undo", run_undo, ALONE, "Go back to before the last list of commands that changed the scene.", no_parameters },
+    { "clear", run_clear, CHANGES_SCENE, "Start again with an empty scene.", no_parameters },
+};
+enum { COMMAND_COUNT = sizeof commands / sizeof *commands };
+
+static const command *find_command(const char *name)
+{
+    for (int i = 0; i < COMMAND_COUNT; i++)
+        if (!strcmp(commands[i].name, name))
+            return &commands[i];
+    return NULL;
+}
+
+static bool check_value(const parameter *p, const cJSON *value, const char *where)
+{
+    float ignored[4];
+    const cJSON *item;
+    switch (p->type) {
+    case NUMBER:
+    case INTEGER:
+        if (!cJSON_IsNumber(value) || (p->type == INTEGER && value->valuedouble != floor(value->valuedouble)))
+            return g3d_fail("%s'%s' must be a %snumber", where, p->name, p->type == INTEGER ? "whole " : "");
+        if (!(value->valuedouble >= p->min && value->valuedouble <= p->max))
+            return g3d_fail("%s'%s' is %g but must be from %g to %g", where, p->name, value->valuedouble, p->min, p->max);
+        return true;
+    case BOOLEAN: return cJSON_IsBool(value) || g3d_fail("%s'%s' must be true or false", where, p->name);
+    case STRING: return cJSON_IsString(value) || g3d_fail("%s'%s' must be text", where, p->name);
+    case CHOICE:
+        return (cJSON_IsString(value) && choice(p->choices, value->valuestring) >= 0) ||
+               g3d_fail("%s'%s' must be one of: %s", where, p->name, p->choices);
+    case COLOR:
+        return (cJSON_IsString(value) && parse_color(value->valuestring, ignored)) ||
+               g3d_fail("%s'%s' must be a color like \"#a8743f\"", where, p->name);
+    case VECTOR: return numbers(value, ignored, 3) || g3d_fail("%s'%s' must be [x, y, z]", where, p->name);
+    case NAMES:
+        if (cJSON_IsString(value))
+            return true;
+        cJSON_ArrayForEach(item, value) if (!cJSON_IsString(item)) return g3d_fail("%s'%s' must list names", where, p->name);
+        return cJSON_GetArraySize(value) > 0 || g3d_fail("%s'%s' must be a name or a list of names", where, p->name);
+    default: return true;
+    }
+}
+
+static bool check_parameters(const char *op, const cJSON *c, const char *where)
+{
+    const parameter *list = !strcmp(op, "strip") ? strip_parameters : find_command(op)->parameters;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, c)
+    {
+        const parameter *p = list;
+        while (p->name && strcmp(p->name, item->string))
+            p++;
+        if (!strcmp(item->string, "op") && list != strip_parameters)
+            continue;
+        if (!p->name) {
+            char names[300] = "";
+            for (p = list; p->name; p++) {
+                strcat(names, p == list ? "" : ", ");
+                strcat(names, p->name);
+            }
+            return g3d_fail("%s'%s' has no parameter '%s'; it accepts: %s", where, op, item->string, *names ? names : "none");
+        }
+        if (!check_value(p, item, where))
+            return false;
+    }
+    for (const parameter *p = list; p->name; p++)
+        if (p->required && !get(c, p->name))
+            return g3d_fail("%s'%s' needs '%s'%s%s", where, op, p->name, p->choices ? ", one of: " : "",
+                            p->choices ? p->choices : "");
+    return true;
+}
+
+/* ---- Running ---- */
+
+g3d_session g3d_session_new(const char *root, bool confined)
+{
+    g3d_session session = { 0 };
+    session.log = cJSON_CreateArray();
+    session.history = g3d_alloc(HISTORY_LIMIT, sizeof *session.history);
+    session.root = root;
+    session.confined = confined;
+    return session;
+}
+
+static void drop_previews(g3d_session *session)
+{
+    for (int i = 0; i < session->preview_count; i++)
+        free(session->previews[i].png);
+    session->preview_count = 0;
+}
+
+void g3d_session_free(g3d_session *session)
+{
+    g3d_scene_free(&session->scene);
+    for (int i = 0; i < session->history_count; i++)
+        g3d_scene_free(&session->history[i].scene);
+    drop_previews(session);
+    free(session->previews);
+    free(session->history);
+    cJSON_Delete(session->log);
+}
+
+static bool run_one(g3d_session *session, const cJSON *c, int total, cJSON *results, int *flags)
+{
+    const cJSON *op = get(c, "op");
+    if (!cJSON_IsObject(c) || !cJSON_IsString(op))
+        return g3d_fail("each command must be an object with \"op\", such as {\"op\": \"add\", ...}");
+    const command *command = find_command(op->valuestring);
+    if (!command) {
+        char names[400] = "";
+        for (int i = 0; i < COMMAND_COUNT; i++) {
+            strcat(names, i ? ", " : "");
+            strcat(names, commands[i].name);
+        }
+        return g3d_fail("there is no command '%s'; the commands are: %s", op->valuestring, names);
+    }
+    if (command->flags & ALONE && total > 1)
+        return g3d_fail("'%s' must be the only command in the list", command->name);
+    if (!check_parameters(command->name, c, ""))
+        return false;
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddItemToArray(results, result);
+    cJSON_AddStringToObject(result, "op", command->name);
+    if (!command->run(session, c, result))
+        return false;
+    *flags |= command->flags;
+    if (command->flags & CHANGES_SCENE)
+        cJSON_AddItemToArray(session->log, cJSON_Duplicate(c, true));
+    return true;
+}
+
+cJSON *g3d_run(g3d_session *session, const cJSON *list)
+{
+    cJSON *answer = cJSON_CreateObject(), *results = cJSON_CreateArray();
+    drop_previews(session);
+    int total = cJSON_GetArraySize(list), index = 0, flags = 0;
+    g3d_snapshot before = { g3d_scene_clone(&session->scene), cJSON_GetArraySize(session->log) };
+    bool ok = (cJSON_IsArray(list) && total > 0) || g3d_fail("expected a list of commands");
+    const cJSON *c = ok ? list->child : NULL;
+    for (; ok && c; c = c->next, index++)
+        if (!run_one(session, c, total, results, &flags)) {
+            ok = false;
+            break;
+        }
+    cJSON_AddBoolToObject(answer, "ok", ok);
+    if (ok) {
+        cJSON_AddItemToObject(answer, "results", results);
+        if (flags & CHANGES_SCENE) {
+            if (session->history_count == HISTORY_LIMIT) {
+                g3d_scene_free(&session->history[0].scene);
+                memmove(session->history, session->history + 1, (HISTORY_LIMIT - 1) * sizeof *session->history);
+                session->history_count--;
+            }
+            session->history[session->history_count++] = before;
+        } else {
+            g3d_scene_free(&before.scene);
+        }
+        return answer;
+    }
+    cJSON_Delete(results);
+    drop_previews(session);
+    if (c) {
+        cJSON_AddNumberToObject(answer, "failed_command", index);
+        if (cJSON_IsString(get(c, "op")))
+            cJSON_AddStringToObject(answer, "op", get(c, "op")->valuestring);
+    }
+    cJSON_AddStringToObject(answer, "error", g3d_error());
+    cJSON_AddStringToObject(answer, "scene", "unchanged: no command in this list took effect");
+    g3d_scene_free(&session->scene);
+    session->scene = before.scene;
+    set_log_size(session->log, before.log_size);
+    return answer;
+}
+
+/* ---- Help ---- */
+
+typedef struct { char *data; int size, capacity; } text;
+
+static void append(text *t, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(NULL, 0, format, args);
+    va_end(args);
+    G3D_RESERVE(t->data, t->capacity, t->size + length + 1);
+    va_start(args, format);
+    vsnprintf(t->data + t->size, (size_t)length + 1, format, args);
+    va_end(args);
+    t->size += length;
+}
+
+char *g3d_help(const char *name)
+{
+    static const char *const types[] = { "number", "whole number", "true/false", "text", "", "color", "[x, y, z]", "name(s)", "" };
+    text t = { 0 };
+    if (!name) {
+        /* One line each. An asterisk marks what is required. */
+        for (int i = 0; i < COMMAND_COUNT; i++) {
+            append(&t, "%s(", commands[i].name);
+            for (const parameter *p = commands[i].parameters; p->name; p++)
+                append(&t, "%s%s%s", p == commands[i].parameters ? "" : ", ", p->name, p->required ? "*" : "");
+            append(&t, ") %s\n", commands[i].help);
+        }
+        return t.data;
+    }
+    const command *command = find_command(name);
+    if (!command)
+        return NULL;
+    append(&t, "%s: %s\n", command->name, command->help);
+    for (const parameter *p = command->parameters; p->name; p++) {
+        append(&t, "  %s", p->name);
+        if (p->choices || *types[p->type])
+            append(&t, " (%s)", p->choices ? p->choices : types[p->type]);
+        append(&t, "%s", p->required ? " required" : "");
+        if (*p->help)
+            append(&t, ": %s", p->help);
+        append(&t, "\n");
+    }
+    return t.data;
+}
+
+cJSON *g3d_command_names(void)
+{
+    cJSON *names = cJSON_CreateArray();
+    for (int i = 0; i < COMMAND_COUNT; i++)
+        cJSON_AddItemToArray(names, cJSON_CreateString(commands[i].name));
+    return names;
+}

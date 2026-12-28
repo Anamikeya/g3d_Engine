@@ -1,0 +1,397 @@
+/* Run with ctest. Prints each failed check and returns how many there were. */
+#include "commands.h"
+#include "gltf.h"
+#include "render.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+#define CHECK(condition) \
+    ((condition) ? (void)0 : (void)(failures++, printf("%s:%d: failed: %s\n", __FILE__, __LINE__, #condition)))
+#define NEAR(a, b, tolerance) CHECK(fabs((double)(a) - (double)(b)) <= (tolerance))
+
+static void check_solid(const char *name, g3d_mesh *mesh, double volume, double tolerance)
+{
+    g3d_check check = g3d_mesh_check(mesh);
+    if (check.open_edges || check.bad_edges || check.degenerate_faces || fabs(check.volume - volume) > tolerance) {
+        failures++;
+        printf("%s: open %d, bad %d, degenerate %d, volume %g (expected %g)\n", name, check.open_edges, check.bad_edges,
+               check.degenerate_faces, check.volume, volume);
+    }
+    g3d_mesh_free(mesh);
+}
+
+static void test_shapes(void)
+{
+    g3d_mesh m = g3d_mesh_new();
+    g3d_shape_box(&m, g3d_v3(1, 2, 3));
+    check_solid("box", &m, 6, 1e-5);
+    g3d_shape_icosphere(&m, 1, 4);
+    check_solid("icosphere", &m, 4.18879, 0.05);
+    g3d_shape_torus(&m, 1, 0.25f, 64, 32);
+    check_solid("torus", &m, 2 * 9.8696 * 0.0625, 0.02);
+    const g3d_vec2 cylinder[2] = { { 1, 0 }, { 1, 2 } }, cone[2] = { { 1, 0 }, { 0, 3 } }, down[2] = { { 1, 2 }, { 1, 0 } };
+    CHECK(g3d_shape_lathe(&m, cylinder, 2, 128, false));
+    check_solid("cylinder", &m, 6.28319, 0.01);
+    CHECK(g3d_shape_lathe(&m, cone, 2, 128, false));
+    check_solid("cone", &m, 3.14159, 0.01);
+    CHECK(g3d_shape_lathe(&m, down, 2, 128, false));
+    check_solid("downward profile", &m, 6.28319, 0.01);
+    const g3d_vec2 hoop[4] = { { 1, 0 }, { 1.1f, 0 }, { 1.1f, 0.1f }, { 1, 0.1f } };
+    CHECK(g3d_shape_lathe(&m, hoop, 4, 128, true));
+    check_solid("hoop", &m, 3.14159 * 0.21 * 0.1, 0.001);
+    const g3d_vec3 path[4] = { { 0, 0, 0 }, { 0, 1, 0 }, { 0.5f, 2, 0 }, { 1, 2, 1 } };
+    const float radii[4] = { 0.2f, 0.2f, 0.1f, 0 };
+    CHECK(g3d_shape_tube(&m, path, radii, 4, 12));
+    CHECK(g3d_mesh_volume(&m) > 0);
+    check_solid("tube", &m, g3d_mesh_volume(&m), 0);
+    /* An L, which is concave, in both directions. */
+    g3d_vec2 outline[6] = { { 0, 0 }, { 2, 0 }, { 2, 1 }, { 1, 1 }, { 1, 2 }, { 0, 2 } };
+    CHECK(g3d_shape_prism(&m, outline, 6, 0.5f));
+    int triangles[12];
+    double area = 0;
+    for (int f = 0; f < m.face_count; f++) {
+        if (m.faces[f].count != 6)
+            continue;
+        g3d_face_triangulate(&m, f, triangles);
+        for (int t = 0; t < 12; t += 3) {
+            g3d_vec3 p[3];
+            for (int i = 0; i < 3; i++)
+                p[i] = m.verts[m.corners[m.faces[f].first + triangles[t + i]].vertex];
+            g3d_vec3 n = g3d_cross(g3d_sub(p[1], p[0]), g3d_sub(p[2], p[0]));
+            CHECK(g3d_dot(n, g3d_face_normal(&m, f)) > 0);
+            area += g3d_length(n) / 2;
+        }
+    }
+    NEAR(area, 6, 1e-4);
+    check_solid("prism", &m, 1.5, 1e-5);
+    g3d_vec2 crossed[4] = { { 0, 0 }, { 1, 1 }, { 1, 0 }, { 0, 1 } };
+    CHECK(!g3d_shape_prism(&m, crossed, 4, 1));
+    g3d_mesh_free(&m);
+}
+
+static void select_all(g3d_mesh *mesh)
+{
+    for (int f = 0; f < mesh->face_count; f++)
+        mesh->faces[f].selected = true;
+}
+
+static void test_edits(void)
+{
+    g3d_mesh m = g3d_mesh_new();
+    g3d_shape_box(&m, g3d_v3(1, 1, 1));
+    for (int f = 0; f < m.face_count; f++)
+        m.faces[f].selected = g3d_face_normal(&m, f).y > 0.9f;
+    CHECK(g3d_extrude(&m, 1, NULL, 1) == 1);
+    CHECK(g3d_inset(&m, 0.25f, -0.5f)); /* chained on the new top; the border slopes */
+    check_solid("extrude and inset", &m, 2 - 0.5 / 3 * 1.75, 1e-5);
+
+    g3d_shape_box(&m, g3d_v3(1, 1, 1));
+    select_all(&m);
+    g3d_extrude(&m, 0.5f, NULL, 1); /* outwards from every side keeps walls even */
+    check_solid("extrude all", &m, 8, 1e-4);
+
+    g3d_shape_box(&m, g3d_v3(1, 1, 1));
+    select_all(&m);
+    CHECK(!g3d_inset(&m, 0.6f, 0));
+    g3d_mesh_free(&m);
+
+    float amount = 0.1f;
+    g3d_shape_box(&m, g3d_v3(1, 1, 1));
+    select_all(&m);
+    CHECK(g3d_bevel(&m, &amount, 30));
+    CHECK(m.face_count == 6 + 12 + 8 && amount == 0.1f);
+    /* 12 edge wedges, less what they share at the 8 corners. */
+    check_solid("bevelled box", &m, 1 - 12 * 0.005 * 0.8 - 8 * (0.001 - 0.001 / 6), 1e-4);
+
+    const g3d_vec2 profile[2] = { { 0.5f, 0 }, { 0.5f, 1 } };
+    CHECK(g3d_shape_lathe(&m, profile, 2, 24, false));
+    select_all(&m);
+    amount = 0.05f;
+    CHECK(g3d_bevel(&m, &amount, 30));
+    CHECK(m.face_count == 26 + 48);
+    CHECK(g3d_mesh_volume(&m) < 0.78 && g3d_mesh_volume(&m) > 0.74);
+    select_all(&m);
+    float again = 5; /* far too large, so it has to shrink */
+    CHECK(g3d_bevel(&m, &again, 20) && again < 1);
+    check_solid("bevelled cylinder", &m, g3d_mesh_volume(&m), 0);
+
+    g3d_shape_box(&m, g3d_v3(1, 1, 1));
+    CHECK(g3d_subdivide(&m, false) && m.face_count == 24);
+    check_solid("flat subdivision", &m, 1, 1e-5);
+    g3d_shape_box(&m, g3d_v3(1, 1, 1));
+    CHECK(g3d_subdivide(&m, true) && g3d_subdivide(&m, true));
+    CHECK(g3d_mesh_volume(&m) > 0.3 && g3d_mesh_volume(&m) < 0.8);
+    check_solid("smooth subdivision", &m, g3d_mesh_volume(&m), 0);
+
+    g3d_shape_box(&m, g3d_v3(1, 1, 1));
+    for (int v = 0; v < m.vert_count; v++)
+        m.verts[v].x += 0.5f;
+    g3d_mirror(&m, 0, 0);
+    CHECK(m.face_count == 10); /* the two faces in the middle are gone */
+    check_solid("mirror", &m, 2, 1e-5);
+
+    g3d_shape_icosphere(&m, 1, 3);
+    g3d_roughen(&m, 0.1f, 0.5f, 3);
+    g3d_twist(&m, 1, 90);
+    g3d_taper(&m, 1, 0.5f);
+    check_solid("deformed sphere", &m, g3d_mesh_volume(&m), 0);
+}
+
+static bool inside(g3d_vec2 p, const g3d_vec2 *t)
+{
+    float s[3];
+    for (int i = 0; i < 3; i++) {
+        g3d_vec2 a = t[i], b = t[(i + 1) % 3];
+        s[i] = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    }
+    return (s[0] > 1e-9f && s[1] > 1e-9f && s[2] > 1e-9f) || (s[0] < -1e-9f && s[1] < -1e-9f && s[2] < -1e-9f);
+}
+
+static void test_uv(void)
+{
+    g3d_scene scene = { 0 };
+    g3d_mesh m = g3d_mesh_new();
+    const g3d_vec2 profile[4] = { { 0.3f, 0 }, { 0.6f, 0.3f }, { 0.3f, 0.8f }, { 0.5f, 1 } };
+    g3d_shape_lathe(&m, profile, 4, 12, false);
+    g3d_model model;
+    g3d_scene_add_object(&scene, "vase", m);
+    model = g3d_model_new(&scene, NULL);
+    const g3d_part *part = &model.parts[0];
+    int covered = 0;
+    for (int i = 0; i < part->vertex_count; i++) {
+        g3d_vec2 uv = part->vertices[i].uv;
+        CHECK(uv.x >= 0 && uv.x <= 1 && uv.y >= 0 && uv.y <= 1);
+    }
+    for (int y = 0; y < 100; y++)
+        for (int x = 0; x < 100; x++) {
+            int hits = 0;
+            for (int t = 0; t < part->index_count; t += 3) {
+                g3d_vec2 uv[3];
+                for (int i = 0; i < 3; i++)
+                    uv[i] = part->vertices[part->indices[t + i]].uv;
+                hits += inside(g3d_v2(((float)x + 0.51f) / 100, ((float)y + 0.52f) / 100), uv);
+            }
+            CHECK(hits <= 1);
+            covered += hits;
+        }
+    CHECK(covered > 3000); /* uses a fair share of the texture */
+    g3d_model_free(&model);
+
+    g3d_strip strip = { "band", 0, 0.25f, 0.5f, 100 };
+    g3d_scene_add_strip(&scene, strip);
+    g3d_mesh *mesh = &scene.objects[0].mesh;
+    for (int f = 0; f < mesh->face_count; f++)
+        mesh->faces[f].strip = 0;
+    mesh->uv_valid = false;
+    g3d_mesh_update_uv(mesh, scene.strips);
+    for (int c = 0; c < mesh->corner_count; c++)
+        CHECK(mesh->corners[c].uv.y > 0.2499f && mesh->corners[c].uv.y < 0.5001f);
+    g3d_scene_free(&scene);
+}
+
+static void test_textures(void)
+{
+    g3d_surface surface = { G3D_PLANKS, 0xffffff, 0x000000, 0.5f, 0, 0.5f, 4, 1, 1 };
+    for (int pattern = G3D_ROUGH; pattern <= G3D_CHECKER; pattern++) {
+        surface.pattern = (g3d_pattern)pattern;
+        g3d_image *images[G3D_SET_COUNT], *decoded;
+        g3d_surface_images("test", &surface, 1, 256, images);
+        /* The step over the border must look like the steps inside. */
+        double seam = 0, step = 0;
+        const uint8_t *p = images[G3D_SET_COLOR]->pixels;
+        for (int y = 0; y < 256; y++) {
+            seam += abs(p[4 * (y * 256 + 255)] - p[4 * (y * 256)]);
+            for (int x = 0; x < 255; x++)
+                step += abs(p[4 * (y * 256 + x)] - p[4 * (y * 256 + x + 1)]) / 255.0;
+        }
+        CHECK(pattern == G3D_CHECKER || seam < 6 * step + 256);
+        uint8_t *data;
+        size_t size;
+        int width, height;
+        CHECK(g3d_image_encode(images[G3D_SET_COLOR], 100, &data, &size, &width, &height));
+        CHECK(width == 64 && height == 64);
+        CHECK(g3d_image_decode(data, size, "copy", &decoded) && decoded->width == 64);
+        g3d_image_release(decoded);
+        free(data);
+        for (int i = 0; i < G3D_SET_COUNT; i++)
+            g3d_image_release(images[i]);
+    }
+    g3d_image *none;
+    CHECK(!g3d_image_decode((const uint8_t *)"not an image", 12, "bad", &none));
+}
+
+static void test_hull(void)
+{
+    g3d_mesh sphere = g3d_mesh_new(), hull = g3d_mesh_new();
+    g3d_shape_icosphere(&sphere, 1, 3);
+    CHECK(g3d_convex_hull(sphere.verts, sphere.vert_count, &hull));
+    CHECK(hull.vert_count <= 26);
+    CHECK(g3d_mesh_volume(&hull) > 2.5);
+    for (int f = 0; f < hull.face_count; f++)
+        for (int v = 0; v < hull.vert_count; v++) {
+            g3d_vec3 corner = hull.verts[hull.corners[hull.faces[f].first].vertex];
+            CHECK(g3d_dot(g3d_face_normal(&hull, f), g3d_sub(hull.verts[v], corner)) < 1e-3f);
+        }
+    check_solid("hull", &hull, g3d_mesh_volume(&hull), 0);
+    g3d_mesh_free(&sphere);
+    const g3d_vec3 flat[4] = { { 0, 0, 0 }, { 1, 0, 0 }, { 1, 0, 1 }, { 0, 0, 1 } };
+    CHECK(!g3d_convex_hull(flat, 4, &hull));
+    g3d_mesh_free(&hull);
+}
+
+/* Runs a script and returns the answer; the caller deletes it. */
+static cJSON *run(g3d_session *session, const char *script)
+{
+    cJSON *list = cJSON_Parse(script);
+    CHECK(list != NULL);
+    cJSON *answer = g3d_run(session, list);
+    cJSON_Delete(list);
+    return answer;
+}
+
+static void expect_ok(g3d_session *session, const char *script)
+{
+    cJSON *answer = run(session, script);
+    if (!cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok"))) {
+        failures++;
+        printf("expected success but got: %s\n  %s\n", cJSON_GetObjectItem(answer, "error")->valuestring, script);
+    }
+    cJSON_Delete(answer);
+}
+
+static void expect_error(g3d_session *session, const char *script, const char *message)
+{
+    int objects = session->scene.object_count;
+    cJSON *answer = run(session, script), *error = cJSON_GetObjectItem(answer, "error");
+    if (!error || !strstr(error->valuestring, message)) {
+        failures++;
+        printf("expected '%s' but got: %s\n  %s\n", message, error ? error->valuestring : "success", script);
+    }
+    CHECK(session->scene.object_count == objects);
+    cJSON_Delete(answer);
+}
+
+static void test_commands(void)
+{
+    g3d_session s = g3d_session_new(".", true);
+    expect_error(&s, "[]", "expected a list");
+    expect_error(&s, "[{\"op\":\"explode\"}]", "the commands are: add");
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"a\"}]", "needs 'shape', one of: box");
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\",\"sise\":[1,1,1]}]", "no parameter 'sise'");
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"sphere\",\"segments\":1}]", "must be from 3 to 256");
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"sphere\",\"segments\":4.5}]", "whole number");
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\",\"size\":[1,0,1]}]", "above 0");
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\",\"at\":[1,1e30,1]}]", "must be [x, y, z]");
+    expect_error(&s, "[{\"op\":\"render\"}]", "empty");
+    expect_error(&s, "[{\"op\":\"undo\"}]", "nothing to undo");
+    /* The first command is fine, but nothing may stay. */
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"},{\"op\":\"bevel\",\"object\":\"b\",\"amount\":1}]",
+                 "no object 'b'; the scene has: a");
+
+    expect_ok(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"}]");
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"}]", "already used");
+    expect_error(&s, "[{\"op\":\"inset\",\"object\":\"a\",\"select\":\"top\",\"amount\":2}]", "too large");
+    expect_error(&s, "[{\"op\":\"inset\",\"object\":\"a\",\"select\":\"roof\",\"amount\":0.1}]", "cannot be 'roof'");
+    expect_error(&s, "[{\"op\":\"inset\",\"object\":\"a\",\"select\":{\"up\":1},\"amount\":0.1}]", "no condition 'up'");
+    expect_error(&s, "[{\"op\":\"inset\",\"object\":\"a\",\"select\":{\"min\":[5,5,5]},\"amount\":0.1}]", "no face");
+    expect_error(&s, "[{\"op\":\"material\",\"name\":\"m\",\"color\":\"red\"}]", "like \"#a8743f\"");
+    expect_error(&s, "[{\"op\":\"assign\",\"material\":\"m\"}]", "no material 'm'");
+    expect_error(&s, "[{\"op\":\"import\",\"file\":\"../secret.glb\"}]", "outside the project folder");
+    expect_error(&s, "[{\"op\":\"export\",\"file\":\"/tmp/a.glb\"}]", "outside the project folder");
+    expect_error(&s, "[{\"op\":\"export\",\"file\":\"a.glb\",\"textures\":\"../up\"}]", "'textures' must be");
+    expect_error(&s, "[{\"op\":\"material\",\"name\":\"m\",\"color_map\":\"missing.png\"}]", "cannot open");
+
+    expect_ok(&s, "[{\"op\":\"inset\",\"object\":\"a\",\"select\":\"top\",\"amount\":0.2},"
+                  "{\"op\":\"extrude\",\"object\":\"a\",\"select\":\"last\",\"distance\":-0.5}]");
+    CHECK(s.scene.objects[0].mesh.face_count == 14);
+    NEAR(g3d_mesh_volume(&s.scene.objects[0].mesh), 1 - 0.36 * 0.5, 1e-4);
+    CHECK(cJSON_GetArraySize(s.log) == 3);
+    expect_ok(&s, "[{\"op\":\"undo\"}]");
+    CHECK(s.scene.objects[0].mesh.face_count == 6 && cJSON_GetArraySize(s.log) == 1);
+    g3d_session_free(&s);
+
+    CHECK(g3d_path_is_inside("a/b..c/d.png") && !g3d_path_is_inside("a/../b") && !g3d_path_is_inside("C:a") &&
+          !g3d_path_is_inside("a\\..\\b") && !g3d_path_is_inside(".. /b"));
+}
+
+static double result_number(const cJSON *answer, int result, const char *list, int index, const char *key)
+{
+    const cJSON *item = cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(answer, "results"), result), list);
+    item = cJSON_GetObjectItem(cJSON_GetArrayItem(item, index), key);
+    return item ? item->valuedouble : -1;
+}
+
+static void test_export(void)
+{
+    g3d_session s = g3d_session_new("test_output", true);
+    cJSON *answer = run(&s,
+        "[{\"op\":\"trim_sheet\",\"name\":\"kit\",\"size\":128,\"strips\":[{\"name\":\"wood\",\"pattern\":\"planks\"},"
+        "{\"name\":\"iron\",\"pattern\":\"metal\"}]},"
+        "{\"op\":\"add\",\"name\":\"ball\",\"shape\":\"sphere\",\"radius\":1,\"segments\":32},"
+        "{\"op\":\"assign\",\"material\":\"kit\",\"strip\":\"wood\"},"
+        "{\"op\":\"assign\",\"material\":\"kit\",\"strip\":\"iron\",\"select\":\"top\"},"
+        "{\"op\":\"export\",\"file\":\"ball.glb\",\"max_triangles\":600,\"lods\":3},"
+        "{\"op\":\"export\",\"file\":\"shared.glb\",\"textures\":\"textures\",\"pivot\":\"base\"},"
+        "{\"op\":\"render\",\"file\":\"ball.png\",\"size\":64,\"view\":[\"front\",\"top\"],\"lod\":2,\"collision\":true}]");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+    double before = 601;
+    for (int i = 0; i < 4; i++) {
+        double triangles = result_number(answer, 4, "lods", i, "triangles");
+        CHECK(triangles > 0 && triangles < before);
+        before = triangles;
+    }
+    double nearest = result_number(answer, 4, "lods", 0, "triangles");
+    double full = result_number(answer, 5, "lods", 0, "triangles");
+    cJSON_Delete(answer);
+    CHECK(s.preview_count == 1 && s.previews[0].size > 100);
+
+    /* What was written can be read back. */
+    answer = run(&s, "[{\"op\":\"clear\"},{\"op\":\"import\",\"file\":\"ball.glb\"},{\"op\":\"import\",\"file\":\"shared.glb\"}]");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+    CHECK(result_number(answer, 1, "objects", 0, "triangles") == nearest);
+    CHECK(result_number(answer, 2, "objects", 0, "triangles") == full);
+    cJSON_Delete(answer);
+    CHECK(s.scene.object_count == 2 && s.scene.image_count == 6);
+    if (s.scene.object_count == 2) {
+        const g3d_mesh *mesh = &s.scene.objects[0].mesh;
+        g3d_check check = g3d_mesh_check(mesh);
+        CHECK(!check.open_edges && !check.bad_edges && check.volume > 3.5);
+        CHECK(mesh->uv_method == G3D_UV_IMPORTED);
+        NEAR(g3d_mesh_bounds(&s.scene.objects[1].mesh).min.y, 0, 1e-5);
+    }
+    /* Imported models can be edited and exported again. */
+    expect_ok(&s, "[{\"op\":\"export\",\"file\":\"again.glb\",\"object\":\"shared\",\"max_triangles\":300}]");
+
+    uint8_t *file;
+    size_t size;
+    CHECK(g3d_read_file("test_output/ball.glb", &file, &size));
+    for (size_t cut = 0; cut < size; cut += size / 20) {
+        g3d_scene scene = { 0 };
+        cJSON *objects = cJSON_CreateArray(), *warnings = cJSON_CreateArray();
+        CHECK(g3d_write_file("test_output/cut.glb", file, cut));
+        CHECK(!g3d_gltf_read(&scene, "test_output/cut.glb", true, objects, warnings));
+        cJSON_Delete(objects);
+        cJSON_Delete(warnings);
+        g3d_scene_free(&scene);
+    }
+    free(file);
+    g3d_session_free(&s);
+}
+
+int main(void)
+{
+    test_shapes();
+    test_edits();
+    test_uv();
+    test_textures();
+    test_hull();
+    test_commands();
+    test_export();
+    if (!failures)
+        puts("all checks passed");
+    return failures != 0;
+}

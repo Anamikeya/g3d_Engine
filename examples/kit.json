@@ -1,0 +1,40 @@
+[
+  {"op": "trim_sheet", "name": "yard_kit", "size": 1024, "strips": [
+    {"name": "boards", "pattern": "planks", "height": 4, "color": "#9a6b3f", "color2": "#3a2413", "roughness": 0.72, "repeat": 4, "bump": 0.8},
+    {"name": "beam", "pattern": "planks", "height": 1, "color": "#7d5430", "color2": "#2f1d10", "roughness": 0.7, "repeat": 1, "bump": 0.6},
+    {"name": "iron", "pattern": "metal", "height": 1, "color": "#77787a", "color2": "#5a3a26", "roughness": 0.42, "bump": 0.6},
+    {"name": "stone", "pattern": "rough", "height": 2, "color": "#8b8a84", "color2": "#4c4a45", "roughness": 0.85, "repeat": 3, "bump": 1}
+  ]},
+
+  {"op": "add", "name": "crate", "shape": "box", "size": [1, 1, 1], "at": [0, 0.5, 0]},
+  {"op": "bevel", "object": "crate", "amount": 0.02},
+  {"op": "assign", "object": "crate", "material": "yard_kit", "strip": "beam"},
+  {"op": "inset", "object": "crate", "select": "rest", "amount": 0.1},
+  {"op": "extrude", "object": "crate", "select": "last", "distance": -0.04},
+  {"op": "assign", "object": "crate", "select": "last", "material": "yard_kit", "strip": "boards"},
+
+  {"op": "add", "name": "barrel", "shape": "lathe", "segments": 16, "at": [1.5, 0, 0],
+   "points": [[0.36, 0], [0.4, 0.05], [0.47, 0.3], [0.49, 0.5], [0.47, 0.7], [0.4, 0.95], [0.36, 1], [0.34, 1], [0.34, 0.95]]},
+  {"op": "assign", "object": "barrel", "material": "yard_kit", "strip": "beam", "along": "y"},
+  {"op": "assign", "object": "barrel", "select": {"direction": "top", "min": [1, 0.9, -1]}, "material": "yard_kit", "strip": "boards"},
+  {"op": "add", "name": "hoops", "shape": "lathe", "segments": 16, "loop": true, "at": [1.5, 0, 0],
+   "points": [[0.42, 0.2], [0.462, 0.2], [0.482, 0.28], [0.44, 0.28]]},
+  {"op": "assign", "object": "hoops", "material": "yard_kit", "strip": "iron"},
+  {"op": "duplicate", "object": "hoops", "name": "hoops_top"},
+  {"op": "transform", "object": "hoops_top", "scale": [1, -1, 1], "pivot": [1.5, 0.5, 0]},
+
+  {"op": "add", "name": "rock", "shape": "icosphere", "radius": 0.5, "detail": 2, "at": [-1.5, 0.3, 0]},
+  {"op": "deform", "object": "rock", "type": "roughen", "amount": 0.25, "size": 0.45, "seed": 4},
+  {"op": "transform", "object": "rock", "scale": [1.1, 0.75, 0.9]},
+  {"op": "uv", "object": "rock", "method": "box"},
+  {"op": "surface", "name": "rock_face", "pattern": "rough", "color": "#8f8c84", "color2": "#45423c", "roughness": 0.9, "bump": 1, "repeat": 4},
+  {"op": "assign", "object": "rock", "material": "rock_face"},
+
+  {"op": "render", "file": "kit.png", "size": 1024, "azimuth": 20, "elevation": 22},
+  {"op": "render", "file": "barrel_lod2.png", "object": ["barrel", "hoops", "hoops_top"], "lod": 2, "size": 400, "collision": true},
+  {"op": "render", "file": "kit_modes.png", "size": 400, "azimuth": 20, "elevation": 22, "mode": "uv"},
+  {"op": "inspect"},
+  {"op": "export", "file": "kit/crate.glb", "object": "crate", "textures": "textures", "pivot": "base"},
+  {"op": "export", "file": "kit/barrel.glb", "object": ["barrel", "hoops", "hoops_top"], "textures": "textures", "pivot": "base"},
+  {"op": "export", "file": "kit/rock.glb", "object": "rock", "textures": "textures", "pivot": "base"}
+]

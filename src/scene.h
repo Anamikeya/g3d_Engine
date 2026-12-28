@@ -1,0 +1,64 @@
+/* What an agent is working on: named objects, materials and images. */
+#ifndef G3D_SCENE_H
+#define G3D_SCENE_H
+
+#include "mesh.h"
+#include "texture.h"
+
+typedef struct {
+    char name[G3D_NAME_MAX];
+    g3d_mesh mesh;
+} g3d_object;
+
+typedef enum {
+    G3D_MAP_COLOR,
+    G3D_MAP_SURFACE, /* roughness in green, metallic in blue */
+    G3D_MAP_NORMAL,
+    G3D_MAP_OCCLUSION,
+    G3D_MAP_EMISSIVE,
+    G3D_MAP_COUNT
+} g3d_map;
+
+typedef enum { G3D_OPAQUE, G3D_MASK, G3D_BLEND } g3d_alpha;
+
+typedef struct {
+    char name[G3D_NAME_MAX];
+    float color[4]; /* linear */
+    float emissive[3];
+    float metallic, roughness;
+    int maps[G3D_MAP_COUNT]; /* index of an image, or -1 */
+    g3d_alpha alpha;
+    float alpha_cutoff;
+    bool double_sided;
+} g3d_material;
+
+typedef struct {
+    g3d_object *objects;
+    g3d_material *materials;
+    g3d_image **images;
+    g3d_strip *strips;
+    int object_count, object_capacity;
+    int material_count, material_capacity;
+    int image_count, image_capacity;
+    int strip_count, strip_capacity;
+} g3d_scene;
+
+g3d_scene g3d_scene_clone(const g3d_scene *scene);
+void g3d_scene_free(g3d_scene *scene);
+
+int g3d_scene_find_object(const g3d_scene *scene, const char *name);
+int g3d_scene_find_material(const g3d_scene *scene, const char *name);
+int g3d_scene_find_image(const g3d_scene *scene, const char *name);
+int g3d_scene_find_strip(const g3d_scene *scene, int material, const char *name);
+/* These take ownership of the mesh or image. Names must be new. */
+g3d_object *g3d_scene_add_object(g3d_scene *scene, const char *name, g3d_mesh mesh);
+int g3d_scene_add_material(g3d_scene *scene, g3d_material material);
+int g3d_scene_add_image(g3d_scene *scene, g3d_image *image);
+int g3d_scene_add_strip(g3d_scene *scene, g3d_strip strip);
+void g3d_scene_remove_object(g3d_scene *scene, int index);
+
+g3d_material g3d_material_default(const char *name);
+float g3d_to_linear(float srgb);
+float g3d_to_srgb(float linear);
+
+#endif
