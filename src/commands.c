@@ -979,7 +979,7 @@ static bool run_assign(g3d_session *session, const cJSON *c, cJSON *result)
     g3d_vec3 along = { 0, 0, 0 };
     if (get(c, "along")) {
         int axis = string(c, "along", "x")[0] - 'x';
-        along = g3d_v3(axis == 0, axis == 1, axis == 2);
+        along = g3d_v3(axis == 0 ? 1.0f : 0.0f, axis == 1 ? 1.0f : 0.0f, axis == 2 ? 1.0f : 0.0f);
     }
     bool *use;
     if (!find_objects(session, get(c, "object"), &use))
