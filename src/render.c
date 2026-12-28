@@ -152,6 +152,14 @@ static void draw_triangle(canvas *c, const g3d_part *part, int triangle, const g
                 s.color[1] = density > 0 ? 0.05f + 0.7f * (1 - fabsf(level)) : 0.4f;
                 s.color[2] = density > 0 ? 0.05f + 0.8f * fmaxf(-level, 0) : 0.4f;
             }
+            for (int i = 0; i < 12 && mode == G3D_WEIGHTS; i++) {
+                /* A colour per joint, mixed the way the joints are. */
+                const g3d_skin *skin = &v[i / 4]->skin;
+                float hue = (float)skin->joint[i % 4] * 0.61803399f;
+                float share = b[i / 4] * (float)skin->weight[i % 4] / 255;
+                for (int k = 0; k < 3; k++)
+                    s.color[k] = (i ? s.color[k] : 0) + share * (0.02f + 0.7f * g3d_clamp(fabsf(6 * (hue + (float)k / 3 - floorf(hue + (float)k / 3)) - 3) - 1, 0, 1));
+            }
             g3d_vec3 color;
             if (mode == G3D_NORMALS) {
                 color = g3d_mul(g3d_add(s.normal, g3d_v3(1, 1, 1)), 0.5f);
@@ -172,7 +180,7 @@ static void draw_triangle(canvas *c, const g3d_part *part, int triangle, const g
         }
 }
 
-static void draw_line(canvas *c, g3d_vec3 from, g3d_vec3 to)
+static void draw_line(canvas *c, g3d_vec3 from, g3d_vec3 to, const float *color)
 {
     screen_point a = to_screen(c, from), b = to_screen(c, to);
     if (a.w <= 0 || b.w <= 0)
@@ -186,8 +194,17 @@ static void draw_line(canvas *c, g3d_vec3 from, g3d_vec3 to)
             if (px < 0 || py < 0 || px >= c->size || py >= c->size)
                 continue;
             float *out = c->color + 3 * ((size_t)py * (size_t)c->size + (size_t)px);
-            out[0] = 0.02f, out[1] = 0.6f, out[2] = 0.1f;
+            memcpy(out, color, 3 * sizeof *out);
         }
+    }
+}
+
+static void draw_outline(canvas *c, const g3d_mesh *mesh, const float *color)
+{
+    for (int f = 0; f < mesh->face_count; f++) {
+        const g3d_corner *corners = mesh->corners + mesh->faces[f].first;
+        for (int i = 0; i < mesh->faces[f].count; i++)
+            draw_line(c, mesh->verts[corners[i].vertex], mesh->verts[corners[(i + 1) % mesh->faces[f].count].vertex], color);
     }
 }
 
@@ -250,12 +267,11 @@ void g3d_render(const g3d_model *model, const g3d_scene *scene, const g3d_view *
     for (int i = 0; i < blend_count; i++)
         draw_triangle(&c, &model->parts[list[i].part], list[i].triangle, scene, view->mode, true);
     free(list);
-    for (int f = 0; view->overlay && f < view->overlay->face_count; f++) {
-        const g3d_mesh *mesh = view->overlay;
-        for (int i = 0; i < mesh->faces[f].count; i++)
-            draw_line(&c, mesh->verts[mesh->corners[mesh->faces[f].first + i].vertex],
-                      mesh->verts[mesh->corners[mesh->faces[f].first + (i + 1) % mesh->faces[f].count].vertex]);
-    }
+    static const float green[3] = { 0.02f, 0.6f, 0.1f }, orange[3] = { 1, 0.25f, 0.01f };
+    if (view->overlay)
+        draw_outline(&c, view->overlay, green);
+    if (view->bones)
+        draw_outline(&c, view->bones, orange);
 
     for (int y = 0; y < view->size; y++)
         for (int x = 0; x < view->size * 3; x++) {

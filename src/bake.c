@@ -747,7 +747,7 @@ g3d_model g3d_far_picture(g3d_scene *scene, const g3d_model *model, const char *
     quads.uv_valid = true;
     /* Build it alone, without the scene's shadows, which are in the picture. */
     g3d_scene alone = *scene;
-    g3d_object object = { "far", quads };
+    g3d_object object = { "far", quads, -1, 0 };
     alone.objects = &object;
     alone.object_count = 1;
     alone.shadow = 0;

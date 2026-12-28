@@ -36,6 +36,7 @@ g3d_model g3d_model_new(g3d_scene *scene, const bool *use)
         if (use && !use[o])
             continue;
         g3d_mesh_update_uv(mesh, scene->strips);
+        g3d_skin *skin = scene->objects[o].root >= 0 ? g3d_skin_object(scene, &scene->objects[o]) : NULL;
         g3d_vec3 *normals = g3d_mesh_normals(mesh), center, half;
         bool crown = g3d_mesh_crown(mesh, &center, &half);
         for (int f = 0; f < mesh->face_count; f++) {
@@ -52,7 +53,9 @@ g3d_model g3d_model_new(g3d_scene *scene, const bool *use)
                         flags |= (uint8_t)(1 << i);
                     int c = face->first + a;
                     g3d_vertex vertex = { mesh->verts[mesh->corners[c].vertex], normals[c], mesh->corners[c].uv,
-                                          { 0, 0, 0, 0 }, 1 };
+                                          { 0, 0, 0, 0 }, 1, { { 0 }, { 0 } } };
+                    if (skin)
+                        vertex.skin = skin[mesh->corners[c].vertex];
                     if (crown && face->card == G3D_CARD_ROUND) {
                         /* Little light reaches the inside of a tree. */
                         g3d_vec3 d = g3d_sub(vertex.position, center);
@@ -67,6 +70,7 @@ g3d_model g3d_model_new(g3d_scene *scene, const bool *use)
             free(corners);
         }
         free(normals);
+        free(skin);
     }
     free(part_of);
     for (int i = 0; i < model.part_count; i++) {
@@ -230,6 +234,31 @@ static int same_wedge(void *context, unsigned a, unsigned b)
    change, that could remove the whole model. */
 static unsigned prune(float max_error) { return max_error < 0.5f ? meshopt_SimplifyPrune : 0; }
 
+/* Where each vertex goes in two poses with every joint bent. Simplifying keeps
+   these as well as the shape at rest, so rows of vertices that a limb needs to
+   bend stay, though they look useless while it is straight. */
+enum { BEND = 6 };
+static void bend_test(const g3d_scene *scene, g3d_vec3 p, const g3d_skin *skin, const g3d_matrix *poses, float out[BEND])
+{
+    for (int i = 0; i < 2; i++) {
+        g3d_vec3 to = g3d_skin_point(poses + i * scene->joint_count, skin, p);
+        memcpy(out + 3 * i, &to, sizeof to);
+    }
+}
+
+static g3d_matrix *bend_poses(const g3d_scene *scene)
+{
+    g3d_vec3 *degrees = g3d_alloc((size_t)scene->joint_count, sizeof *degrees);
+    g3d_matrix *poses = g3d_alloc((size_t)scene->joint_count * 2, sizeof *poses);
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < scene->joint_count; j++)
+            degrees[j] = i ? g3d_v3(0, 0, 35) : g3d_v3(35, 0, 0);
+        g3d_pose_matrices(scene, degrees, poses + i * scene->joint_count);
+    }
+    free(degrees);
+    return poses;
+}
+
 static g3d_model simplify_model(const g3d_model *model, const g3d_scene *scene, int triangles, float max_error,
                              float *error)
 {
@@ -282,12 +311,26 @@ static g3d_model simplify_model(const g3d_model *model, const g3d_scene *scene, 
             lock[v] = split ? meshopt_SimplifyVertex_Protect : 0;
         }
 
-    static const float weights[3] = { 0.5f, 0.5f, 0.5f };
+    /* Normals, then the bent poses in units of the model's size. */
+    g3d_bounds bounds = g3d_model_bounds(model);
+    float bend = 0.7f / (g3d_length(g3d_sub(bounds.max, bounds.min)) + 1e-9f), weights[3 + BEND] = { 0.5f, 0.5f, 0.5f };
+    float (*extra)[3 + BEND] = g3d_alloc((size_t)vertex_count, sizeof *extra);
+    bool skinned = false;
+    g3d_matrix *poses = bend_poses(scene);
+    for (int i = 0; i < BEND; i++)
+        weights[3 + i] = bend;
+    for (int v = 0; v < vertex_count; v++) {
+        memcpy(extra[v], &vertices[v].normal, sizeof vertices[v].normal);
+        bend_test(scene, vertices[v].position, &vertices[v].skin, poses, extra[v] + 3);
+        skinned = skinned || vertices[v].skin.weight[0];
+    }
+    free(poses);
     float reached = 0;
     size_t left = meshopt_simplifyWithAttributes(
         result, indices, (size_t)index_count, &vertices->position.x, (size_t)vertex_count, sizeof *vertices,
-        &vertices->normal.x, sizeof *vertices, weights, 3, lock, (size_t)triangles * 3, max_error,
+        extra[0], sizeof *extra, weights, skinned ? 3 + BEND : 3, lock, (size_t)triangles * 3, max_error,
         meshopt_SimplifyPermissive | prune(max_error), &reached);
+    free(extra);
     if (error)
         *error = reached;
 
@@ -388,9 +431,10 @@ static g3d_vec2 extend_uv(const g3d_mesh *mesh, const g3d_face *face, g3d_vec3 n
 /* Simplifies the bare shape, then puts materials and textures back on it. That
    keeps textures straight where simplifying finished triangles would tear or
    smear them at every seam. */
-static g3d_mesh reduce_mesh(g3d_mesh *mesh, const g3d_strip *strips, float share, float max_error, float size,
-                            float *error)
+static g3d_mesh reduce_mesh(const g3d_scene *scene, g3d_object *object, float share, float max_error, float size, float *error)
 {
+    g3d_mesh *mesh = &object->mesh;
+    const g3d_strip *strips = scene->strips;
     g3d_mesh_update_uv(mesh, strips);
     int count = 3 * g3d_mesh_triangles(mesh), used = 0;
     unsigned *indices = g3d_alloc((size_t)count, sizeof *indices), *result = g3d_alloc((size_t)count, sizeof *result);
@@ -414,16 +458,31 @@ static g3d_mesh reduce_mesh(g3d_mesh *mesh, const g3d_strip *strips, float share
             owner[v] = f + 1;
         }
     }
-    float reached = 0;
+    float reached = 0, weights[BEND], *extra = NULL;
+    if (mesh->skin) {
+        g3d_matrix *poses = bend_poses(scene);
+        extra = g3d_alloc((size_t)mesh->vert_count, BEND * sizeof *extra);
+        for (int v = 0; v < mesh->vert_count; v++)
+            bend_test(scene, mesh->verts[v], &mesh->skin[v], poses, extra + BEND * (size_t)v);
+        for (int i = 0; i < BEND; i++)
+            weights[i] = 0.7f / (size + 1e-9f);
+        free(poses);
+    }
     size_t target = (size_t)((float)count / 3 * share) * 3;
     size_t left = meshopt_simplifyWithAttributes(result, indices, (size_t)count, &mesh->verts->x, (size_t)mesh->vert_count,
-                                                 sizeof *mesh->verts, NULL, 0, NULL, 0, lock, target, max_error * size,
+                                                 sizeof *mesh->verts, extra, extra ? BEND * sizeof *extra : 0,
+                                                 extra ? weights : NULL, extra ? BEND : 0, lock, target, max_error * size,
                                                  meshopt_SimplifyErrorAbsolute | prune(max_error), &reached);
+    free(extra);
     *error = fmaxf(*error, reached);
 
     g3d_mesh out = g3d_mesh_new();
     for (int v = 0; v < mesh->vert_count; v++)
         g3d_mesh_vertex(&out, mesh->verts[v]);
+    if (mesh->skin) {
+        g3d_mesh_need_skin(&out);
+        memcpy(out.skin, mesh->skin, (size_t)mesh->vert_count * sizeof *out.skin);
+    }
     for (size_t t = 0; t + 2 < left; t += 3) {
         int tri[3] = { (int)result[t], (int)result[t + 1], (int)result[t + 2] };
         int f = g3d_mesh_face(&out, tri, 3, NULL);
@@ -491,6 +550,8 @@ static void add_model(g3d_model *to, g3d_model *from)
 
 /* Fewer leaves, each a little larger, look better than leaves with fewer
    corners, so cards are thinned out and the solid shape is simplified. */
+static g3d_model reduced(g3d_scene *scene, const bool *use, int triangles, float max_error, float *error);
+
 static g3d_model reduced_with_cards(g3d_scene *scene, const bool *use, int triangles, float max_error, float *error)
 {
     g3d_scene solid = g3d_scene_clone(scene), cards = g3d_scene_clone(scene);
@@ -508,7 +569,7 @@ static g3d_model reduced_with_cards(g3d_scene *scene, const bool *use, int trian
     }
     g3d_model model = { NULL, 0 }, leaves = g3d_model_new(&cards, use);
     if (left)
-        model = g3d_model_reduced(&solid, use, (int)((float)left * share), max_error, error);
+        model = reduced(&solid, use, (int)((float)left * share), max_error, error);
     else if (error)
         *error = 0;
     g3d_model_optimize(&leaves);
@@ -518,7 +579,7 @@ static g3d_model reduced_with_cards(g3d_scene *scene, const bool *use, int trian
     return model;
 }
 
-g3d_model g3d_model_reduced(g3d_scene *scene, const bool *use, int triangles, float max_error, float *error)
+static g3d_model reduced(g3d_scene *scene, const bool *use, int triangles, float max_error, float *error)
 {
     for (int o = 0; o < scene->object_count; o++)
         if ((!use || use[o]) && g3d_mesh_has_cards(&scene->objects[o].mesh))
@@ -555,7 +616,7 @@ g3d_model g3d_model_reduced(g3d_scene *scene, const bool *use, int triangles, fl
         for (int o = 0; o < scene->object_count; o++) {
             if (use && !use[o])
                 continue;
-            g3d_mesh small = reduce_mesh(&copy.objects[o].mesh, copy.strips, share, max_error, size, &reached);
+            g3d_mesh small = reduce_mesh(&copy, &copy.objects[o], share, max_error, size, &reached);
             g3d_mesh_free(&copy.objects[o].mesh);
             copy.objects[o].mesh = small;
         }
@@ -569,6 +630,43 @@ g3d_model g3d_model_reduced(g3d_scene *scene, const bool *use, int triangles, fl
     if (error)
         *error = reached / (size > 0 ? size : 1);
     return model;
+}
+
+g3d_model g3d_model_reduced(g3d_scene *scene, const bool *use, int triangles, float max_error, float *error)
+{
+    bool attached = false;
+    for (int o = 0; o < scene->object_count; o++)
+        attached = attached || ((!use || use[o]) && scene->objects[o].root >= 0);
+    if (!attached)
+        return reduced(scene, use, triangles, max_error, error);
+    /* Every version uses the weights of the full shape, or they would bend
+       differently and jump when one replaces another. */
+    g3d_scene fixed = g3d_scene_clone(scene);
+    for (int o = 0; o < fixed.object_count; o++) {
+        g3d_object *object = &fixed.objects[o];
+        if ((use && !use[o]) || object->root < 0)
+            continue;
+        g3d_skin *skin = g3d_skin_object(&fixed, object);
+        g3d_mesh_need_skin(&object->mesh);
+        memcpy(object->mesh.skin, skin, (size_t)object->mesh.vert_count * sizeof *skin);
+        free(skin);
+    }
+    g3d_model model = reduced(&fixed, use, triangles, max_error, error);
+    g3d_scene_free(&fixed);
+    return model;
+}
+
+void g3d_model_pose(g3d_model *model, const g3d_matrix *joints)
+{
+    for (int p = 0; p < model->part_count; p++)
+        for (int i = 0; i < model->parts[p].vertex_count; i++) {
+            g3d_vertex *v = &model->parts[p].vertices[i];
+            g3d_vec3 tangent = g3d_skin_direction(joints, &v->skin, g3d_v3(v->tangent[0], v->tangent[1], v->tangent[2]));
+            v->position = g3d_skin_point(joints, &v->skin, v->position);
+            v->normal = g3d_normalize(g3d_skin_direction(joints, &v->skin, v->normal));
+            tangent = g3d_normalize(tangent);
+            memcpy(v->tangent, &tangent, sizeof tangent);
+        }
 }
 
 bool g3d_convex_hull(const g3d_vec3 *points, int count, g3d_mesh *out)

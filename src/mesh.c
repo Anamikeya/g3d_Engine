@@ -16,6 +16,7 @@ g3d_mesh g3d_mesh_new(void)
 void g3d_mesh_free(g3d_mesh *mesh)
 {
     free(mesh->verts);
+    free(mesh->skin);
     free(mesh->corners);
     free(mesh->faces);
     *mesh = g3d_mesh_new();
@@ -25,6 +26,8 @@ g3d_mesh g3d_mesh_clone(const g3d_mesh *mesh)
 {
     g3d_mesh copy = *mesh;
     copy.verts = g3d_copy(mesh->verts, (size_t)mesh->vert_count, sizeof *mesh->verts);
+    copy.skin = mesh->skin ? g3d_copy(mesh->skin, (size_t)mesh->vert_count, sizeof *mesh->skin) : NULL;
+    copy.skin_capacity = mesh->vert_count;
     copy.corners = g3d_copy(mesh->corners, (size_t)mesh->corner_count, sizeof *mesh->corners);
     copy.faces = g3d_copy(mesh->faces, (size_t)mesh->face_count, sizeof *mesh->faces);
     copy.vert_capacity = mesh->vert_count;
@@ -33,10 +36,23 @@ g3d_mesh g3d_mesh_clone(const g3d_mesh *mesh)
     return copy;
 }
 
+void g3d_mesh_need_skin(g3d_mesh *mesh)
+{
+    if (mesh->skin)
+        return;
+    mesh->skin_capacity = 0;
+    G3D_RESERVE(mesh->skin, mesh->skin_capacity, mesh->vert_count + 1);
+    memset(mesh->skin, 0, (size_t)mesh->skin_capacity * sizeof *mesh->skin);
+}
+
 int g3d_mesh_vertex(g3d_mesh *mesh, g3d_vec3 position)
 {
     G3D_RESERVE(mesh->verts, mesh->vert_capacity, mesh->vert_count + 1);
     mesh->verts[mesh->vert_count] = position;
+    if (mesh->skin) {
+        G3D_RESERVE(mesh->skin, mesh->skin_capacity, mesh->vert_count + 1);
+        memset(&mesh->skin[mesh->vert_count], 0, sizeof *mesh->skin);
+    }
     return mesh->vert_count++;
 }
 
@@ -73,12 +89,17 @@ void g3d_mesh_append(g3d_mesh *mesh, const g3d_mesh *other)
     int highest = 0;
     for (int f = 0; f < mesh->face_count; f++)
         highest = mesh->faces[f].patch > highest ? mesh->faces[f].patch : highest;
+    if (other->skin)
+        g3d_mesh_need_skin(mesh);
     int vert_base = mesh->vert_count, corner_base = mesh->corner_count;
     G3D_RESERVE(mesh->verts, mesh->vert_capacity, vert_base + other->vert_count);
     G3D_RESERVE(mesh->corners, mesh->corner_capacity, corner_base + other->corner_count);
     G3D_RESERVE(mesh->faces, mesh->face_capacity, mesh->face_count + other->face_count);
-    for (int i = 0; i < other->vert_count; i++)
-        mesh->verts[mesh->vert_count++] = other->verts[i];
+    for (int i = 0; i < other->vert_count; i++) {
+        int v = g3d_mesh_vertex(mesh, other->verts[i]);
+        if (other->skin)
+            mesh->skin[v] = other->skin[i];
+    }
     for (int i = 0; i < other->corner_count; i++) {
         g3d_corner corner = other->corners[i];
         corner.vertex += vert_base;
@@ -103,6 +124,8 @@ void g3d_mesh_remove_unused(g3d_mesh *mesh)
         if (!remap[v])
             continue;
         mesh->verts[kept] = mesh->verts[v];
+        if (mesh->skin)
+            mesh->skin[kept] = mesh->skin[v];
         remap[v] = kept++;
     }
     mesh->vert_count = kept;

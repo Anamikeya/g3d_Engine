@@ -1,0 +1,65 @@
+[
+  {"op": "surface", "name": "cloth", "pattern": "rough", "color": "#8a7a52", "color2": "#6d5f3f", "roughness": 0.95, "bump": 0.25, "repeat": 10, "size": 256},
+  {"op": "surface", "name": "denim", "pattern": "rough", "color": "#3d4a5c", "color2": "#2c3645", "roughness": 0.9, "bump": 0.25, "repeat": 12, "size": 256},
+  {"op": "surface", "name": "leather", "pattern": "rough", "color": "#5c3a22", "color2": "#3a2415", "roughness": 0.6, "bump": 0.4, "size": 256},
+  {"op": "surface", "name": "skin", "pattern": "rough", "color": "#d6a183", "color2": "#c98f70", "roughness": 0.6, "bump": 0.05, "size": 256},
+
+  {"op": "add", "name": "body", "shape": "tube", "segments": 14, "points": [[0, 0.88, 0], [0, 0.93, 0], [0, 1.02, 0], [0, 1.12, 0], [0, 1.22, 0.01], [0, 1.33, 0.01], [0, 1.42, 0], [0, 1.47, 0], [0, 1.5, 0]], "radii": [0.09, 0.15, 0.165, 0.15, 0.155, 0.175, 0.15, 0.09, 0.06]},
+  {"op": "transform", "object": "body", "scale": [1.12, 1, 0.78], "pivot": [0, 1, 0]},
+  {"op": "assign", "object": "body", "material": "cloth"},
+  {"op": "add", "name": "sleeve", "shape": "tube", "segments": 10, "points": [[0.08, 1.4, 0], [0.18, 1.4, 0], [0.24, 1.38, 0], [0.32, 1.335, 0], [0.38, 1.3, 0], [0.42, 1.275, 0], [0.46, 1.252, 0], [0.54, 1.205, 0.005], [0.62, 1.16, 0.01]], "radii": [0.05, 0.075, 0.07, 0.06, 0.056, 0.055, 0.054, 0.05, 0.05]},
+  {"op": "mirror", "object": "sleeve", "axis": "x"},
+  {"op": "assign", "object": "sleeve", "material": "cloth"},
+  {"op": "boolean", "object": "body", "type": "union", "with": "sleeve"},
+
+  {"op": "add", "name": "legs", "shape": "tube", "segments": 12, "points": [[0.07, 0.96, 0], [0.095, 0.88, 0], [0.1, 0.75, 0], [0.105, 0.6, 0.005], [0.107, 0.54, 0.008], [0.108, 0.5, 0.008], [0.109, 0.46, 0.006], [0.11, 0.34, -0.005], [0.112, 0.2, -0.01]], "radii": [0.085, 0.1, 0.09, 0.075, 0.07, 0.068, 0.066, 0.066, 0.064]},
+  {"op": "mirror", "object": "legs", "axis": "x"},
+  {"op": "assign", "object": "legs", "material": "denim"},
+  {"op": "boolean", "object": "body", "type": "union", "with": "legs"},
+
+  {"op": "add", "name": "belt", "shape": "torus", "radius": 0.158, "thickness": 0.022, "segments": 16, "sides": 6, "at": [0, 0.97, 0]},
+  {"op": "transform", "object": "belt", "scale": [1.14, 1.2, 0.82]},
+  {"op": "add", "name": "boot", "shape": "tube", "segments": 10, "points": [[0.112, 0.27, -0.01], [0.112, 0.25, -0.01], [0.112, 0.14, -0.012], [0.113, 0.075, 0.0], [0.115, 0.05, 0.07], [0.117, 0.047, 0.15], [0.118, 0.044, 0.178], [0.118, 0.04, 0.188]], "radii": [0.074, 0.082, 0.068, 0.07, 0.056, 0.047, 0.03, 0.01]},
+  {"op": "mirror", "object": "boot", "axis": "x"},
+  {"op": "add", "name": "hat", "shape": "lathe", "segments": 16, "points": [[0, 1.86], [0.07, 1.865], [0.105, 1.84], [0.125, 1.75], [0.23, 1.735], [0.235, 1.725], [0.12, 1.722], [0, 1.722]]},
+  {"op": "join", "object": ["belt", "boot", "hat"], "name": "leather_parts"},
+  {"op": "assign", "object": "leather_parts", "material": "leather"},
+
+  {"op": "add", "name": "head", "shape": "icosphere", "detail": 2, "radius": 0.115, "at": [0, 1.66, 0.01]},
+  {"op": "transform", "object": "head", "scale": [0.92, 1.15, 1]},
+  {"op": "add", "name": "neck", "shape": "cylinder", "radius": 0.05, "height": 0.16, "segments": 10, "at": [0, 1.52, 0]},
+  {"op": "add", "name": "nose", "shape": "icosphere", "detail": 1, "radius": 0.02, "at": [0, 1.645, 0.128]},
+  {"op": "add", "name": "hand", "shape": "tube", "segments": 8, "points": [[0.6, 1.172, 0.01], [0.64, 1.15, 0.01], [0.69, 1.12, 0.015], [0.74, 1.09, 0.02], [0.775, 1.069, 0.025], [0.787, 1.062, 0.026]], "radii": [0.03, 0.036, 0.045, 0.036, 0.022, 0.008]},
+  {"op": "mirror", "object": "hand", "axis": "x"},
+  {"op": "join", "object": ["head", "neck", "nose", "hand"]},
+  {"op": "assign", "object": "head", "material": "skin"},
+  {"op": "add", "name": "eyes", "shape": "icosphere", "detail": 1, "radius": 0.014, "at": [0.04, 1.675, 0.112]},
+  {"op": "mirror", "object": "eyes", "axis": "x"},
+  {"op": "material", "name": "eye", "color": "#1d1713", "roughness": 0.25},
+  {"op": "assign", "object": "eyes", "material": "eye"},
+
+  {"op": "shade", "angle": 60},
+  {"op": "join", "object": ["body", "leather_parts", "head", "eyes"], "name": "explorer"},
+  {"op": "bake", "object": "explorer", "name": "explorer", "size": 1024, "dirt": 0.1, "reach": 0.1},
+
+  {"op": "skeleton", "joints": [
+    {"name": "hips", "at": [0, 0.95, 0]},
+    {"name": "spine", "parent": "hips", "at": [0, 1.08, 0]},
+    {"name": "chest", "parent": "spine", "at": [0, 1.24, 0]},
+    {"name": "neck", "parent": "chest", "at": [0, 1.48, 0]},
+    {"name": "head", "parent": "neck", "at": [0, 1.56, 0], "tail": [0, 1.85, 0]},
+    {"name": "arm_l", "parent": "chest", "at": [0.19, 1.4, 0], "mirror": true},
+    {"name": "elbow_l", "parent": "arm_l", "at": [0.42, 1.275, 0], "mirror": true},
+    {"name": "hand_l", "parent": "elbow_l", "at": [0.63, 1.155, 0.01], "tail": [0.78, 1.066, 0.025], "mirror": true},
+    {"name": "leg_l", "parent": "hips", "at": [0.095, 0.88, 0], "mirror": true},
+    {"name": "knee_l", "parent": "leg_l", "at": [0.108, 0.5, 0.008], "mirror": true},
+    {"name": "foot_l", "parent": "knee_l", "at": [0.112, 0.1, -0.01], "tail": [0.117, 0.045, 0.16], "mirror": true}
+  ]},
+  {"op": "attach", "object": "explorer"},
+  {"op": "attach", "object": "explorer", "select": {"min": [-1, 1.57, -1]}, "weights": "head"},
+
+  {"op": "render", "file": "explorer.png", "view": ["iso", "front"], "joints": true, "size": 768},
+  {"op": "render", "file": "explorer_pose.png", "view": ["iso", "right"], "size": 768,
+   "pose": {"arm_l": [0, 0, -55], "elbow_l": [0, -60, 0], "arm_r": [0, 30, 25], "elbow_r": [0, 70, 20], "leg_l": [-55, 0, 0], "knee_l": [70, 0, 0], "leg_r": [20, 0, 0], "knee_r": [25, 0, 0], "chest": [0, 15, 0], "head": [0, -15, 0]}},
+  {"op": "export", "file": "explorer.glb", "collision": "hull"}
+]

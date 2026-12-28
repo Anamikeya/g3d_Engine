@@ -11,6 +11,8 @@ g3d_scene g3d_scene_clone(const g3d_scene *scene)
     copy.materials = g3d_copy(scene->materials, (size_t)scene->material_count, sizeof *scene->materials);
     copy.images = g3d_copy(scene->images, (size_t)scene->image_count, sizeof *scene->images);
     copy.strips = g3d_copy(scene->strips, (size_t)scene->strip_count, sizeof *scene->strips);
+    copy.joints = g3d_copy(scene->joints, (size_t)scene->joint_count, sizeof *scene->joints);
+    copy.joint_capacity = scene->joint_count;
     copy.strip_capacity = scene->strip_count;
     copy.object_capacity = scene->object_count;
     copy.material_capacity = scene->material_count;
@@ -32,6 +34,7 @@ void g3d_scene_free(g3d_scene *scene)
     free(scene->materials);
     free(scene->images);
     free(scene->strips);
+    free(scene->joints);
     memset(scene, 0, sizeof *scene);
 }
 
@@ -59,6 +62,14 @@ int g3d_scene_find_image(const g3d_scene *scene, const char *name)
     return -1;
 }
 
+int g3d_scene_find_joint(const g3d_scene *scene, const char *name)
+{
+    for (int i = 0; i < scene->joint_count; i++)
+        if (!strcmp(scene->joints[i].name, name))
+            return i;
+    return -1;
+}
+
 int g3d_scene_find_strip(const g3d_scene *scene, int material, const char *name)
 {
     for (int i = 0; i < scene->strip_count; i++)
@@ -73,6 +84,8 @@ g3d_object *g3d_scene_add_object(g3d_scene *scene, const char *name, g3d_mesh me
     g3d_object *object = &scene->objects[scene->object_count++];
     snprintf(object->name, sizeof object->name, "%s", name);
     object->mesh = mesh;
+    object->root = -1;
+    object->softness = 0.5f;
     return object;
 }
 
@@ -95,6 +108,17 @@ int g3d_scene_add_strip(g3d_scene *scene, g3d_strip strip)
     G3D_RESERVE(scene->strips, scene->strip_capacity, scene->strip_count + 1);
     scene->strips[scene->strip_count] = strip;
     return scene->strip_count++;
+}
+
+int g3d_scene_add_joint(g3d_scene *scene, g3d_joint joint)
+{
+    if (scene->joint_count == G3D_MAX_JOINTS) {
+        g3d_fail("there can be at most %d joints", G3D_MAX_JOINTS);
+        return -1;
+    }
+    G3D_RESERVE(scene->joints, scene->joint_capacity, scene->joint_count + 1);
+    scene->joints[scene->joint_count] = joint;
+    return scene->joint_count++;
 }
 
 void g3d_scene_remove_object(g3d_scene *scene, int index)

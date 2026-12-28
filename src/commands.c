@@ -717,7 +717,12 @@ static bool run_duplicate(g3d_session *session, const cJSON *c, cJSON *result)
     for (int v = 0; v < mesh.vert_count; v++)
         mesh.verts[v] = g3d_add(mesh.verts[v], move);
     moved(&mesh);
-    put_object(result, g3d_scene_add_object(&session->scene, name, mesh));
+    int root = object->root;
+    float softness = object->softness;
+    object = g3d_scene_add_object(&session->scene, name, mesh);
+    object->root = root;
+    object->softness = softness;
+    put_object(result, object);
     return true;
 }
 
@@ -728,10 +733,17 @@ static bool run_join(g3d_session *session, const cJSON *c, cJSON *result)
     if (!find_objects(session, names, &use))
         return false;
     g3d_scene *scene = &session->scene;
-    int into = -1, count = 0;
+    int into = -1, count = 0, root = -1;
     for (int i = 0; i < scene->object_count; i++) {
         count += use[i];
         into = into < 0 && use[i] ? i : into;
+        if (use[i] && scene->objects[i].root >= 0) {
+            if (root >= 0 && root != scene->objects[i].root) {
+                free(use);
+                return g3d_fail("these objects are attached to different skeletons");
+            }
+            root = scene->objects[i].root;
+        }
     }
     if (count < 2) {
         free(use);
@@ -743,6 +755,7 @@ static bool run_join(g3d_session *session, const cJSON *c, cJSON *result)
             g3d_scene_remove_object(scene, i);
         }
     free(use);
+    scene->objects[into].root = root;
     moved(&scene->objects[into].mesh);
     const char *name = string(c, "name", scene->objects[into].name);
     int taken = g3d_scene_find_object(scene, name);
@@ -1180,12 +1193,12 @@ static bool run_scatter(g3d_session *session, const cJSON *c, cJSON *result)
         return false;
     }
     cards.uv_valid = true;
+    int root = on->root;
     /* A crown's shape only says where the leaves go. */
     if (!boolean(c, "keep", o.place != G3D_CROWN))
         g3d_scene_remove_object(scene, (int)(on - scene->objects));
     g3d_object *object = g3d_scene_add_object(scene, name, cards);
-    if (!object)
-        return false;
+    object->root = root;
     put_object(result, object);
     put_number(result, "empty_share", empty);
     return true;
@@ -1225,11 +1238,203 @@ static bool run_decal(g3d_session *session, const cJSON *c, cJSON *result)
     }
     mesh.uv_method = G3D_UV_IMPORTED;
     mesh.uv_valid = true;
+    int root = on->root;
     g3d_object *object = g3d_scene_add_object(scene, name, mesh);
-    if (!object)
-        return false;
+    object->root = root;
     put_object(result, object);
     return true;
+}
+
+/* ---- Skeletons ---- */
+
+static int need_joint(const g3d_scene *scene, const char *name)
+{
+    int joint = g3d_scene_find_joint(scene, name);
+    if (joint >= 0)
+        return joint;
+    char names[400] = "";
+    for (int i = 0; i < scene->joint_count && strlen(names) < 300; i++)
+        snprintf(names + strlen(names), sizeof names - strlen(names), "%s%s", i ? ", " : "", scene->joints[i].name);
+    g3d_fail("there is no joint '%s'; %s%s", name, *names ? "the joints are: " : "make it with 'skeleton'", names);
+    return -1;
+}
+
+/* The same name for the other side of the body, or false. */
+static bool twin_name(const char *name, char out[G3D_NAME_MAX])
+{
+    size_t length = strlen(name);
+    if (length < 3 || length >= G3D_NAME_MAX || name[length - 2] != '_' || (name[length - 1] != 'l' && name[length - 1] != 'r'))
+        return false;
+    memcpy(out, name, length + 1);
+    out[length - 1] = name[length - 1] == 'l' ? 'r' : 'l';
+    return true;
+}
+
+static bool put_joint(g3d_scene *scene, const char *name, const char *parent, g3d_vec3 at, const g3d_vec3 *tail, bool bone)
+{
+    g3d_joint joint = { .parent = -1, .at = at, .has_tail = tail != NULL, .bone = bone };
+    if (tail)
+        joint.tail = *tail;
+    snprintf(joint.name, sizeof joint.name, "%s", name);
+    int known = g3d_scene_find_joint(scene, name);
+    if (parent) {
+        joint.parent = need_joint(scene, parent);
+        if (joint.parent < 0)
+            return g3d_fail("joint '%s' has the parent '%s', which does not exist; list parents first", name, parent);
+    }
+    if (known >= 0) { /* moving it */
+        if (parent && joint.parent != scene->joints[known].parent)
+            return g3d_fail("joint '%s' already has another parent, which cannot be changed", name);
+        joint.parent = scene->joints[known].parent;
+        scene->joints[known] = joint;
+        return true;
+    }
+    return check_new_name(name, -1) && g3d_scene_add_joint(scene, joint) >= 0;
+}
+
+static bool run_skeleton(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_scene *scene = &session->scene;
+    const cJSON *joints = get(c, "joints"), *item;
+    if (!cJSON_IsArray(joints) || !cJSON_GetArraySize(joints))
+        return g3d_fail("'joints' must be a list of joints");
+    int index = 0;
+    cJSON_ArrayForEach(item, joints)
+    {
+        char where[40], twin[G3D_NAME_MAX], twin_parent[G3D_NAME_MAX];
+        snprintf(where, sizeof where, "joint %d: ", index++);
+        if (!cJSON_IsObject(item))
+            return g3d_fail("%severy joint must be an object", where);
+        if (!check_parameters("joint", item, where))
+            return false;
+        const char *name = string(item, "name", ""), *parent = string(item, "parent", NULL);
+        g3d_vec3 at = vector(item, "at", g3d_v3(0, 0, 0)), tail = vector(item, "tail", at);
+        bool bone = boolean(item, "bone", true), has_tail = get(item, "tail") != NULL;
+        if (!put_joint(scene, name, parent, at, has_tail ? &tail : NULL, bone))
+            return false;
+        if (!boolean(item, "mirror", false))
+            continue;
+        if (!twin_name(name, twin))
+            return g3d_fail("%s'mirror' needs a name that ends in _l or _r", where);
+        at.x = -at.x;
+        tail.x = -tail.x;
+        if (parent && twin_name(parent, twin_parent) && g3d_scene_find_joint(scene, twin_parent) >= 0)
+            parent = twin_parent;
+        if (!put_joint(scene, twin, parent, at, has_tail ? &tail : NULL, bone))
+            return false;
+    }
+    cJSON_AddNumberToObject(result, "joints", scene->joint_count);
+    return true;
+}
+
+/* Reads "head" or {"neck": 0.3, "head": 0.7}. */
+static bool read_shares(const g3d_scene *scene, const cJSON *weights, int root, g3d_skin *out)
+{
+    cJSON *single = NULL;
+    if (cJSON_IsString(weights)) {
+        single = cJSON_CreateObject();
+        cJSON_AddNumberToObject(single, weights->valuestring, 1);
+        weights = single;
+    }
+    const cJSON *item, *used[4] = { NULL, NULL, NULL, NULL };
+    int count = 0;
+    double total = 0;
+    bool ok = cJSON_IsObject(weights) || g3d_fail("'weights' must be a joint, or an object like {\"neck\": 0.3, \"head\": 0.7}");
+    cJSON_ArrayForEach(item, weights)
+    {
+        int joint = ok ? need_joint(scene, item->string) : -1;
+        ok = ok && joint >= 0;
+        ok = ok && (g3d_joint_is_under(scene, joint, root) || g3d_fail("joint '%s' belongs to another skeleton", item->string));
+        ok = ok && ((cJSON_IsNumber(item) && item->valuedouble > 0 && item->valuedouble <= 1000) ||
+                    g3d_fail("the weight of '%s' must be a number above 0", item->string));
+        ok = ok && (count < 4 || g3d_fail("'weights' can name at most 4 joints"));
+        if (!ok)
+            break;
+        int place = count++;
+        for (; place && used[place - 1]->valuedouble < item->valuedouble; place--)
+            used[place] = used[place - 1];
+        used[place] = item;
+        total += item->valuedouble;
+    }
+    ok = ok && (count || g3d_fail("'weights' names no joint"));
+    int left = 255;
+    for (int k = 3; k >= 0 && ok; k--) {
+        int share = k >= count ? 0 : k ? (int)(255 * used[k]->valuedouble / total + 0.25) : left;
+        out->weight[k] = (uint8_t)share;
+        out->joint[k] = share ? (uint8_t)g3d_scene_find_joint(scene, used[k]->string) : 0;
+        left -= share;
+    }
+    cJSON_Delete(single);
+    return ok;
+}
+
+static bool run_attach(g3d_session *session, const cJSON *c, cJSON *result)
+{
+    g3d_scene *scene = &session->scene;
+    int root = -1, roots = 0;
+    if (!scene->joint_count)
+        return g3d_fail("there are no joints yet; make them with 'skeleton'");
+    for (int j = 0; j < scene->joint_count; j++)
+        if (scene->joints[j].parent < 0) {
+            root = j;
+            roots++;
+        }
+    if (get(c, "root")) {
+        root = need_joint(scene, string(c, "root", ""));
+        if (root < 0)
+            return false;
+        if (scene->joints[root].parent >= 0)
+            return g3d_fail("'%s' is not the first joint of a skeleton; it has a parent", scene->joints[root].name);
+    } else if (roots > 1) {
+        return g3d_fail("there are %d skeletons; name the first joint of one in 'root'", roots);
+    }
+    const cJSON *weights = get(c, "weights");
+    g3d_skin shares = { { 0 }, { 0 } };
+    if (weights && !read_shares(scene, weights, root, &shares))
+        return false;
+    bool *use;
+    if (!find_objects(session, get(c, "object"), &use))
+        return false;
+    int *moves = g3d_alloc((size_t)scene->joint_count, sizeof *moves);
+    bool ok = true;
+    for (int i = 0; i < scene->object_count && ok; i++) {
+        if (!use[i])
+            continue;
+        g3d_object *object = &scene->objects[i];
+        g3d_mesh *mesh = &object->mesh;
+        /* Weights from another skeleton mean nothing here. */
+        if (object->root != root && mesh->skin)
+            memset(mesh->skin, 0, (size_t)mesh->vert_count * sizeof *mesh->skin);
+        object->root = root;
+        object->softness = number(c, "softness", object->softness);
+        if (weights || get(c, "select")) {
+            bool *last = g3d_alloc((size_t)mesh->face_count, sizeof *last);
+            for (int f = 0; f < mesh->face_count; f++)
+                last[f] = mesh->faces[f].selected;
+            ok = select_faces(scene, object, c) > 0;
+            g3d_mesh_need_skin(mesh);
+            for (int f = 0; f < mesh->face_count; f++) {
+                for (int k = 0; ok && mesh->faces[f].selected && k < mesh->faces[f].count; k++)
+                    mesh->skin[mesh->corners[mesh->faces[f].first + k].vertex] = shares;
+                mesh->faces[f].selected = last[f];
+            }
+            free(last);
+        }
+        g3d_skin *skin = g3d_skin_object(scene, object);
+        for (int v = 0; v < mesh->vert_count; v++)
+            moves[skin[v].joint[0]]++;
+        free(skin);
+    }
+    free(use);
+    if (ok) {
+        /* How many vertices follow each joint most, which shows mistakes early. */
+        cJSON *list = cJSON_AddObjectToObject(result, "vertices");
+        for (int j = 0; j < scene->joint_count; j++)
+            if (moves[j])
+                cJSON_AddNumberToObject(list, scene->joints[j].name, moves[j]);
+    }
+    free(moves);
+    return ok;
 }
 
 /* ---- Baking ---- */
@@ -1364,6 +1569,8 @@ static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
             else
                 seen[mesh->faces[f].material] = true;
         }
+        if (scene->objects[i].root >= 0)
+            cJSON_AddStringToObject(entry, "skeleton", scene->joints[scene->objects[i].root].name);
         cJSON *materials = cJSON_AddArrayToObject(entry, "materials");
         for (int m = 0; m < scene->material_count; m++)
             if (seen[m])
@@ -1399,6 +1606,18 @@ static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
     if (most > 2.5 * least)
         put_warning(result, "textures are %.1f times sharper on some objects than on others; see 'pixels_per_metre', and "
                             "render with mode density", most / least);
+    if (scene->joint_count) {
+        cJSON *joints = cJSON_AddArrayToObject(result, "joints");
+        for (int j = 0; j < scene->joint_count; j++) {
+            const g3d_joint *joint = &scene->joints[j];
+            cJSON *entry = cJSON_CreateObject();
+            cJSON_AddStringToObject(entry, "name", joint->name);
+            if (joint->parent >= 0)
+                cJSON_AddStringToObject(entry, "parent", scene->joints[joint->parent].name);
+            put_vector(entry, "at", joint->at);
+            cJSON_AddItemToArray(joints, entry);
+        }
+    }
     cJSON_AddNumberToObject(result, "triangles", triangles);
     cJSON *names = cJSON_AddArrayToObject(result, "materials");
     for (int m = 0; m < scene->material_count; m++)
@@ -1525,6 +1744,40 @@ static void put_empty(const g3d_scene *scene, const g3d_model *model, cJSON *res
     }
 }
 
+/* The skeleton that moves the chosen objects, or -1. */
+static bool find_skeleton(const g3d_scene *scene, const bool *use, int *root)
+{
+    *root = -1;
+    for (int o = 0; o < scene->object_count; o++) {
+        int own = scene->objects[o].root;
+        if (!use[o] || own < 0)
+            continue;
+        if (*root >= 0 && *root != own)
+            return g3d_fail("the objects follow two skeletons, '%s' and '%s'; handle them one at a time",
+                            scene->joints[*root].name, scene->joints[own].name);
+        *root = own;
+    }
+    return true;
+}
+
+static bool read_pose(const g3d_scene *scene, const cJSON *pose, g3d_vec3 *degrees)
+{
+    const cJSON *item;
+    if (pose && !cJSON_IsObject(pose))
+        return g3d_fail("'pose' must be an object like {\"knee_l\": [40, 0, 0]}");
+    cJSON_ArrayForEach(item, pose)
+    {
+        int joint = need_joint(scene, item->string);
+        float angles[3];
+        if (joint < 0)
+            return false;
+        if (!numbers(item, angles, 3))
+            return g3d_fail("the pose of '%s' must be [x, y, z] in degrees", item->string);
+        degrees[joint] = g3d_v3(angles[0], angles[1], angles[2]);
+    }
+    return true;
+}
+
 #define VIEWS "iso|iso_back|front|back|left|right|top|bottom"
 
 static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
@@ -1579,6 +1832,21 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
     g3d_mesh *collisions = NULL;
     bool ok = model.part_count || g3d_fail("there is nothing to draw");
     g3d_scene shown = g3d_scene_clone(&session->scene);
+    g3d_mesh bones = g3d_mesh_new();
+    g3d_vec3 *degrees = g3d_alloc((size_t)shown.joint_count, sizeof *degrees);
+    g3d_matrix *joints = g3d_alloc((size_t)shown.joint_count, sizeof *joints);
+    int root = -1;
+    ok = ok && find_skeleton(&shown, use, &root) && read_pose(&shown, get(c, "pose"), degrees);
+    ok = ok && (root >= 0 || !(get(c, "pose") || boolean(c, "joints", false)) ||
+                g3d_fail("no skeleton moves these objects yet; use 'skeleton' and then 'attach'"));
+    if (ok && root >= 0) {
+        g3d_pose_matrices(&shown, degrees, joints);
+        g3d_model_pose(&model, joints);
+        if (boolean(c, "joints", false))
+            g3d_skeleton_outline(&shown, root, joints, &bones);
+    }
+    free(joints);
+    free(degrees);
     if (ok && boolean(c, "impostor", false)) {
         g3d_model far = make_far(&shown, &model, "preview", 512);
         g3d_model_free(&model);
@@ -1588,8 +1856,9 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
                                result);
     if (ok) {
         g3d_view view = { .size = size, .zoom = number(c, "zoom", 1) };
-        view.mode = (g3d_render_mode)choice("shaded|wireframe|uv|normals|density", string(c, "mode", "shaded"));
+        view.mode = (g3d_render_mode)choice("shaded|wireframe|uv|normals|density|weights", string(c, "mode", "shaded"));
         view.overlay = collision_count ? &collisions[0] : NULL;
+        view.bones = bones.face_count ? &bones : NULL;
         int stride = size * columns * 3;
         uint8_t *image = g3d_alloc((size_t)stride * (size_t)(size * rows), 1);
         for (int i = 0; i < count; i++) {
@@ -1615,6 +1884,7 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
     free(collisions);
     g3d_model_free(&model);
     g3d_scene_free(&shown);
+    g3d_mesh_free(&bones);
     free(use);
     free(path);
     return ok;
@@ -1622,7 +1892,7 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
 
 /* ---- Files ---- */
 
-static void move_pivot(g3d_model *models, int count, g3d_mesh *collisions, int collision_count, int pivot)
+static void move_pivot(g3d_scene *scene, g3d_model *models, int count, g3d_mesh *collisions, int collision_count, int pivot)
 {
     g3d_bounds b = g3d_model_bounds(&models[0]);
     g3d_vec3 origin = g3d_mul(g3d_add(b.min, b.max), 0.5f);
@@ -1637,6 +1907,8 @@ static void move_pivot(g3d_model *models, int count, g3d_mesh *collisions, int c
     for (int i = 0; i < collision_count; i++)
         for (int v = 0; v < collisions[i].vert_count; v++)
             collisions[i].verts[v] = g3d_sub(collisions[i].verts[v], origin);
+    for (int j = 0; j < scene->joint_count; j++)
+        scene->joints[j].at = g3d_sub(scene->joints[j].at, origin);
 }
 
 static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
@@ -1671,12 +1943,17 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
     if (strrchr(name, '.'))
         *strrchr(name, '.') = 0;
 
+    enum { ONE_FILE, GODOT, SEPARATE };
+    int layout = choice("one_file|godot|separate", string(c, "layout", "one_file"));
+    bool versions = layout != GODOT;
+    if (!versions && (get(c, "lods") || boolean(c, "impostor", false)))
+        put_warning(result, "layout godot has only the nearest version; use layout separate to get the others");
     g3d_model models[G3D_MAX_LODS + 2];
     int model_count = 1, collision_count = 0;
     models[0] = make_model(scene, use, integer(c, "max_triangles", 5000), result);
     cJSON *warnings = cJSON_CreateArray();
     bool ok = models[0].part_count || g3d_fail("there is nothing to export");
-    for (int level = 1; ok && level <= integer(c, "lods", 2); level++) {
+    for (int level = 1; ok && versions && level <= integer(c, "lods", 2); level++) {
         g3d_model lod = make_lod(scene, use, &models[0], level);
         int before = g3d_model_triangles(&models[model_count - 1]), after = g3d_model_triangles(&lod);
         if (!after || after > before * 0.85f) {
@@ -1686,7 +1963,7 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
         }
         models[model_count++] = lod;
     }
-    bool impostor = ok && boolean(c, "impostor", false);
+    bool impostor = ok && versions && boolean(c, "impostor", false);
     if (impostor) {
         models[model_count] = make_far(scene, &models[0], string(c, "name", name), far_size);
         model_count++;
@@ -1696,12 +1973,28 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
                                !get(c, "collision"), &collisions, &collision_count, result);
     int pivot = choice("keep|base|center", string(c, "pivot", "keep"));
     if (ok && pivot)
-        move_pivot(models, model_count, collisions, collision_count, pivot);
+        move_pivot(scene, models, model_count, collisions, collision_count, pivot);
+
+    int root = -1;
+    ok = ok && find_skeleton(scene, use, &root);
+    if (ok && root >= 0) {
+        int joints = 0;
+        for (int j = 0; j < scene->joint_count; j++)
+            joints += g3d_joint_is_under(scene, j, root);
+        cJSON_AddNumberToObject(result, "joints", joints);
+        if (joints > 64)
+            put_warning(result, "%d joints are slow on phones; stay below 64", joints);
+        for (int o = 0; o < scene->object_count; o++)
+            if (use[o] && scene->objects[o].root < 0)
+                put_warning(result, "'%s' is not attached to the skeleton, so it only follows '%s'", scene->objects[o].name,
+                            scene->joints[root].name);
+    }
 
     if (ok) {
         g3d_export options = { .path = path, .name = string(c, "name", name), .textures = textures,
                                .max_texture = integer(c, "max_texture", 1024), .models = models,
-                               .model_count = model_count, .collisions = collisions, .collision_count = collision_count };
+                               .model_count = model_count, .collisions = collisions, .collision_count = collision_count,
+                               .root = root, .godot = layout == GODOT };
         cJSON_AddStringToObject(result, "file", file);
         cJSON *lods = cJSON_AddArrayToObject(result, "lods");
         for (int i = 0; i < model_count; i++) {
@@ -1726,7 +2019,39 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
                 put_warning(result, "a part has more than 65,535 vertices, which some phones draw slowly");
         }
         put_empty(scene, &models[0], result);
+        if (layout != ONE_FILE)
+            options.model_count = 1;
+        if (layout == SEPARATE)
+            options.collision_count = 0;
         ok = g3d_gltf_write(scene, &options, result, warnings);
+        cJSON *others = layout == SEPARATE ? cJSON_AddArrayToObject(result, "other_files") : NULL;
+        for (int i = 1; others && ok && i <= model_count; i++) {
+            /* The versions, and then the collision. */
+            bool last = i == model_count;
+            if (last && !collision_count)
+                break;
+            char ending[24], part[G3D_NAME_MAX + 24], *other = g3d_alloc(strlen(path) + 24, 1);
+            snprintf(ending, sizeof ending, last ? "_collision" : "_LOD%d", i);
+            snprintf(part, sizeof part, "%.60s%s", options.name, last ? "" : ending);
+            sprintf(other, "%.*s%s.glb", (int)strlen(path) - 4, path, ending);
+            g3d_export extra = options;
+            extra.path = other;
+            extra.name = part;
+            extra.models = &models[i % model_count];
+            extra.model_count = !last;
+            extra.collision_count = last ? collision_count : 0;
+            cJSON *entry = cJSON_CreateObject();
+            char *shown = g3d_alloc(length + 24, 1);
+            sprintf(shown, "%.*s%s.glb", (int)length - 4, file, ending);
+            cJSON_AddStringToObject(entry, "file", shown);
+            free(shown);
+            cJSON *report = cJSON_CreateObject();
+            ok = g3d_gltf_write(scene, &extra, report, warnings);
+            cJSON_AddItemToObject(entry, "file_bytes", cJSON_DetachItemFromObject(report, "file_bytes"));
+            cJSON_AddItemToArray(others, entry);
+            cJSON_Delete(report);
+            free(other);
+        }
         cJSON *item;
         cJSON_ArrayForEach(item, warnings) put_warning(result, "%s", item->valuestring);
     }
@@ -1926,6 +2251,20 @@ P trim_sheet_parameters[] = {
     { "strips", ANY, true, 0, 0, NULL, "List of 2 to 16 objects, top to bottom. Each has name, height (share of the sheet) and the parameters of 'surface' except size." },
     { "size", INTEGER, false, 64, 2048, NULL, "Pixels; a power of two. Default 1024." },
     { "covers", NUMBER, false, 0.01, 100, NULL, "Metres of surface the whole sheet stands for at its finest. Faces lower than their strip show part of it. Default 1." }, END };
+P joint_parameters[] = {
+    { "name", STRING, true, 0, 0, NULL, "" },
+    { "parent", STRING, false, 0, 0, NULL, "" },
+    { "at", VECTOR, true, 0, 0, NULL, "" },
+    { "tail", VECTOR, false, 0, 0, NULL, "" },
+    { "mirror", BOOLEAN, false, 0, 0, NULL, "" },
+    { "bone", BOOLEAN, false, 0, 0, NULL, "" }, END };
+P skeleton_parameters[] = {
+    { "joints", ANY, true, 0, 0, NULL, "List of objects, parents first. Each has name, at ([x, y, z] in the rest pose, inside the shape) and parent (a joint's name; leave it out only for the first). Optional: tail ([x, y, z], where the last bone of a chain ends, such as the fingertips), mirror (true also makes the other side: name it with _l or _r at the end), bone (false moves no surface by itself, for a root on the ground). A name that exists moves that joint." }, END };
+P attach_parameters[] = { OBJECTS,
+    { "root", STRING, false, 0, 0, NULL, "First joint of the skeleton. Needed only when there are several." },
+    { "softness", NUMBER, false, 0.05, 1, NULL, "How wide it bends around joints. Default 0.5; 0.1 suits robots and armour." },
+    { "weights", ANY, false, 0, 0, NULL, "Set by hand: a joint, for parts that do not bend such as a helmet, or up to 4 like {\"neck\": 0.3, \"head\": 0.7}. Default: worked out from the distance to the bones." },
+    { "select", ANY, false, 0, 0, NULL, SELECT_HELP " Only these faces get 'weights', or go back to automatic without it. Default: all." }, END };
 P strip_parameters[] = {
     { "name", STRING, true, 0, 0, NULL, "" },
     { "height", NUMBER, false, 0.01, 100, NULL, "" }, SURFACE_PARAMETERS, END };
@@ -2002,9 +2341,11 @@ P render_parameters[] = {
     { "elevation", NUMBER, false, -90, 90, NULL, "Own camera height angle." },
     { "zoom", NUMBER, false, 0.1, 20, NULL, "Default 1 fits everything." },
     { "size", INTEGER, false, 64, 2048, NULL, "Pixels per view. Default 512." },
-    { "mode", CHOICE, false, 0, 0, "shaded|wireframe|uv|normals|density", "wireframe shows polygon edges, with selected faces in orange. uv shows a checker: squares should look square and even. density colours texture pixels per metre: blue below 256, green near 512, red above 1024." },
+    { "mode", CHOICE, false, 0, 0, "shaded|wireframe|uv|normals|density|weights", "weights colors the surface by the joint that moves it. wireframe shows polygon edges, with selected faces in orange. uv shows a checker: squares should look square and even. density colours texture pixels per metre: blue below 256, green near 512, red above 1024." },
     OBJECTS,
     { "lod", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Draw this distance version. Default 0, the nearest." },
+    { "pose", ANY, false, 0, 0, NULL, "Bend it to test a skeleton: {\"elbow_l\": [0, 0, 60], ...}, in degrees around X, then Y, then Z. Children follow." },
+    { "joints", BOOLEAN, false, 0, 0, NULL, "Draw the skeleton in orange on top." },
     { "impostor", BOOLEAN, false, 0, 0, NULL, "Draw the flat pictures that stand in for the model far away." },
     { "collision", BOOLEAN, false, 0, 0, NULL, "Outline the collision hull in green." }, END };
 P export_parameters[] = {
@@ -2012,6 +2353,7 @@ P export_parameters[] = {
     { "name", STRING, false, 0, 0, NULL, "Name inside the file. Default: the file name." },
     { "textures", STRING, false, 0, 0, NULL, "Folder beside the file for textures shared between assets. Default: inside the file." },
     { "lods", INTEGER, false, 0, G3D_MAX_LODS, NULL, "Distance versions, each with half the triangles. Default 2." },
+    { "layout", CHOICE, false, 0, 0, "one_file|godot|separate", "one_file holds everything, with only the nearest version in its main scene. godot is for Godot 4: the collision becomes a physics body, and Godot makes its own distance versions, so none are written. separate writes them as extra files ending in _LOD1.glb and _collision.glb, for any other engine. Default one_file." },
     { "impostor", BOOLEAN, false, 0, 0, NULL, "Add a last version of 8 triangles: two crossed pictures of the asset. For trees and buildings that are seen from afar. Default false." },
     { "impostor_size", INTEGER, false, 64, 2048, NULL, "Pixels of its image, which holds 4 sides; a power of two. Default 512." },
     { "collision", CHOICE, false, 0, 0, "none|hull|box|per_object", "Default hull. per_object suits shapes with gaps, like a table." },
@@ -2045,6 +2387,8 @@ static const command commands[] = {
     { "cutout", run_cutout, CHANGES_SCENE, "Make a see-through material: plants, cracks, stains and markings.", cutout_parameters },
     { "scatter", run_scatter, CHANGES_SCENE, "Spread leaves or grass over a shape, as flat cards lit as one soft mass.", scatter_parameters },
     { "decal", run_decal, CHANGES_SCENE, "Lay a sign, stain or crack over a surface, following its shape.", decal_parameters },
+    { "skeleton", run_skeleton, CHANGES_SCENE, "Make joints, so that a game can move the asset.", skeleton_parameters },
+    { "attach", run_attach, CHANGES_SCENE, "Let a skeleton move objects. Do this after shaping. Check it with render, using pose and mode weights.", attach_parameters },
     { "boolean", run_boolean, CHANGES_SCENE, "Cut windows and holes, or fuse shapes. Let cutters stick out of the surface. The new faces are selected, for 'assign' or 'bevel' with 'last'.", boolean_parameters },
     { "shadow", run_shadow, CHANGES_SCENE, "Soft shadows in corners, stored in the vertices of every object. Costs no texture, so it suits trim sheets.", shadow_parameters },
     { "bake", run_bake, CHANGES_SCENE, "Turn detail, shadows, wear and dirt into one set of textures. Do this last: later edits that add faces break it.", bake_parameters },
@@ -2099,14 +2443,16 @@ static bool check_value(const parameter *p, const cJSON *value, const char *wher
 
 static bool check_parameters(const char *op, const cJSON *c, const char *where)
 {
-    const parameter *list = !strcmp(op, "strip") ? strip_parameters : find_command(op)->parameters;
+    /* Items in the lists that some commands take are checked like commands. */
+    const parameter *list = !strcmp(op, "strip") ? strip_parameters : !strcmp(op, "joint") ? joint_parameters
+                                                                                      : find_command(op)->parameters;
     const cJSON *item;
     cJSON_ArrayForEach(item, c)
     {
         const parameter *p = list;
         while (p->name && strcmp(p->name, item->string))
             p++;
-        if (!strcmp(item->string, "op") && list != strip_parameters)
+        if (!strcmp(item->string, "op") && list != strip_parameters && list != joint_parameters)
             continue;
         if (!p->name) {
             char names[300] = "";

@@ -38,11 +38,16 @@ typedef enum {
     G3D_UV_IMPORTED  /* came with the model */
 } g3d_uv_method;
 
+/* Up to four joints that move a vertex, strongest first. The weights add up to
+   255, or are all 0 for a vertex that follows the joints near it. */
+typedef struct { uint8_t joint[4], weight[4]; } g3d_skin;
+
 typedef struct {
     g3d_vec3 *verts;
+    g3d_skin *skin; /* per vertex, or NULL if none was set */
     g3d_corner *corners;
     g3d_face *faces;
-    int vert_count, vert_capacity;
+    int vert_count, vert_capacity, skin_capacity;
     int corner_count, corner_capacity;
     int face_count, face_capacity;
     float smooth_angle; /* edges sharper than this many degrees look hard */
@@ -71,6 +76,8 @@ typedef struct {
 g3d_mesh g3d_mesh_new(void);
 void g3d_mesh_free(g3d_mesh *mesh);
 g3d_mesh g3d_mesh_clone(const g3d_mesh *mesh);
+/* Gives every vertex room for weights of its own. */
+void g3d_mesh_need_skin(g3d_mesh *mesh);
 int g3d_mesh_vertex(g3d_mesh *mesh, g3d_vec3 position);
 /* Copies the material and strip from `like`, which may be NULL. Repeated
    neighbouring vertices are dropped; returns -1 if under 3 remain. */

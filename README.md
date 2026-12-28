@@ -26,6 +26,11 @@ Leaves are flat pictures cut close to their outline and lit as one soft mass. Fr
 away the whole tree becomes 8 triangles ([examples/tree.json](examples/tree.json)). The soot, crack and
 ivy are laid over a plain wall ([examples/old_wall.json](examples/old_wall.json)).
 
+![A character with its skeleton, and in a running pose](docs/images/explorer.png)
+
+A character with 17 joints. The skeleton is given as a list of points, and the engine works
+out which joints move each part ([examples/explorer.json](examples/explorer.json)).
+
 ## What works now
 
 - **Modelling:** boxes, round shapes, lathe, tube, outlines with depth and custom
@@ -40,10 +45,11 @@ ivy are laid over a plain wall ([examples/old_wall.json](examples/old_wall.json)
 - **Decals:** cracks, stains, stripes, arrows or your own images, laid over a surface.
 - **UVs:** worked out automatically, and again after every edit.
 - **Preview images:** from any side, with wireframe, UV, normal and texture sharpness views.
+- **Skeletons:** joints, automatic weights, parts that stay stiff, and test poses.
 - **Export:** GLB with LODs, a flat picture for far away, a collision shape, and a report against mobile limits.
-- **Import:** GLB and glTF models, without their skeleton and animation.
+- **Import:** GLB and glTF models with their skeleton, without animation.
 
-Not there yet: skeletons, animation and texture compression. [docs/PROMPTS.md](docs/PROMPTS.md)
+Not there yet: animation and texture compression. [docs/PROMPTS.md](docs/PROMPTS.md)
 has the plan and a prompt for each.
 
 ## Build
@@ -95,6 +101,10 @@ sheet, written once to `out/kit/textures`.
 
 - The default scene holds the nearest version. The `all_parts` scene also has the
   LODs (`_LOD1`, `_LOD2`) and the collision shape (`_collision`).
+- For Godot 4, export with `"layout": "godot"`: the collision becomes a physics body.
+  Godot makes its own LODs.
+- For engines that cannot pick parts out of a file, `"layout": "separate"` writes each LOD
+  and the collision as its own file.
 - LODs are linked with the `MSFT_lod` extension. Engines that do not know it show
   only the nearest version, so connect the LODs by name there.
 - Phones cannot use PNG directly. Let your game engine compress the textures to

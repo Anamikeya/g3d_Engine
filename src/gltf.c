@@ -95,16 +95,19 @@ static int add_indices(writer *w, const unsigned *indices, int count, int vertex
     return last_accessor(w);
 }
 
-static cJSON *part_primitive(writer *w, const g3d_part *part, const int *material_map)
+/* `skin` gives the number in the file for each joint, or is NULL. Vertices that
+   no joint moves then follow the first one. */
+static cJSON *part_primitive(writer *w, const g3d_part *part, const int *material_map, const int *skin)
 {
     cJSON *primitive = cJSON_CreateObject(), *attributes = cJSON_AddObjectToObject(primitive, "attributes");
     /* Only what this part uses: tangents need a normal map, colours a shadow. */
-    bool tangents = false, shaded = false;
+    bool tangents = false, shaded = false, skinned = skin != NULL;
     for (int i = 0; i < part->vertex_count; i++) {
         tangents = tangents || part->vertices[i].tangent[3] != 0;
         shaded = shaded || part->vertices[i].shade < 1;
     }
-    size_t tangent_at = 32, color_at = tangents ? 48 : 32, stride = color_at + (shaded ? 4 : 0);
+    size_t tangent_at = 32, color_at = tangents ? 48 : 32, skin_at = color_at + (shaded ? 4 : 0);
+    size_t stride = skin_at + (skinned ? 8 : 0);
     uint8_t *packed = g3d_alloc((size_t)part->vertex_count, stride);
     for (int i = 0; i < part->vertex_count; i++) {
         const g3d_vertex *v = &part->vertices[i];
@@ -122,6 +125,10 @@ static cJSON *part_primitive(writer *w, const g3d_part *part, const int *materia
             uint8_t shade = (uint8_t)(255 * g3d_clamp(v->shade, 0, 1) + 0.5f);
             const uint8_t color[4] = { shade, shade, shade, 255 };
             memcpy(out + color_at, color, sizeof color);
+        }
+        for (int k = 0; k < 4 && skinned; k++) {
+            out[skin_at + (size_t)k] = v->skin.weight[k] ? (uint8_t)skin[v->skin.joint[k]] : 0;
+            out[skin_at + 4 + (size_t)k] = k || v->skin.weight[0] ? v->skin.weight[k] : 255;
         }
     }
     int view = add_view(w, packed, (size_t)part->vertex_count * stride, (int)stride, 34962);
@@ -142,6 +149,12 @@ static cJSON *part_primitive(writer *w, const g3d_part *part, const int *materia
     if (shaded) {
         cJSON_AddBoolToObject(add_accessor(w, view, color_at, 5121, part->vertex_count, "VEC4"), "normalized", true);
         cJSON_AddNumberToObject(attributes, "COLOR_0", last_accessor(w));
+    }
+    if (skinned) {
+        add_accessor(w, view, skin_at, 5121, part->vertex_count, "VEC4");
+        cJSON_AddNumberToObject(attributes, "JOINTS_0", last_accessor(w));
+        cJSON_AddBoolToObject(add_accessor(w, view, skin_at + 4, 5121, part->vertex_count, "VEC4"), "normalized", true);
+        cJSON_AddNumberToObject(attributes, "WEIGHTS_0", last_accessor(w));
     }
     cJSON_AddNumberToObject(primitive, "indices", add_indices(w, part->indices, part->index_count, part->vertex_count));
     if (part->material >= 0)
@@ -294,6 +307,54 @@ static int add_node(cJSON *nodes, cJSON *meshes, const char *name, cJSON *primit
     return cJSON_GetArraySize(nodes) - 1;
 }
 
+static bool moved_by_joints(const g3d_model *model)
+{
+    for (int p = 0; p < model->part_count; p++)
+        for (int v = 0; v < model->parts[p].vertex_count; v++)
+            if (model->parts[p].vertices[v].skin.weight[0])
+                return true;
+    return false;
+}
+
+/* Adds the skeleton as nodes and returns its first node, or -1 without one.
+   `number` gets the place of each joint in the skin. */
+static int write_skeleton(writer *w, const g3d_scene *scene, int root, cJSON *nodes, int *number)
+{
+    if (root < 0)
+        return -1;
+    int first = cJSON_GetArraySize(nodes), count = 0;
+    cJSON *skins = cJSON_AddArrayToObject(w->root, "skins"), *skin = cJSON_CreateObject();
+    cJSON_AddItemToArray(skins, skin);
+    cJSON *joints = cJSON_AddArrayToObject(skin, "joints");
+    float (*inverse)[16] = g3d_alloc((size_t)scene->joint_count, sizeof *inverse);
+    for (int j = 0; j < scene->joint_count; j++) {
+        const g3d_joint *joint = &scene->joints[j];
+        if (!g3d_joint_is_under(scene, j, root))
+            continue;
+        g3d_vec3 at = joint->at;
+        const float bind[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -at.x, -at.y, -at.z, 1 };
+        memcpy(inverse[count], bind, sizeof bind);
+        if (j != root) {
+            at = g3d_sub(at, scene->joints[joint->parent].at);
+            cJSON *parent = cJSON_GetArrayItem(nodes, first + number[joint->parent]);
+            cJSON *children = cJSON_GetObjectItem(parent, "children");
+            children = children ? children : cJSON_AddArrayToObject(parent, "children");
+            cJSON_AddItemToArray(children, cJSON_CreateNumber(first + count));
+        }
+        cJSON *node = cJSON_CreateObject();
+        cJSON_AddStringToObject(node, "name", joint->name);
+        cJSON_AddItemToObject(node, "translation", float_array(&at.x, 3));
+        cJSON_AddItemToArray(nodes, node);
+        cJSON_AddItemToArray(joints, cJSON_CreateNumber(first + count));
+        number[j] = count++;
+    }
+    add_accessor(w, add_view(w, inverse, (size_t)count * sizeof *inverse, 0, 0), 0, 5126, count, "MAT4");
+    cJSON_AddNumberToObject(skin, "inverseBindMatrices", last_accessor(w));
+    cJSON_AddNumberToObject(skin, "skeleton", first);
+    free(inverse);
+    return first;
+}
+
 static cJSON *add_scene(cJSON *scenes, const char *name)
 {
     cJSON *scene = cJSON_CreateObject();
@@ -359,18 +420,29 @@ bool g3d_gltf_write(const g3d_scene *scene, const g3d_export *options, cJSON *re
         cJSON *meshes = cJSON_AddArrayToObject(w.root, "meshes"), *nodes = cJSON_AddArrayToObject(w.root, "nodes");
         cJSON_AddNumberToObject(w.root, "scene", 0);
         cJSON *scenes = cJSON_AddArrayToObject(w.root, "scenes");
-        cJSON_AddItemToArray(add_scene(scenes, options->name), cJSON_CreateNumber(0));
+        cJSON *main_scene = add_scene(scenes, options->name);
         bool extras = options->model_count > 1 || options->collision_count;
-        cJSON *all = extras ? add_scene(scenes, "all_parts") : NULL;
+        cJSON *all = !extras ? NULL : options->godot || !options->model_count ? main_scene : add_scene(scenes, "all_parts");
+        int root = -1, *number = g3d_alloc((size_t)scene->joint_count + 1, sizeof *number);
+        for (int i = 0; i < options->model_count; i++)
+            if (moved_by_joints(&options->models[i]))
+                root = options->root;
         cJSON *lods = cJSON_CreateArray();
         for (int i = 0; i < options->model_count; i++) {
             char name[G3D_NAME_MAX + 24];
             snprintf(name, sizeof name, i ? "%s_LOD%d" : "%s", options->name, i);
+            bool skinned = root >= 0 && moved_by_joints(&options->models[i]);
             cJSON *primitives = cJSON_CreateArray();
+            for (int j = 0, n = 0; j < scene->joint_count; j++)
+                number[j] = g3d_joint_is_under(scene, j, root) ? n++ : 0;
             for (int p = 0; p < options->models[i].part_count; p++)
-                cJSON_AddItemToArray(primitives, part_primitive(&w, &options->models[i].parts[p], material_map));
+                cJSON_AddItemToArray(primitives, part_primitive(&w, &options->models[i].parts[p], material_map, skinned ? number : NULL));
             int node = add_node(nodes, meshes, name, primitives);
-            if (all)
+            if (skinned)
+                cJSON_AddNumberToObject(cJSON_GetArrayItem(nodes, node), "skin", 0);
+            if (!i)
+                cJSON_AddItemToArray(main_scene, cJSON_CreateNumber(node));
+            if (all && (i || all != main_scene))
                 cJSON_AddItemToArray(all, cJSON_CreateNumber(node));
             if (i)
                 cJSON_AddItemToArray(lods, cJSON_CreateNumber(node));
@@ -389,12 +461,21 @@ bool g3d_gltf_write(const g3d_scene *scene, const g3d_export *options, cJSON *re
             cJSON_Delete(lods);
         }
         for (int i = 0; i < options->collision_count; i++) {
-            char name[G3D_NAME_MAX + 24];
-            snprintf(name, sizeof name, i ? "%s_collision_%d" : "%s_collision", options->name, i + 1);
+            char name[G3D_NAME_MAX + 48];
+            char suffix[16] = "";
+            if (i)
+                snprintf(suffix, sizeof suffix, "_%d", i + 1);
+            snprintf(name, sizeof name, "%s_collision%s%s", options->name, suffix, options->godot ? "-convcolonly" : "");
             cJSON *primitives = cJSON_CreateArray();
             cJSON_AddItemToArray(primitives, collision_primitive(&w, &options->collisions[i]));
             cJSON_AddItemToArray(all, cJSON_CreateNumber(add_node(nodes, meshes, name, primitives)));
         }
+        int skeleton = write_skeleton(&w, scene, root, nodes, number);
+        if (skeleton >= 0)
+            cJSON_AddItemToArray(main_scene, cJSON_CreateNumber(skeleton));
+        if (skeleton >= 0 && all && all != main_scene)
+            cJSON_AddItemToArray(all, cJSON_CreateNumber(skeleton));
+        free(number);
         cJSON *buffer = cJSON_CreateObject();
         cJSON_AddNumberToObject(buffer, "byteLength", w.size);
         cJSON_AddItemToArray(cJSON_AddArrayToObject(w.root, "buffers"), buffer);
@@ -561,15 +642,86 @@ static g3d_vec3 rest_position(const cgltf_skin *skin, const cgltf_accessor *join
     return total > 0 ? g3d_mul(sum, 1 / total) : p;
 }
 
-static bool read_node(g3d_scene *scene, const cgltf_data *data, const cgltf_node *node, const int *materials,
+/* Adds a joint after its parents. `joints` has the place of each node in the
+   scene's list plus one, 0 if it is not a joint, or -1 if it still has to be
+   added. */
+static bool read_joint(g3d_scene *scene, const cgltf_data *data, const cgltf_node *node, int *joints)
+{
+    int *place = &joints[node - data->nodes], above = -1;
+    if (*place >= 0)
+        return true;
+    for (const cgltf_node *up = node->parent; up && above < 0; up = up->parent) {
+        if (joints[up - data->nodes] && !read_joint(scene, data, up, joints))
+            return false;
+        above = joints[up - data->nodes] - 1;
+    }
+    float world[16];
+    cgltf_node_transform_world(node, world);
+    g3d_joint joint = { .parent = above, .at = { world[12], world[13], world[14] }, .bone = true };
+    if (!isfinite(g3d_dot(joint.at, joint.at)))
+        return g3d_fail("the model has joint positions that are not valid numbers");
+    unique_name(scene, g3d_scene_find_joint, node->name, "joint", joint.name);
+    *place = g3d_scene_add_joint(scene, joint) + 1;
+    return *place > 0;
+}
+
+/* The first joint of a skin. Its joints may have come without a common one. */
+static bool skin_root(g3d_scene *scene, const cgltf_data *data, const cgltf_skin *skin, int *joints, int *out)
+{
+    if (skin->joints_count > G3D_MAX_JOINTS)
+        return g3d_fail("the model has more than %d joints", G3D_MAX_JOINTS);
+    *out = -1;
+    for (size_t i = 0; i < skin->joints_count; i++) {
+        if (!read_joint(scene, data, skin->joints[i], joints))
+            return false;
+        int root = joints[skin->joints[i] - data->nodes] - 1;
+        while (scene->joints[root].parent >= 0)
+            root = scene->joints[root].parent;
+        if (*out >= 0 && root != *out)
+            return g3d_fail("the skeleton of '%s' has joints without a common parent; give it one root joint before importing",
+                            skin->name ? skin->name : "the model");
+        *out = root;
+    }
+    return true;
+}
+
+static g3d_skin read_weights(const cgltf_data *data, const cgltf_skin *skin, const cgltf_accessor *joints,
+                             const cgltf_accessor *weights, size_t vertex, const int *places)
+{
+    cgltf_uint joint[4] = { 0 };
+    float weight[4] = { 0 }, total = 0;
+    g3d_skin out = { { 0 }, { 0 } };
+    cgltf_accessor_read_uint(joints, vertex, joint, 4);
+    cgltf_accessor_read_float(weights, vertex, weight, 4);
+    for (int i = 0; i < 4; i++) {
+        weight[i] = joint[i] < skin->joints_count && weight[i] > 0 && weight[i] < 1e6f ? weight[i] : 0;
+        total += weight[i];
+    }
+    int left = 255;
+    for (int k = 3; k >= 0 && total > 0; k--) { /* weakest first, so that the strongest takes what is left */
+        int best = -1;
+        for (int i = 0; i < 4; i++)
+            if (weight[i] >= 0 && (best < 0 || weight[i] < weight[best]))
+                best = i;
+        int share = k ? (int)(255 * weight[best] / total + 0.25f) : left;
+        out.weight[k] = (uint8_t)share;
+        out.joint[k] = share ? (uint8_t)(places[skin->joints[joint[best]] - data->nodes] - 1) : 0;
+        left -= share;
+        weight[best] = -1;
+    }
+    return out;
+}
+
+static bool read_node(g3d_scene *scene, const cgltf_data *data, const cgltf_node *node, const int *materials, int *joint_places,
                       cJSON *objects, cJSON *warnings)
 {
+    int root = -1;
+    if (node->skin && !skin_root(scene, data, node->skin, joint_places, &root))
+        return false;
     float world[16];
     cgltf_node_transform_world(node, world);
     g3d_mesh mesh = g3d_mesh_new();
     bool smooth = false;
-    if (node->skin)
-        warn(warnings, "the skeleton and animation were not kept; the model is in its rest pose");
     for (size_t i = 0; i < node->mesh->primitives_count; i++) {
         const cgltf_primitive *primitive = &node->mesh->primitives[i];
         const cgltf_accessor *position = cgltf_find_accessor(primitive, cgltf_attribute_type_position, 0);
@@ -594,13 +746,19 @@ static bool read_node(g3d_scene *scene, const cgltf_data *data, const cgltf_node
             g3d_mesh_free(&mesh);
             return g3d_fail("the model has more than %d triangles; reduce it before importing", G3D_MAX_FACES);
         }
+        if (cgltf_find_accessor(primitive, cgltf_attribute_type_joints, 1))
+            warn(warnings, "only the first 4 joints of each vertex were kept");
         int base = mesh.vert_count;
         for (size_t v = 0; v < position->count; v++) {
             g3d_vec3 p = { 0, 0, 0 };
             cgltf_accessor_read_float(position, v, &p.x, 3);
             p = node->skin && joints && weights ? rest_position(node->skin, joints, weights, v, p)
                                                 : transform_point(world, p);
-            g3d_mesh_vertex(&mesh, p);
+            int at = g3d_mesh_vertex(&mesh, p);
+            if (node->skin && joints && weights) {
+                g3d_mesh_need_skin(&mesh);
+                mesh.skin[at] = read_weights(data, node->skin, joints, weights, v, joint_places);
+            }
         }
         g3d_face like = { .material = primitive->material ? materials[primitive->material - data->materials] : -1,
                           .strip = -1 };
@@ -635,6 +793,8 @@ static bool read_node(g3d_scene *scene, const cgltf_data *data, const cgltf_node
     meshopt_generateVertexRemapCustom(remap, NULL, (size_t)mesh.vert_count, &mesh.verts->x, (size_t)mesh.vert_count,
                                       sizeof *mesh.verts, NULL, NULL);
     meshopt_remapVertexBuffer(mesh.verts, mesh.verts, (size_t)mesh.vert_count, sizeof *mesh.verts, remap);
+    if (mesh.skin)
+        meshopt_remapVertexBuffer(mesh.skin, mesh.skin, (size_t)mesh.vert_count, sizeof *mesh.skin, remap);
     for (int c = 0; c < mesh.corner_count; c++)
         mesh.corners[c].vertex = (int)remap[mesh.corners[c].vertex];
     free(remap);
@@ -655,7 +815,7 @@ static bool read_node(g3d_scene *scene, const cgltf_data *data, const cgltf_node
 
     char name[G3D_NAME_MAX];
     unique_name(scene, g3d_scene_find_object, node->name ? node->name : node->mesh->name, "model", name);
-    g3d_scene_add_object(scene, name, mesh);
+    g3d_scene_add_object(scene, name, mesh)->root = root;
     cJSON_AddItemToArray(objects, cJSON_CreateString(name));
     return true;
 }
@@ -676,6 +836,10 @@ static bool read_scene(g3d_scene *scene, const cgltf_options *options, const cgl
     bool ok = true;
     int *images = g3d_alloc(data->images_count, sizeof *images);
     int *materials = g3d_alloc(data->materials_count, sizeof *materials);
+    int *joints = g3d_alloc(data->nodes_count, sizeof *joints);
+    for (size_t i = 0; i < data->skins_count; i++)
+        for (size_t k = 0; k < data->skins[i].joints_count; k++)
+            joints[data->skins[i].joints[k] - data->nodes] = -1;
     for (size_t i = 0; ok && i < data->images_count; i++)
         ok = read_image(scene, options, folder, &data->images[i], &images[i]);
     for (size_t i = 0; ok && i < data->materials_count; i++)
@@ -683,9 +847,10 @@ static bool read_scene(g3d_scene *scene, const cgltf_options *options, const cgl
     const cgltf_scene *shown = data->scene ? data->scene : data->scenes_count ? data->scenes : NULL;
     for (size_t i = 0; ok && i < data->nodes_count; i++)
         if (data->nodes[i].mesh && (!shown || in_scene(&data->nodes[i], shown)))
-            ok = read_node(scene, data, &data->nodes[i], materials, objects, warnings);
+            ok = read_node(scene, data, &data->nodes[i], materials, joints, objects, warnings);
     if (ok && data->animations_count)
-        warn(warnings, "the skeleton and animation were not kept; the model is in its rest pose");
+        warn(warnings, "the animation was not kept");
+    free(joints);
     free(images);
     free(materials);
     return ok && (cJSON_GetArraySize(objects) || g3d_fail("the file has no triangle meshes"));
@@ -713,6 +878,12 @@ bool g3d_gltf_read(g3d_scene *scene, const char *path, bool confined, cJSON *obj
               g3d_fail("'%s' is not a valid glTF or GLB file", path);
     ok = ok && (cgltf_load_buffers(&options, data, path) == cgltf_result_success ||
                 g3d_fail("cannot read the data files that '%s' refers to", path));
+    for (size_t i = 0; ok && i < data->accessors_count; i++) {
+        /* The standard demands this, and some processors crash without it. */
+        const cgltf_accessor *a = &data->accessors[i];
+        size_t start = a->offset + (a->buffer_view ? a->buffer_view->offset : 0), unit = cgltf_component_size(a->component_type);
+        ok = (unit && start % unit == 0 && a->stride % unit == 0) || g3d_fail("'%s' has damaged mesh data", path);
+    }
     ok = ok && (cgltf_validate(data) == cgltf_result_success || g3d_fail("'%s' has damaged mesh data", path));
     for (size_t i = 0; ok && i < data->buffer_views_count; i++)
         if (data->buffer_views[i].has_meshopt_compression)

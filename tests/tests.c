@@ -617,6 +617,123 @@ static void test_cards(void)
     g3d_session_free(&s);
 }
 
+/* Largest distance from the axis of a bent arm to its surface. */
+static float bent_reach(const g3d_model *arm, const g3d_scene *scene)
+{
+    g3d_vec3 degrees[3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 90 } };
+    g3d_matrix joints[3];
+    g3d_pose_matrices(scene, degrees, joints);
+    g3d_model posed = { g3d_alloc((size_t)arm->part_count, sizeof *posed.parts), arm->part_count };
+    float most = 0;
+    for (int p = 0; p < arm->part_count; p++) {
+        posed.parts[p] = arm->parts[p];
+        posed.parts[p].flags = NULL;
+        posed.parts[p].vertices = g3d_copy(arm->parts[p].vertices, (size_t)arm->parts[p].vertex_count, sizeof(g3d_vertex));
+        posed.parts[p].indices = g3d_copy(arm->parts[p].indices, (size_t)arm->parts[p].index_count, sizeof(unsigned));
+    }
+    g3d_model_pose(&posed, joints);
+    for (int p = 0; p < posed.part_count; p++)
+        for (int i = 0; i < posed.parts[p].index_count; i += 3) {
+            g3d_vec3 center = { 0, 0, 0 };
+            for (int k = 0; k < 3; k++)
+                center = g3d_add(center, g3d_mul(posed.parts[p].vertices[posed.parts[p].indices[i + k]].position, 1 / 3.0f));
+            /* The arm runs along X to the elbow at 1, and then up. */
+            float first = hypotf(center.y, center.z) + fmaxf(center.x - 1, 0), second = hypotf(center.x - 1, center.z) + fmaxf(-center.y, 0);
+            most = fmaxf(most, fminf(first, second));
+        }
+    g3d_model_free(&posed);
+    return most;
+}
+
+static void test_skeleton(void)
+{
+    g3d_session s = g3d_session_new("test_output", true);
+    expect_error(&s, "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"},{\"op\":\"attach\"}]", "skeleton");
+    expect_ok(&s, "[{\"op\":\"add\",\"name\":\"arm\",\"shape\":\"tube\",\"segments\":12,\"radius\":0.15,\"points\":[[0,0,0],[0.2,0,0],[0.4,0,0],"
+        "[0.6,0,0],[0.7,0,0],[0.8,0,0],[0.9,0,0],[1,0,0],[1.1,0,0],[1.2,0,0],[1.3,0,0],[1.4,0,0],[1.6,0,0],[1.8,0,0],[2,0,0]]},"
+        "{\"op\":\"skeleton\",\"joints\":[{\"name\":\"root\",\"at\":[-1,0,0],\"bone\":false},{\"name\":\"arm\",\"parent\":\"root\",\"at\":[0,0,0]},"
+        "{\"name\":\"elbow\",\"parent\":\"arm\",\"at\":[1,0,0],\"tail\":[2,0,0]}]},{\"op\":\"attach\"}]");
+    g3d_object *arm = &s.scene.objects[0];
+    CHECK(arm->root == 0 && s.scene.joint_count == 3);
+    g3d_skin *skin = g3d_skin_object(&s.scene, arm);
+    for (int v = 0; v < arm->mesh.vert_count; v++) {
+        int sum = 0, elbow = 0;
+        for (int k = 0; k < 4; k++) {
+            sum += skin[v].weight[k];
+            elbow += skin[v].joint[k] == 2 ? skin[v].weight[k] : 0;
+            CHECK(!k || skin[v].weight[k] <= skin[v].weight[k - 1]);
+            CHECK(!skin[v].weight[k] || skin[v].joint[k]); /* the root is not a bone */
+        }
+        CHECK(sum == 255);
+        float x = arm->mesh.verts[v].x;
+        if (fabsf(x - 1) < 0.01f)
+            NEAR(elbow, 127, 12);
+        if (x < 0.5f || x > 1.5f)
+            NEAR(elbow, x < 1 ? 0 : 255, 8);
+    }
+    free(skin);
+
+    /* Seven rows around a straight elbow look useless, but it needs some to bend. */
+    g3d_model near = g3d_model_new(&s.scene, NULL), far = g3d_model_reduced(&s.scene, NULL, g3d_model_triangles(&near) / 4, 0.04f, NULL);
+    CHECK(g3d_model_triangles(&far) < g3d_model_triangles(&near) * 0.6);
+    CHECK(bent_reach(&near, &s.scene) < 0.17f);
+    CHECK(bent_reach(&far, &s.scene) < 0.21f);
+    int bent = 0;
+    for (int v = 0; v < far.parts[0].vertex_count; v++)
+        bent += far.parts[0].vertices[v].skin.weight[1] > 40;
+    CHECK(bent > 3);
+    g3d_model_free(&near);
+    g3d_model_free(&far);
+
+    /* Joints and weights come back the same from a file, also with its pivot moved. */
+    expect_ok(&s, "[{\"op\":\"attach\",\"select\":{\"direction\":[1,0,0],\"angle\":5},\"weights\":{\"arm\":1,\"elbow\":3}},"
+        "{\"op\":\"export\",\"file\":\"arm.glb\",\"pivot\":\"base\",\"layout\":\"godot\"},"
+        "{\"op\":\"render\",\"size\":64,\"pose\":{\"elbow\":[0,0,90]},\"joints\":true,\"mode\":\"weights\"},"
+        "{\"op\":\"clear\"},{\"op\":\"import\",\"file\":\"arm.glb\"}]");
+    CHECK(s.scene.joint_count == 3 && s.scene.object_count == 2); /* with the collision */
+    if (s.scene.joint_count == 3) {
+        CHECK(!strcmp(s.scene.joints[2].name, "elbow") && s.scene.joints[2].parent == 1);
+        NEAR(s.scene.joints[2].at.x, 0, 1e-5);
+        NEAR(s.scene.joints[2].at.y, 0.15, 1e-3);
+        const g3d_mesh *mesh = &s.scene.objects[0].mesh;
+        CHECK(s.scene.objects[0].root == 0 && mesh->skin);
+        for (int v = 0; mesh->skin && v < mesh->vert_count; v++)
+            if (mesh->verts[v].x > 0.99f)
+                CHECK(mesh->skin[v].joint[0] == 2 && mesh->skin[v].weight[0] == 191 && mesh->skin[v].weight[1] == 64);
+    }
+    expect_ok(&s, "[{\"op\":\"export\",\"file\":\"parts.glb\",\"layout\":\"separate\",\"object\":\"arm\"}]");
+    uint8_t *data;
+    size_t size;
+    CHECK(g3d_read_file("test_output/parts_collision.glb", &data, &size));
+    free(data);
+
+    /* Both sides, and one leg that never moves the other. */
+    expect_ok(&s, "[{\"op\":\"clear\"},{\"op\":\"skeleton\",\"joints\":[{\"name\":\"hips\",\"at\":[0,1,0]},"
+        "{\"name\":\"leg_l\",\"parent\":\"hips\",\"at\":[0.1,1,0],\"tail\":[0.1,0,0],\"mirror\":true}]},"
+        "{\"op\":\"add\",\"name\":\"leg\",\"shape\":\"cylinder\",\"radius\":0.09,\"height\":0.8,\"at\":[0.1,0.4,0]},"
+        "{\"op\":\"mirror\",\"object\":\"leg\"},{\"op\":\"attach\"},{\"op\":\"duplicate\",\"object\":\"leg\",\"name\":\"b\"},"
+        "{\"op\":\"join\",\"object\":[\"leg\",\"b\"]}]");
+    CHECK(s.scene.joint_count == 3 && s.scene.objects[0].root == 0);
+    if (s.scene.joint_count == 3)
+        NEAR(s.scene.joints[2].at.x, -0.1, 1e-6);
+    skin = g3d_skin_object(&s.scene, &s.scene.objects[0]);
+    for (int v = 0; v < s.scene.objects[0].mesh.vert_count; v++)
+        for (int k = 0; k < 4; k++)
+            CHECK(!skin[v].weight[k] || skin[v].joint[k] != (s.scene.objects[0].mesh.verts[v].x > 0 ? 2 : 1));
+    free(skin);
+
+    expect_error(&s, "[{\"op\":\"skeleton\",\"joints\":[{\"name\":\"x\",\"parent\":\"no\",\"at\":[0,0,0]}]}]", "parent");
+    expect_error(&s, "[{\"op\":\"skeleton\",\"joints\":[{\"name\":\"x\",\"at\":[0,0,0],\"mirror\":true}]}]", "_l");
+    expect_error(&s, "[{\"op\":\"skeleton\",\"joints\":[{\"name\":\"hips\",\"parent\":\"leg_l\",\"at\":[0,0,0]}]}]", "parent");
+    expect_error(&s, "[{\"op\":\"skeleton\",\"joints\":[{\"name\":\"x\"}]}]", "at");
+    expect_error(&s, "[{\"op\":\"attach\",\"weights\":\"knee\"}]", "knee");
+    expect_error(&s, "[{\"op\":\"attach\",\"weights\":{\"hips\":-1}}]", "above 0");
+    expect_error(&s, "[{\"op\":\"render\",\"pose\":{\"knee\":[0,0,0]}}]", "knee");
+    expect_error(&s, "[{\"op\":\"render\",\"pose\":{\"hips\":[0,0]}}]", "degrees");
+    expect_error(&s, "[{\"op\":\"skeleton\",\"joints\":[{\"name\":\"second\",\"at\":[0,0,0]}]},{\"op\":\"attach\"}]", "root");
+    g3d_session_free(&s);
+}
+
 static void test_bake(void)
 {
     g3d_session s = g3d_session_new("test_output", true);
@@ -716,6 +833,7 @@ int main(void)
     test_bake();
     test_boolean();
     test_cards();
+    test_skeleton();
     if (!failures)
         puts("all checks passed");
     return failures != 0;

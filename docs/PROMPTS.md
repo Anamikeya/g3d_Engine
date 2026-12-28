@@ -5,7 +5,7 @@ repository so that it reads [AGENTS.md](../AGENTS.md). Check the "Done when"
 line before moving on. Prompts 1 to 7 make the first usable version. 8 to 15 add
 the remaining realism, animation and compression.
 
-**Status:** 1 to 11 are built. Continue with 12.
+**Status:** 1 to 12 are built. Continue with 13.
 
 Start every session with:
 
@@ -172,6 +172,10 @@ the report shows how much of each card is empty.
 > import. Let `render` show the joints and a test pose.
 
 **Done when:** a bent arm renders cleanly in a test pose and the file passes the validator.
+
+*As built:* the `skeleton` and `attach` commands, and `pose`, `joints` and mode `weights`
+in `render`. Joints are not turned at rest, so a clip's rotations are around the axes of
+the scene. Clips from imported files will need converting to that.
 
 ### 13. Animation
 

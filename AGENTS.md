@@ -32,7 +32,7 @@ images of its work, and exports a file a game engine can load.
 | Textures | Power-of-two PNG or JPEG, inside the file or shared by a kit |
 | LODs | Simpler versions for distance, sharing the same materials |
 | Collision | A simple closed shape: box or convex hull |
-| Skeleton (planned) | Joints with at most 4 weights per vertex |
+| Skeleton | For assets that bend: joints with at most 4 weights per vertex |
 | Animation (planned) | Named clips on the skeleton |
 | Report | Triangles, vertices, materials, texture sizes, file size, and warnings |
 
@@ -80,7 +80,7 @@ These are starting values, not platform rules. Each can be changed per export.
 | Texture width and height | 1,024 px | Scaled down |
 | Materials | 2 | Warning |
 | Vertices per mesh part | 65,535 | Warning, because 32-bit indices are needed |
-| Joints (planned) | 64 | Warning |
+| Joints | 64 | Warning |
 
 ## How agents use it
 
@@ -146,7 +146,8 @@ Dependencies point downwards only. `src/` is C11, in this order:
 | `surface.c` | Reading a material and its normal map at a point |
 | `model.c` | Turning the scene into triangles; LODs; collision hull |
 | `cards.c` | Flat pieces: scattering leaves and grass, laying decals, thinning them for LODs |
-| `scene.c` | Objects, materials, images, trim sheet strips |
+| `skeleton.c` | Which joints move each vertex, and test poses |
+| `scene.c` | Objects, materials, images, trim sheet strips, joints |
 | `cutout.c` | Drawing see-through images: plants, cracks, stains, markings |
 | `texture.c` | Loading, resizing, generating and encoding images |
 | `uv.c` | UV unwrapping and fitting faces to trim sheet strips |
@@ -179,6 +180,12 @@ skip them, and they cast no soft shadows. Leaves are lit as one soft mass, with 
 separate face for each side, so no material needs to be double-sided. For LODs, cards
 are thinned out and enlarged, while the solid shape is simplified.
 
+Weights are, like UVs, worked out when needed: a vertex follows the nearest bones unless
+weights were set for it or came with an imported file. New vertices from later edits are
+automatic again. At rest no joint is turned, only placed, so a pose is given around the axes
+of the scene. Before LODs are made the weights are fixed, and simplifying also looks at two
+bent poses, which keeps the rows of vertices that elbows need.
+
 The far-away picture (`impostor`) is drawn at export from the nearest version, front,
 right, back and left, into one image. It is added to a copy of the scene, never to the
 scene itself.
@@ -199,6 +206,10 @@ scene itself.
 - Card images have mipmaps made by the game engine. Turn on its option to keep alpha
   coverage, or thin leaves fade in the distance.
 - The far-away picture is made for looking from the side, not from above.
+- A joint that twists far narrows the surface around it, as in all games. Spread large
+  twists over two joints.
+- Godot 4 leaves out what is not in the main scene, and Godot 3 shows everything at once.
+  Use the export layouts `godot` and `separate`.
 - Imported normals are replaced by ones worked out from a 60 degree angle.
 
 ### Libraries

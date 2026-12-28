@@ -4,7 +4,7 @@
 
 #include "model.h"
 
-typedef enum { G3D_SHADED, G3D_WIREFRAME, G3D_UV_CHECKER, G3D_NORMALS, G3D_DENSITY } g3d_render_mode;
+typedef enum { G3D_SHADED, G3D_WIREFRAME, G3D_UV_CHECKER, G3D_NORMALS, G3D_DENSITY, G3D_WEIGHTS } g3d_render_mode;
 
 typedef struct {
     int size; /* width and height in pixels */
@@ -12,6 +12,7 @@ typedef struct {
     float azimuth, elevation; /* camera position in degrees; 0, 0 is the front */
     float zoom;               /* 1 fits the model */
     const g3d_mesh *overlay;  /* drawn as green lines, for collision; or NULL */
+    const g3d_mesh *bones;    /* the same in orange */
 } g3d_view;
 
 /* Draws into a square of an RGB image. */
