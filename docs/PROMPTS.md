@@ -5,7 +5,8 @@ repository so that it reads [AGENTS.md](../AGENTS.md). Check the "Done when"
 line before moving on. Prompts 1 to 7 make the first usable version. 8 to 15 add
 the remaining realism, animation and compression.
 
-**Status:** 1 to 14 are built. Continue with 15.
+**Status:** 1 to 14 are built. 15 is under way: the requests and the scorer exist, and the engine's author has made all ten
+assets. The run with fresh agents is still to do.
 
 Start every session with:
 
@@ -211,6 +212,8 @@ textures. Compressed files can be imported again.
 > that caused the most failures, and run it again.
 
 **Done when:** at least 9 of 10 pass, and the results are saved in `docs/`.
+
+*So far:* see [QUALITY.md](QUALITY.md).
 
 ## Prompt for making an asset
 

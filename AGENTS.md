@@ -232,6 +232,7 @@ Sizes before compression come from writing the plain file without saving it.
 - Godot 4 cannot read compressed meshes, so layout `godot` refuses them. Animation and collision
   shapes are never compressed.
 - Compressing textures takes some seconds per asset. Leave it for the last export.
+- Rust and moss from `patches` can stop abruptly where the texture of a surface has a seam.
 - Imported normals are replaced by ones worked out from a 60 degree angle.
 
 ### Libraries

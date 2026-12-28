@@ -144,6 +144,8 @@ bool g3d_scatter_cards(const g3d_scene *scene, const g3d_mesh *on, const g3d_sca
     int *corners = g3d_alloc((size_t)drawings, sizeof *corners), *cell_of = g3d_alloc((size_t)drawings, sizeof *cell_of);
     for (int i = 0; i < drawings; i++) {
         g3d_vec2 found[MOST_CORNERS];
+        if (o->last && (i < o->first || i > o->last))
+            continue;
         int n = card_outline(image, cutoff, o->cells, i, found);
         if (n < 3)
             continue;
@@ -176,6 +178,7 @@ bool g3d_scatter_cards(const g3d_scene *scene, const g3d_mesh *on, const g3d_sca
         g3d_fail("the shape has no surface to put cards on");
     g3d_bounds bounds = g3d_mesh_bounds(on);
     g3d_vec3 center = g3d_mul(g3d_add(bounds.min, bounds.max), 0.5f);
+    float widest = 0.5f * fmaxf(bounds.max.x - bounds.min.x, bounds.max.z - bounds.min.z);
     uint32_t state = g3d_hash((uint32_t)o->seed + 77);
     g3d_vec2 *used = g3d_alloc((size_t)drawings * MOST_CORNERS * 3, sizeof *used);
     int used_count = 0, at = 0;
@@ -190,16 +193,38 @@ bool g3d_scatter_cards(const g3d_scene *scene, const g3d_mesh *on, const g3d_sca
     for (int i = 0; i < o->count && ok; i++) {
         /* Equal steps through the area spread cards evenly without a pattern. */
         double along = sum[triangles] * ((double)i + random_unit(&state)) / o->count;
-        while (at + 1 < triangles && sum[at + 1] <= along)
-            at++;
-        float a = sqrtf(random_unit(&state)), b = random_unit(&state);
-        g3d_vec3 p0 = on->verts[index[3 * at]], p1 = on->verts[index[3 * at + 1]], p2 = on->verts[index[3 * at + 2]];
-        g3d_vec3 p = g3d_add(g3d_mul(p0, 1 - a), g3d_add(g3d_mul(p1, a * (1 - b)), g3d_mul(p2, a * b)));
+        g3d_vec3 p, p0, p1, p2, outward = { 0, 0, 0 };
+        float reach = 0;
+        for (int tries = 0; tries < 60; tries++) {
+            if (tries || o->place == G3D_BRANCH) {
+                along = sum[triangles] * random_unit(&state);
+                at = 0;
+            }
+            while (at + 1 < triangles && sum[at + 1] <= along)
+                at++;
+            float a = sqrtf(random_unit(&state)), b = random_unit(&state);
+            p0 = on->verts[index[3 * at]], p1 = on->verts[index[3 * at + 1]], p2 = on->verts[index[3 * at + 2]];
+            p = g3d_add(g3d_mul(p0, 1 - a), g3d_add(g3d_mul(p1, a * (1 - b)), g3d_mul(p2, a * b)));
+            outward = g3d_v3(p.x - center.x, 0, p.z - center.z);
+            reach = g3d_length(outward);
+            /* Short branches cover less, so a narrow top needs more of them. */
+            if (o->place != G3D_BRANCH || random_unit(&state) * reach < 0.12f * widest)
+                break;
+        }
         g3d_vec3 face = g3d_normalize(g3d_cross(g3d_sub(p1, p0), g3d_sub(p2, p0))), normal, up;
         float size = o->size * (1 + o->vary * (2 * random_unit(&state) - 1)), base = 0.5f, inward = random_unit(&state);
         g3d_vec3 loose = random_direction(&state);
         int soft = G3D_CARD_FLAT;
-        if (o->place == G3D_CROWN) {
+        if (o->place == G3D_BRANCH) {
+            float slope = 0.1f + 0.35f * inward;
+            size = fminf(size, fmaxf(reach, 0.15f * widest) * (1.05f + 0.2f * loose.x));
+            outward = reach > 1e-6f ? g3d_mul(outward, 1 / reach) : g3d_v3(1, 0, 0);
+            up = g3d_normalize(g3d_v3(outward.x, -slope, outward.z));
+            p = g3d_v3(center.x, p.y + slope * size, center.z);
+            normal = g3d_normalize(flat_against(g3d_add(g3d_v3(0, 1, 0), g3d_mul(loose, 0.5f)), up));
+            base = 0.02f;
+            soft = G3D_CARD_ROUND;
+        } else if (o->place == G3D_CROWN) {
             p = g3d_lerp(p, center, 0.4f * inward * inward);
             normal = g3d_normalize(g3d_add(g3d_normalize(g3d_sub(p, center)), g3d_mul(loose, 0.6f)));
             up = g3d_add(g3d_v3(0, 0.7f, 0), random_direction(&state));

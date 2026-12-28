@@ -1,0 +1,44 @@
+[
+ [
+  {"op": "trim_sheet", "name": "kit", "covers": 1, "strips": [{"name": "paint", "pattern": "metal", "height": 2, "color": "#25352d", "color2": "#5b3b25", "roughness": 0.55, "metallic": 0, "bump": 0.4}, {"name": "red", "pattern": "metal", "height": 2, "color": "#a3281c", "color2": "#4a2318", "roughness": 0.5, "metallic": 0, "bump": 0.4}, {"name": "wood", "pattern": "planks", "height": 1, "repeat": 1, "color": "#8a5a33", "color2": "#2f1c0e", "bump": 0.7}, {"name": "glass", "pattern": "gradient", "height": 1, "color": "#fff0c8", "color2": "#f3d490", "roughness": 0.3}, {"name": "concrete", "pattern": "rough", "height": 2, "color": "#8d8a83", "color2": "#55524c"}]}
+ ],
+ [
+  {"op": "add", "name": "lamp", "shape": "lathe", "segments": 12, "points": [[0.17, 0], [0.17, 0.08], [0.12, 0.14], [0.1, 0.5], [0.07, 0.58], [0.05, 0.65], [0.04, 3.2], [0.07, 3.24], [0.07, 3.3], [0.1, 3.36]]},
+  {"op": "assign", "object": "lamp", "material": "kit", "strip": "paint", "along": "y"},
+  {"op": "add", "name": "glass", "shape": "cylinder", "radius": 0.13, "top": 0.19, "height": 0.4, "segments": 6, "at": [0, 3.56, 0]},
+  {"op": "assign", "object": "glass", "material": "kit", "strip": "glass", "along": "x"},
+  {"op": "add", "name": "cap", "shape": "lathe", "segments": 6, "points": [[0.23, 3.76], [0.21, 3.8], [0.07, 3.95], [0.03, 4.02], [0.0, 4.08]]},
+  {"op": "assign", "object": "cap", "material": "kit", "strip": "paint"},
+  {"op": "add", "name": "rib", "shape": "tube", "radius": 0.012, "segments": 4, "points": [[0.13, 3.36, 0], [0.19, 3.76, 0]]},
+  {"op": "array", "object": "rib", "count": 6, "rotate": [0, 60, 0]},
+  {"op": "assign", "object": "rib", "material": "kit", "strip": "paint"},
+  {"op": "add", "name": "slat", "shape": "box", "size": [1.6, 0.035, 0.09], "at": [2.5, 0.45, -0.16]},
+  {"op": "bevel", "object": "slat", "amount": 0.007},
+  {"op": "array", "object": "slat", "count": 4, "move": [0, 0, 0.11]},
+  {"op": "add", "name": "back", "shape": "box", "size": [1.6, 0.09, 0.035], "at": [2.5, 0.6, -0.25]},
+  {"op": "bevel", "object": "back", "amount": 0.007},
+  {"op": "array", "object": "back", "count": 3, "move": [0, 0.12, -0.03]},
+  {"op": "assign", "object": ["slat", "back"], "material": "kit", "strip": "wood", "along": "x"},
+  {"op": "add", "name": "leg", "shape": "prism", "depth": 0.05, "rotate": [0, -90, 0], "at": [1.85, 0, 0], "points": [[-0.2, 0], [-0.13, 0], [-0.08, 0.36], [0.16, 0.36], [0.2, 0], [0.27, 0], [0.23, 0.425], [-0.2, 0.425], [-0.3, 0.93], [-0.355, 0.93], [-0.27, 0.42]]},
+  {"op": "array", "object": "leg", "count": 2, "move": [1.3, 0, 0]},
+  {"op": "assign", "object": "leg", "material": "kit", "strip": "paint"},
+  {"op": "add", "name": "bin", "shape": "lathe", "segments": 14, "at": [4.5, 0, 0], "points": [[0.2, 0], [0.24, 0.05], [0.27, 0.75], [0.3, 0.78], [0.3, 0.84], [0.25, 0.85], [0.22, 0.8], [0.2, 0.4]]},
+  {"op": "assign", "object": "bin", "material": "kit", "strip": "paint", "along": "y"},
+  {"op": "add", "name": "bollard", "shape": "lathe", "segments": 12, "at": [5.6, 0, 0], "points": [[0.14, 0], [0.14, 0.06], [0.1, 0.1], [0.09, 0.75], [0.11, 0.78], [0.11, 0.82], [0.08, 0.86], [0.09, 0.92], [0.05, 0.98]]},
+  {"op": "assign", "object": "bollard", "material": "kit", "strip": "paint", "along": "y"},
+  {"op": "add", "name": "hyd", "shape": "lathe", "segments": 14, "at": [6.6, 0, 0], "points": [[0.17, 0], [0.17, 0.05], [0.11, 0.06], [0.11, 0.5], [0.15, 0.51], [0.15, 0.55], [0.12, 0.57], [0.09, 0.66], [0.04, 0.7], [0.04, 0.75]]},
+  {"op": "add", "name": "noz", "shape": "cylinder", "radius": 0.055, "height": 0.36, "segments": 10, "rotate": [0, 0, 90], "at": [6.6, 0.4, 0]},
+  {"op": "add", "name": "front", "shape": "cylinder", "radius": 0.07, "height": 0.18, "segments": 10, "rotate": [90, 0, 0], "at": [6.6, 0.36, 0.09]},
+  {"op": "assign", "object": ["hyd", "noz", "front"], "material": "kit", "strip": "red", "along": "y"},
+  {"op": "shadow"},
+  {"op": "render", "view": ["front", "iso"], "size": 1024}
+ ],
+ [
+  {"op": "inspect"},
+  {"op": "export", "file": "lamp.glb", "object": ["lamp", "glass", "cap", "rib"], "textures": "textures", "pivot": "base"},
+  {"op": "export", "file": "bench.glb", "object": ["slat", "back", "leg"], "textures": "textures", "pivot": "base"},
+  {"op": "export", "file": "bin.glb", "object": ["bin"], "textures": "textures", "pivot": "base"},
+  {"op": "export", "file": "bollard.glb", "object": ["bollard"], "textures": "textures", "pivot": "base"},
+  {"op": "export", "file": "hydrant.glb", "object": ["hyd", "noz", "front"], "textures": "textures", "pivot": "base"}
+ ]
+]

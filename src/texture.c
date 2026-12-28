@@ -165,6 +165,34 @@ void g3d_image_set(const char *name, int size, g3d_image *out[G3D_SET_COUNT])
     }
 }
 
+/* Where rust, moss or flaked paint sits: more likely where this is higher. */
+static float patch_noise(const g3d_surface *s, float u, float v, float aspect)
+{
+    int wide = (int)(aspect * 3 + 0.5f);
+    wide = wide < 1 ? 1 : wide;
+    return 0.8f * layered_noise(u, v, wide, 3, s->seed + 120) + 0.2f * layered_noise(u, v, wide * 8, 24, s->seed + 140);
+}
+
+static int compare_floats(const void *a, const void *b)
+{
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+/* The noise level above which the wanted share of the surface lies. */
+static float patch_level(const g3d_surface *s, float aspect)
+{
+    enum { GRID = 48 };
+    float *all = g3d_alloc(GRID * GRID, sizeof *all);
+    for (int i = 0; i < GRID * GRID; i++)
+        all[i] = patch_noise(s, ((float)(i % GRID) + 0.5f) / GRID, ((float)(i / GRID) + 0.5f) / GRID, aspect);
+    qsort(all, GRID * GRID, sizeof *all, compare_floats);
+    int at = (int)((1 - s->patches) * GRID * GRID);
+    float level = s->patches >= 1 ? -1 : all[at < GRID * GRID ? at : GRID * GRID - 1];
+    free(all);
+    return level;
+}
+
 void g3d_surface_images(const char *name, const g3d_surface *surfaces, int count, int size,
                         g3d_image *out[G3D_SET_COUNT])
 {
@@ -174,7 +202,8 @@ void g3d_surface_images(const char *name, const g3d_surface *surfaces, int count
     float total = 0, top = 0;
     for (int i = 0; i < count; i++)
         total += surfaces[i].height;
-    int current = 0;
+    int current = 0, measured = -1;
+    float level = 0;
     for (int y = 0; y < size; y++) {
         float t = ((float)y + 0.5f) / (float)size;
         while (current + 1 < count && t >= top + surfaces[current].height / total)
@@ -184,20 +213,33 @@ void g3d_surface_images(const char *name, const g3d_surface *surfaces, int count
         float inner = share - 2 * padding;
         float v = g3d_clamp((t - top - padding) / inner, 0, 0.99999f);
         bump[y] = s->bump;
+        if (s->patches > 0 && measured != current) {
+            level = patch_level(s, 1 / inner);
+            measured = current;
+        }
         for (int x = 0; x < size; x++) {
             size_t p = (size_t)y * side + (size_t)x;
             sample at = pattern_at(s, ((float)x + 0.5f) / (float)size, v, 1 / inner, 1 / (inner * (float)size));
+            float patch = 0, grain = 0;
+            if (s->patches > 0) {
+                float u = ((float)x + 0.5f) / (float)size;
+                patch = g3d_clamp((patch_noise(s, u, v, 1 / inner) - level) / 0.03f + 0.5f, 0, 1);
+                grain = layered_noise(u, v, (int)(24 / inner + 0.5f), 24, s->seed + 160);
+                at.height += patch * 0.5f * (grain - 0.4f);
+            }
             height[p] = at.height;
             uint8_t *color = out[G3D_SET_COLOR]->pixels + 4 * p, *surface = out[G3D_SET_SURFACE]->pixels + 4 * p;
             for (int i = 0; i < 3; i++) {
                 float a = (float)(s->color >> (16 - 8 * i) & 255), b = (float)(s->color2 >> (16 - 8 * i) & 255);
-                color[i] = (uint8_t)(a + (b - a) * at.dirt + 0.5f);
+                float mixed = a + (b - a) * at.dirt, cover = (float)(s->patch_color >> (16 - 8 * i) & 255) * (0.65f + 0.6f * grain);
+                color[i] = (uint8_t)g3d_clamp(mixed + (cover - mixed) * patch + 0.5f, 0, 255);
             }
             float occlusion = 1 - 0.5f * s->bump * g3d_clamp(1 - 2 * at.height, 0, 1);
             float roughness = g3d_clamp(s->roughness + 0.3f * at.gloss, 0.05f, 1);
+            roughness += (0.9f - roughness) * patch;
             surface[0] = (uint8_t)(255 * occlusion + 0.5f);
             surface[1] = (uint8_t)(255 * roughness + 0.5f);
-            surface[2] = (uint8_t)(255 * s->metallic + 0.5f);
+            surface[2] = (uint8_t)(patch > 0.5f ? 0 : 255 * s->metallic + 0.5f);
         }
     }
     /* Slopes are measured per texture width, so size does not change the look. */

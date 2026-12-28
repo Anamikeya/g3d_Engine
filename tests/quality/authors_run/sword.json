@@ -1,0 +1,26 @@
+[
+ [
+  {"op": "trim_sheet", "name": "kit", "strips": [{"name": "steel", "pattern": "metal", "height": 2, "color": "#a9adb0", "color2": "#5a4a3c", "roughness": 0.35, "bump": 0.35}, {"name": "leather", "pattern": "rough", "height": 1, "color": "#4a2c1a", "color2": "#1d110a", "repeat": 6, "roughness": 0.8, "bump": 0.8}, {"name": "brass", "pattern": "metal", "height": 1, "color": "#a9853c", "color2": "#4d3816", "roughness": 0.4}], "size": 512, "covers": 0.25},
+  {"op": "add", "name": "blade", "shape": "prism", "depth": 0.012, "points": [[-0.026, 0.24], [0.026, 0.24], [0.02, 1.0], [0, 1.1], [-0.02, 1.0]]},
+  {"op": "inset", "object": "blade", "select": {"direction": "front", "angle": 10}, "amount": 0.012, "depth": 0.003},
+  {"op": "inset", "object": "blade", "select": {"direction": "back", "angle": 10}, "amount": 0.012, "depth": 0.003},
+  {"op": "assign", "object": "blade", "material": "kit", "strip": "steel", "along": "y"},
+  {"op": "add", "name": "guard", "shape": "box", "size": [0.22, 0.022, 0.026], "at": [0, 0.235, 0]},
+  {"op": "extrude", "object": "guard", "select": "left", "distance": 0.02, "scale": 1.5},
+  {"op": "extrude", "object": "guard", "select": "right", "distance": 0.02, "scale": 1.5},
+  {"op": "bevel", "object": "guard", "amount": 0.004},
+  {"op": "assign", "object": "guard", "material": "kit", "strip": "brass", "along": "x"},
+  {"op": "add", "name": "grip", "shape": "lathe", "segments": 10, "points": [[0.013, 0.05], [0.016, 0.08], [0.0145, 0.1], [0.017, 0.12], [0.0145, 0.14], [0.017, 0.16], [0.0145, 0.18], [0.016, 0.2], [0.014, 0.225]]},
+  {"op": "transform", "object": "grip", "scale": [1, 1, 0.75]},
+  {"op": "assign", "object": "grip", "material": "kit", "strip": "leather", "along": "y"},
+  {"op": "add", "name": "pommel", "shape": "sphere", "radius": 0.026, "segments": 12, "at": [0, 0.028, 0]},
+  {"op": "transform", "object": "pommel", "scale": [1, 1, 0.7]},
+  {"op": "assign", "object": "pommel", "material": "kit", "strip": "brass"},
+  {"op": "shadow", "reach": 0.05},
+  {"op": "render", "view": ["iso", "front"], "size": 512}
+ ],
+ [
+  {"op": "inspect"},
+  {"op": "export", "file": "sword.glb", "pivot": "base", "collision": "box"}
+ ]
+]

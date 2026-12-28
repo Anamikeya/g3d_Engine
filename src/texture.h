@@ -34,6 +34,8 @@ typedef struct {
     float bump;             /* 0 is flat, 1 is strong */
     int repeat;             /* cells across V */
     int seed;
+    float patches;          /* share covered by rust, moss or flaked paint, 0 to 1 */
+    uint32_t patch_color;
     float height;           /* share of the sheet, when used as a strip */
 } g3d_surface;
 

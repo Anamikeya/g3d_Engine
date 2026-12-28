@@ -118,7 +118,8 @@ bool g3d_inset(g3d_mesh *mesh, float amount, float depth)
             int j = (i + 1) % count;
             g3d_vec3 before = g3d_sub(vert(mesh, first + j), vert(mesh, first + i));
             if (g3d_dot(before, g3d_sub(mesh->verts[base + j], mesh->verts[base + i])) <= 0)
-                return g3d_fail("an inset of %g is too large for face %d (its edge is %g long); use a smaller amount",
+                return g3d_fail("an inset of %g is too large for face %d (its edge is %g long); use a smaller amount, or leave out "
+                                "narrow faces made by 'bevel' with 'select' {\"direction\": \"top\", \"angle\": 10}",
                                 amount, f, g3d_length(before));
         }
         for (int i = 0; i < count; i++) {

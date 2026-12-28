@@ -974,6 +974,8 @@ static g3d_surface read_surface(const cJSON *c, int seed)
     s.bump = number(c, "bump", 0.5f);
     s.repeat = integer(c, "repeat", repeats[s.pattern]);
     s.seed = integer(c, "seed", seed);
+    s.patches = number(c, "patches", 0);
+    s.patch_color = color_code(c, "patch_color", "#7a4526");
     s.height = number(c, "height", 1);
     return s;
 }
@@ -1076,6 +1078,24 @@ static bool run_trim_sheet(g3d_session *session, const cJSON *c, cJSON *result)
     return true;
 }
 
+/* The level direction that runs round the upright middle of the mesh. */
+static g3d_vec3 around_y(const g3d_mesh *mesh, int f)
+{
+    g3d_vec3 up = g3d_v3(0, 1, 0), level = g3d_cross(up, g3d_face_normal(mesh, f));
+    if (g3d_length(level) < 0.3f) {
+        g3d_bounds bounds = g3d_mesh_bounds(mesh);
+        g3d_vec3 middle = g3d_mul(g3d_add(bounds.min, bounds.max), 0.5f), sum = { 0, 0, 0 };
+        for (int i = 0; i < mesh->faces[f].count; i++)
+            sum = g3d_add(sum, mesh->verts[mesh->corners[mesh->faces[f].first + i].vertex]);
+        level = g3d_cross(up, g3d_sub(g3d_mul(sum, 1.0f / (float)mesh->faces[f].count), middle));
+        level.y = 0;
+        /* A disc has no way round. */
+        if (g3d_length(level) < 1e-6f)
+            return g3d_v3(1, 0, 0);
+    }
+    return g3d_normalize(level);
+}
+
 static bool run_assign(g3d_session *session, const cJSON *c, cJSON *result)
 {
     g3d_scene *scene = &session->scene;
@@ -1089,7 +1109,8 @@ static bool run_assign(g3d_session *session, const cJSON *c, cJSON *result)
             return g3d_fail("material '%s' has no strip '%s'", name, strip_name);
     }
     g3d_vec3 along = { 0, 0, 0 };
-    if (get(c, "along")) {
+    bool around = !strcmp(string(c, "along", ""), "around");
+    if (get(c, "along") && !around) {
         int axis = string(c, "along", "x")[0] - 'x';
         along = g3d_v3(axis == 0 ? 1.0f : 0.0f, axis == 1 ? 1.0f : 0.0f, axis == 2 ? 1.0f : 0.0f);
     }
@@ -1116,7 +1137,7 @@ static bool run_assign(g3d_session *session, const cJSON *c, cJSON *result)
             if (face->selected) {
                 face->material = material;
                 face->strip = strip;
-                face->along = along;
+                face->along = around ? around_y(mesh, f) : along;
             }
             face->selected = last[f];
         }
@@ -1138,6 +1159,7 @@ static bool run_assign(g3d_session *session, const cJSON *c, cJSON *result)
 
 /* ---- See-through pieces ---- */
 
+#define PLANTS "leaves|needles|grass"
 #define CUTOUTS "leaves|needles|grass|cracks|stain|stripes|arrow"
 
 static bool run_cutout(g3d_session *session, const cJSON *c, cJSON *result)
@@ -1154,6 +1176,17 @@ static bool run_cutout(g3d_session *session, const cJSON *c, cJSON *result)
                      .wear = number(c, "wear", 0.4f), .seed = integer(c, "seed", 1) };
     /* One given colour is meant for the whole drawing. */
     o.color2 = get(c, "color") && !get(c, "color2") && pattern != G3D_STRIPES ? o.color : color_code(c, "color2", colors[pattern][1]);
+    int other = get(c, "with") ? choice(PLANTS, string(c, "with", "leaves")) : pattern;
+    if (get(c, "with")) {
+        if (pattern > G3D_GRASS || other == pattern)
+            return g3d_fail("'with' adds a second kind of plant; 'pattern' must be another one of " PLANTS);
+        o.mixed = true;
+        o.other = (g3d_cutout_pattern)other;
+        o.other_color = color_code(c, "with_color", colors[other][0]);
+        o.other_color2 = get(c, "with_color") && !get(c, "with_color2") ? o.other_color : color_code(c, "with_color2", colors[other][1]);
+    } else if (get(c, "with_color") || get(c, "with_color2")) {
+        return g3d_fail("'with_color' is for the second plant; name it in 'with'");
+    }
     g3d_image *images[G3D_SET_COUNT];
     g3d_cutout_images(name, &o, size, images);
     int index = use_images(&session->scene, name, images);
@@ -1162,6 +1195,8 @@ static bool run_cutout(g3d_session *session, const cJSON *c, cJSON *result)
     g3d_material *m = &session->scene.materials[index];
     m->alpha = pattern == G3D_CRACKS || pattern == G3D_STAIN ? G3D_BLEND : G3D_MASK;
     m->cells = g3d_cutout_cells(o.pattern);
+    m->plants[0] = pattern <= G3D_GRASS ? pattern + 1 : 0;
+    m->plants[1] = pattern <= G3D_GRASS ? other + 1 : 0;
     cJSON_AddStringToObject(result, "material", name);
     return true;
 }
@@ -1183,9 +1218,20 @@ static bool run_scatter(g3d_session *session, const cJSON *c, cJSON *result)
     if (material < 0 || !check_new_name(name, g3d_scene_find_object(scene, name)) || !select_faces(scene, on, c))
         return false;
     int cells = scene->materials[material].cells;
-    g3d_scatter o = { .place = (g3d_card_place)choice("crown|stand|lie", string(c, "place", "crown")), .material = material,
+    g3d_scatter o = { .place = (g3d_card_place)choice("crown|stand|lie|branch", string(c, "place", "crown")), .material = material,
                       .cells = integer(c, "cells", cells ? cells : 1), .count = integer(c, "count", 1),
                       .seed = integer(c, "seed", 1), .size = number(c, "size", 1), .vary = number(c, "vary", 0.3f) };
+    if (get(c, "plant")) {
+        int plant = choice(PLANTS, string(c, "plant", "leaves")) + 1;
+        const int *plants = scene->materials[material].plants;
+        if (get(c, "cells") || (plants[0] != plant && plants[1] != plant))
+            return g3d_fail("material '%s' has no %s; add them with 'with' in 'cutout'", scene->materials[material].name,
+                            string(c, "plant", ""));
+        if (plants[0] != plants[1]) {
+            o.first = plants[0] == plant ? 0 : 2;
+            o.last = o.first + 1;
+        }
+    }
     g3d_mesh cards = g3d_mesh_new();
     cards.uv_method = G3D_UV_IMPORTED;
     float empty = 0;
@@ -1196,7 +1242,7 @@ static bool run_scatter(g3d_session *session, const cJSON *c, cJSON *result)
     cards.uv_valid = true;
     int root = on->root;
     /* A crown's shape only says where the leaves go. */
-    if (!boolean(c, "keep", o.place != G3D_CROWN))
+    if (!boolean(c, "keep", o.place != G3D_CROWN && o.place != G3D_BRANCH))
         g3d_scene_remove_object(scene, (int)(on - scene->objects));
     g3d_object *object = g3d_scene_add_object(scene, name, cards);
     object->root = root;
@@ -2316,8 +2362,11 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
         model_count++;
     }
     g3d_mesh *collisions = NULL;
-    ok = ok && make_collisions(scene, use, choice("none|hull|box|per_object", string(c, "collision", "hull")),
+    bool *solid = NULL;
+    ok = ok && (!get(c, "collision_from") || find_objects(session, get(c, "collision_from"), &solid));
+    ok = ok && make_collisions(scene, solid ? solid : use, choice("none|hull|box|per_object", string(c, "collision", "hull")),
                                !get(c, "collision"), &collisions, &collision_count, result);
+    free(solid);
     int pivot = choice("keep|base|center", string(c, "pivot", "keep"));
     if (ok && pivot)
         move_pivot(scene, models, model_count, collisions, collision_count, pivot);
@@ -2545,6 +2594,8 @@ typedef struct {
 #define AXIS(text) { "axis", CHOICE, false, 0, 0, "x|y|z", text }
 #define SURFACE_PARAMETERS \
     { "pattern", CHOICE, true, 0, 0, PATTERNS, "rough suits stone, plaster, rust and soil. planks has grain along U, bark along V. metal is lightly scratched." }, \
+    { "patches", NUMBER, false, 0, 1, NULL, "Share of the surface covered by rust, moss or bare spots. 0.2 is weathered, 0.6 is neglected. Default 0." }, \
+    { "patch_color", COLOR, false, 0, 0, NULL, "Default rust; try #4d5a2b for moss." }, \
     { "color", COLOR, false, 0, 0, NULL, "Main color, like #a8743f." }, \
     { "color2", COLOR, false, 0, 0, NULL, "Color of joints, dirt and grain." }, \
     { "roughness", NUMBER, false, 0, 1, NULL, "0 is a mirror, 1 is chalk. Default 0.75, metal 0.45." }, \
@@ -2672,7 +2723,7 @@ P strip_parameters[] = {
 P assign_parameters[] = { OBJECTS, SELECT,
     { "material", STRING, true, 0, 0, NULL, "Name of the material." },
     { "strip", STRING, false, 0, 0, NULL, "Trim sheets: fits each face's height to this strip, repeating along its length. Neighbouring faces continue it." },
-    { "along", CHOICE, false, 0, 0, "x|y|z", "Trim sheets: the way the strip runs. Default: each face's longest edge." }, END };
+    { "along", CHOICE, false, 0, 0, "x|y|z|around", "Trim sheets: the way the strip runs. around is level, in a ring about the object's upright middle: for bricks on round walls and wells. Default: each face's longest edge, which is upright on many round shapes." }, END };
 P boolean_parameters[] = {
     { "object", STRING, true, 0, 0, NULL, "The object that is changed. It must be closed." },
     { "type", CHOICE, true, 0, 0, "subtract|union|intersect", "subtract cuts the others out. union joins them and removes what is hidden inside. intersect keeps only what they share." },
@@ -2681,6 +2732,9 @@ P boolean_parameters[] = {
 P cutout_parameters[] = {
     { "name", STRING, true, 0, 0, NULL, "Name of the material." },
     { "pattern", CHOICE, true, 0, 0, CUTOUTS, "leaves, needles and grass hold 4 different twigs or tufts for 'scatter'. The rest are for 'decal': stain runs down from the top, stripes and arrow are worn paint." },
+    { "with", CHOICE, false, 0, 0, PLANTS, "A second kind of plant in the same image, which saves a draw call. Pick one with 'plant' in 'scatter'." },
+    { "with_color", COLOR, false, 0, 0, NULL, "Main color of the second plant." },
+    { "with_color2", COLOR, false, 0, 0, NULL, "Mixed in from leaf to leaf." },
     { "color", COLOR, false, 0, 0, NULL, "Main color." },
     { "color2", COLOR, false, 0, 0, NULL, "Mixed in from leaf to leaf, or the other stripes." },
     { "roughness", NUMBER, false, 0, 1, NULL, "Default 0.75 for plants, else 0.85." },
@@ -2691,12 +2745,13 @@ P scatter_parameters[] = {
     { "name", STRING, true, 0, 0, NULL, "Name of the new object that holds the cards." },
     { "object", STRING, true, 0, 0, NULL, "The shape they go on." }, SELECT,
     { "material", STRING, true, 0, 0, NULL, "From 'cutout', or any with a see-through color image." },
-    { "place", CHOICE, false, 0, 0, "crown|stand|lie", "crown fills the shape with leaves and then removes it: use a rough ball. stand is for grass, upright on the surface. lie is for ivy and fallen leaves, flat against it. Default crown." },
+    { "place", CHOICE, false, 0, 0, "crown|stand|lie|branch", "crown fills the shape with leaves and then removes it: use a rough ball. stand is for grass, upright on the surface. lie is for ivy and fallen leaves, flat against it. branch is for pines: twigs reach from the upright middle to the shape, drooping, and the shape is removed: use one tall cone, needles, 150 or so. Default crown." },
     { "count", INTEGER, true, 1, 5000, NULL, "Number of cards; each costs 4 to 8 triangles, or half that with lie. 40 to 90 make a tree for a phone." },
     { "size", NUMBER, true, 1e-3, 1e3, NULL, "Metres across a whole twig or tuft. Large cards look fuller for less: about 0.6 times the crown's width." },
     { "vary", NUMBER, false, 0, 0.9, NULL, "How much sizes differ. Default 0.3." },
+    { "plant", CHOICE, false, 0, 0, PLANTS, "Which plant to use of a 'cutout' made with 'with'. Default: both mixed." },
     { "cells", INTEGER, false, 1, 8, NULL, "Drawings along each side of the image. Known for 'cutout'; else 1." },
-    { "keep", BOOLEAN, false, 0, 0, NULL, "Keep the shape. Default true, but false for crown." },
+    { "keep", BOOLEAN, false, 0, 0, NULL, "Keep the shape. Default true, but false for crown and branch." },
     { "seed", INTEGER, false, 0, 1000000, NULL, "Changes the arrangement." }, END };
 P decal_parameters[] = {
     { "name", STRING, true, 0, 0, NULL, "Name of the new object." },
@@ -2762,6 +2817,7 @@ P export_parameters[] = {
     { "impostor", BOOLEAN, false, 0, 0, NULL, "Add a last version of 8 triangles: two crossed pictures of the asset. For trees and buildings that are seen from afar. Default false." },
     { "impostor_size", INTEGER, false, 64, 2048, NULL, "Pixels of its image, which holds 4 sides; a power of two. Default 512." },
     { "collision", CHOICE, false, 0, 0, "none|hull|box|per_object", "Default hull. per_object suits shapes with gaps, like a table." },
+    { "collision_from", NAMES, false, 0, 0, NULL, "Objects that the collision follows. They need not be in the export: simple boxes keep a doorway open, and leaving out a door lets it move. Default: the exported objects." },
     { "max_triangles", INTEGER, false, 4, 500000, NULL, "Default 5000. Above it the model is simplified." },
     { "max_texture", INTEGER, false, 16, 4096, NULL, "Pixels. Default 1024. Larger textures are scaled down." },
     { "pivot", CHOICE, false, 0, 0, "keep|base|center", "Where the asset's origin goes. base is the middle of the bottom. Default keep." }, END };

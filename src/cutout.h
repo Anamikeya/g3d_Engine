@@ -12,6 +12,9 @@ typedef struct {
     float roughness;
     float wear; /* paint that has come off stripes and arrows */
     int seed;
+    bool mixed;               /* the lower half of the image holds other plants */
+    g3d_cutout_pattern other;
+    uint32_t other_color, other_color2;
 } g3d_cutout;
 
 /* Different drawings along each side of the image: 2 for plants, 1 for others. */

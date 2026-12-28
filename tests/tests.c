@@ -197,7 +197,7 @@ static void test_uv(void)
 
 static void test_textures(void)
 {
-    g3d_surface surface = { G3D_PLANKS, 0xffffff, 0x000000, 0.5f, 0, 0.5f, 4, 1, 1 };
+    g3d_surface surface = { .pattern = G3D_PLANKS, .color = 0xffffff, .roughness = 0.5f, .bump = 0.5f, .repeat = 4, .seed = 1, .height = 1 };
     for (int pattern = G3D_ROUGH; pattern <= G3D_CHECKER; pattern++) {
         surface.pattern = (g3d_pattern)pattern;
         g3d_image *images[G3D_SET_COUNT], *decoded;
@@ -462,6 +462,65 @@ static void test_compression(void)
         g3d_scene_free(&scene);
     }
     free(file);
+    g3d_session_free(&s);
+}
+
+/* What the quality test with ten assets led to: weathering, level bricks, two plants in one image, branches, and
+   collision from other objects. */
+static void test_quality(void)
+{
+    g3d_session s = g3d_session_new("test_output", true);
+    expect_ok(&s, "[{\"op\":\"surface\",\"name\":\"steel\",\"pattern\":\"metal\",\"size\":128,\"patches\":0.4,\"patch_color\":\"#00ff00\"},"
+        "{\"op\":\"surface\",\"name\":\"bricks\",\"pattern\":\"bricks\",\"size\":64},"
+        "{\"op\":\"trim_sheet\",\"name\":\"kit\",\"size\":128,\"strips\":[{\"name\":\"a\",\"pattern\":\"bricks\"},{\"name\":\"b\",\"pattern\":\"rough\"}]},"
+        "{\"op\":\"cutout\",\"name\":\"plants\",\"pattern\":\"leaves\",\"with\":\"grass\",\"size\":128},"
+        "{\"op\":\"add\",\"name\":\"wall\",\"shape\":\"cylinder\",\"radius\":0.5,\"height\":2,\"segments\":12,\"at\":[3,1,0]},"
+        "{\"op\":\"assign\",\"material\":\"kit\",\"strip\":\"a\",\"along\":\"around\"}]");
+    /* The patches cover about the share that was asked for, and are not metal. */
+    const g3d_image *color = s.scene.images[s.scene.materials[0].maps[G3D_MAP_COLOR]];
+    const g3d_image *surface = s.scene.images[s.scene.materials[0].maps[G3D_MAP_SURFACE]];
+    int green = 0;
+    for (int i = 0; i < 128 * 128; i++)
+        if (surface->pixels[4 * i + 2] < 128) {
+            green++;
+            CHECK(color->pixels[4 * i + 1] > color->pixels[4 * i]);
+        }
+    NEAR((float)green / (128 * 128), 0.4f, 0.06f);
+    const g3d_mesh *wall = &s.scene.objects[0].mesh;
+    for (int f = 0; f < wall->face_count; f++) {
+        NEAR(wall->faces[f].along.y, 0, 1e-5);
+        NEAR(g3d_dot(wall->faces[f].along, g3d_face_normal(wall, f)), 0, 1e-4);
+    }
+
+    expect_ok(&s, "[{\"op\":\"scatter\",\"name\":\"tufts\",\"object\":\"wall\",\"select\":\"top\",\"material\":\"plants\",\"plant\":\"grass\","
+        "\"place\":\"stand\",\"count\":12,\"size\":0.3},"
+        "{\"op\":\"add\",\"name\":\"cone\",\"shape\":\"cone\",\"radius\":1,\"height\":4,\"at\":[0,2,0]},"
+        "{\"op\":\"scatter\",\"name\":\"pine\",\"object\":\"cone\",\"material\":\"plants\",\"place\":\"branch\",\"count\":60,\"size\":2}]");
+    CHECK(s.scene.object_count == 3);
+    if (s.scene.object_count == 3) {
+        const g3d_mesh *tufts = &s.scene.objects[1].mesh;
+        for (int c = 0; c < tufts->corner_count; c++)
+            CHECK(tufts->corners[c].uv.y >= 0.5f - 1e-4f);
+        g3d_bounds b = g3d_mesh_bounds(&s.scene.objects[2].mesh);
+        CHECK(b.max.x < 1.4f && b.min.x > -1.4f && b.max.y < 4.4f && b.min.y > -0.6f);
+    }
+
+    cJSON *answer = run(&s, "[{\"op\":\"add\",\"name\":\"low\",\"shape\":\"box\",\"at\":[3,0.5,0]},"
+        "{\"op\":\"export\",\"file\":\"wall.glb\",\"object\":\"wall\",\"collision\":\"box\",\"collision_from\":\"low\"}]");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+    cJSON_Delete(answer);
+    static const char *const wrong[] = {
+        "[{\"op\":\"export\",\"file\":\"x.glb\",\"collision_from\":\"nothing\"}]",
+        "[{\"op\":\"surface\",\"name\":\"x\",\"pattern\":\"rough\",\"patches\":2}]",
+        "[{\"op\":\"cutout\",\"name\":\"x\",\"pattern\":\"cracks\",\"with\":\"grass\"}]",
+        "[{\"op\":\"cutout\",\"name\":\"x\",\"pattern\":\"grass\",\"with\":\"grass\"}]",
+        "[{\"op\":\"scatter\",\"name\":\"x\",\"object\":\"wall\",\"material\":\"plants\",\"plant\":\"needles\",\"count\":3,\"size\":1}]",
+    };
+    for (int i = 0; i < 5; i++) {
+        answer = run(&s, wrong[i]);
+        CHECK(!cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+        cJSON_Delete(answer);
+    }
     g3d_session_free(&s);
 }
 
@@ -1026,6 +1085,7 @@ int main(void)
     test_commands();
     test_export();
     test_compression();
+    test_quality();
     test_bake();
     test_boolean();
     test_cards();

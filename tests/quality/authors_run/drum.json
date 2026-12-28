@@ -1,0 +1,25 @@
+[
+ [
+  {"op": "surface", "name": "steel", "pattern": "metal", "color": "#35586e", "color2": "#7a4222", "metallic": 0, "roughness": 0.6, "bump": 0.6, "patches": 0.3, "patch_color": "#7a4526"},
+  {"op": "surface", "name": "rust", "pattern": "rough", "color": "#7b4424", "color2": "#3a2012", "repeat": 4},
+  {"op": "cutout", "name": "stripe", "pattern": "stripes", "color": "#d8a91c", "color2": "#1d1b19", "wear": 0.5},
+  {"op": "add", "name": "drum", "shape": "lathe", "segments": 24, "points": [[0.27, 0.02], [0.29, 0], [0.295, 0.02], [0.285, 0.04], [0.285, 0.28], [0.3, 0.3], [0.285, 0.32], [0.285, 0.58], [0.3, 0.6], [0.285, 0.62], [0.285, 0.86], [0.295, 0.88], [0.29, 0.9], [0.27, 0.88]]},
+  {"op": "assign", "material": "steel"},
+  {"op": "subdivide", "object": "drum", "smooth": false},
+  {"op": "deform", "object": "drum", "type": "roughen", "amount": 0.035, "size": 0.3},
+  {"op": "assign", "material": "rust", "select": "top"},
+  {"op": "add", "name": "bung", "shape": "cylinder", "radius": 0.035, "height": 0.03, "segments": 10, "at": [0.15, 0.885, 0]},
+  {"op": "assign", "object": "bung", "material": "rust"},
+  {"op": "join", "object": ["drum", "bung"]},
+  {"op": "render", "view": ["iso", "front"], "size": 512}
+ ],
+ [
+  {"op": "bake", "object": "drum", "name": "drum_mat", "wear": 0.5, "wear_color": "#7a4526", "dirt": 0.6, "dirt_color": "#2c1a10", "size": 1024},
+  {"op": "decal", "name": "haz", "object": "drum", "material": "stripe", "at": [0, 0.45, 0.29], "size": [0.36, 0.16], "depth": 0.1},
+  {"op": "render", "view": ["iso", "front"], "size": 512}
+ ],
+ [
+  {"op": "inspect"},
+  {"op": "export", "file": "drum.glb", "pivot": "base"}
+ ]
+]

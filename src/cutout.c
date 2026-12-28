@@ -280,16 +280,18 @@ void g3d_cutout_images(const char *name, const g3d_cutout *o, int size, g3d_imag
     g3d_image_set(name, size, out);
     drawing d = { .size = cell * fine };
     size_t count = (size_t)d.size * (size_t)d.size;
-    for (int k = 0; k < 3; k++) {
-        d.color[k] = (float)(o->color >> (16 - 8 * k) & 255) / 255;
-        d.color2[k] = (float)(o->color2 >> (16 - 8 * k) & 255) / 255;
-    }
     d.dots = g3d_alloc(count, sizeof *d.dots);
     for (int c = 0; c < cells * cells; c++) {
         memset(d.dots, 0, count * sizeof *d.dots);
         d.random = g3d_hash((uint32_t)(o->seed * 97 + c));
         d.strokes = 0;
-        switch (o->pattern) {
+        bool other = o->mixed && c / cells;
+        uint32_t color = other ? o->other_color : o->color, color2 = other ? o->other_color2 : o->color2;
+        for (int k = 0; k < 3; k++) {
+            d.color[k] = (float)(color >> (16 - 8 * k) & 255) / 255;
+            d.color2[k] = (float)(color2 >> (16 - 8 * k) & 255) / 255;
+        }
+        switch (other ? o->other : o->pattern) {
         case G3D_LEAVES: draw_leaves(&d); break;
         case G3D_NEEDLES: draw_needles(&d); break;
         case G3D_GRASS: draw_grass(&d); break;

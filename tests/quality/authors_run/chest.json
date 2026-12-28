@@ -1,0 +1,44 @@
+[
+ [
+  {"op": "trim_sheet", "name": "kit", "covers": 0.8, "strips": [{"name": "wood", "pattern": "planks", "height": 4, "color": "#74502f", "color2": "#22160c", "repeat": 4, "bump": 0.9}, {"name": "iron", "pattern": "metal", "color": "#66635f", "color2": "#6b3d20", "roughness": 0.6, "bump": 0.8}, {"name": "brass", "pattern": "metal", "color": "#b08a3c", "color2": "#5a4018", "roughness": 0.4}]}
+ ],
+ [
+  {"op": "add", "name": "base", "shape": "box", "size": [0.9, 0.4, 0.55], "at": [0, 0.2, 0]},
+  {"op": "bevel", "object": "base", "amount": 0.012},
+  {"op": "inset", "object": "base", "select": {"direction": "top", "angle": 10}, "amount": 0.04},
+  {"op": "extrude", "object": "base", "select": "last", "distance": -0.34},
+  {"op": "assign", "object": "base", "material": "kit", "strip": "wood", "along": "x"},
+  {"op": "add", "name": "lid", "shape": "cylinder", "radius": 0.275, "height": 0.9, "segments": 16, "rotate": [0, 0, 90], "at": [0, 0.4, 0]},
+  {"op": "add", "name": "cut", "shape": "box", "size": [2, 0.5, 2], "at": [0, 0.15, 0]},
+  {"op": "boolean", "object": "lid", "type": "subtract", "with": "cut"},
+  {"op": "transform", "object": "lid", "move": [0, 0.002, 0]},
+  {"op": "assign", "object": "lid", "material": "kit", "strip": "wood", "along": "x"},
+  {"op": "add", "name": "b1", "shape": "box", "size": [0.06, 0.41, 0.57], "at": [-0.3, 0.205, 0]},
+  {"op": "bevel", "object": "b1", "amount": 0.006},
+  {"op": "array", "object": "b1", "count": 2, "move": [0.6, 0, 0]},
+  {"op": "assign", "object": "b1", "material": "kit", "strip": "iron"},
+  {"op": "add", "name": "l1", "shape": "cylinder", "radius": 0.285, "height": 0.06, "segments": 16, "rotate": [0, 0, 90], "at": [-0.3, 0.402, 0]},
+  {"op": "add", "name": "cut", "shape": "box", "size": [2, 0.5, 2], "at": [0, 0.15, 0]},
+  {"op": "boolean", "object": "l1", "type": "subtract", "with": "cut"},
+  {"op": "array", "object": "l1", "count": 2, "move": [0.6, 0, 0]},
+  {"op": "assign", "object": "l1", "material": "kit", "strip": "iron"},
+  {"op": "add", "name": "lock", "shape": "box", "size": [0.11, 0.13, 0.03], "at": [0, 0.4, 0.285]},
+  {"op": "bevel", "object": "lock", "amount": 0.008},
+  {"op": "assign", "object": "lock", "material": "kit", "strip": "brass"},
+  {"op": "join", "object": ["lid", "l1", "lock"]},
+  {"op": "join", "object": ["base", "b1"]},
+  {"op": "render", "view": ["iso", "front"], "size": 512}
+ ],
+ [
+  {"op": "skeleton", "joints": [{"name": "chest", "at": [0, 0, 0]}, {"name": "hinge", "parent": "chest", "at": [0, 0.402, -0.275]}]},
+  {"op": "attach", "object": "base", "weights": "chest"},
+  {"op": "attach", "object": "lid", "weights": "hinge"},
+  {"op": "animate", "name": "open", "motion": "open", "joint": "hinge", "angle": -100},
+  {"op": "shadow", "reach": 0.15},
+  {"op": "render", "clip": "open", "time": [0, 0.5, 1], "size": 512}
+ ],
+ [
+  {"op": "inspect"},
+  {"op": "export", "file": "chest.glb", "pivot": "base"}
+ ]
+]

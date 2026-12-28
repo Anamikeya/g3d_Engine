@@ -1,0 +1,21 @@
+[
+  {"op": "trim_sheet", "name": "kit", "strips": [{"patches": 0.25, "patch_color": "#4d5a2b", "name": "rough", "pattern": "rough", "height": 3, "repeat": 3, "color": "#8d8878", "color2": "#54503f", "roughness": 0.9, "bump": 1}, {"name": "stone", "pattern": "bricks", "height": 2, "repeat": 2, "color": "#8d8878", "color2": "#4a463c", "roughness": 0.9, "bump": 1}], "covers": 1.6},
+  {"op": "cutout", "name": "leaves", "pattern": "leaves", "color": "#33561f", "color2": "#5f7f33", "with": "grass"},
+  {"op": "add", "name": "plinth", "shape": "box", "size": [1.1, 0.35, 1.1], "at": [0, 0.175, 0]},
+  {"op": "bevel", "object": "plinth", "amount": 0.03},
+  {"op": "add", "name": "base", "shape": "lathe", "segments": 16, "points": [[0.5, 0.35], [0.5, 0.45], [0.44, 0.5], [0.42, 0.56]]},
+  {"op": "add", "name": "shaft", "shape": "cylinder", "radius": 0.38, "top": 0.34, "height": 2.4, "segments": 16, "at": [0, 1.75, 0]},
+  {"op": "add", "name": "cut", "shape": "box", "size": [2, 1, 2], "at": [0.1, 3.05, 0], "rotate": [14, 0, -24]},
+  {"op": "deform", "object": "cut", "type": "roughen", "amount": 0.0},
+  {"op": "boolean", "object": "shaft", "type": "subtract", "with": "cut"},
+  {"op": "add", "name": "chunk", "shape": "cylinder", "radius": 0.34, "height": 0.55, "segments": 14, "rotate": [90, 35, 0], "at": [0.95, 0.3, 0.35]},
+  {"op": "assign", "material": "kit", "strip": "rough"},
+  {"op": "assign", "object": "plinth", "material": "kit", "strip": "stone"},
+  {"op": "scatter", "name": "ivy", "object": "shaft", "material": "leaves", "plant": "leaves", "place": "lie", "select": {"direction": [-1, 0, 0.6], "angle": 60}, "count": 45, "size": 0.6},
+  {"op": "scatter", "name": "ivy2", "object": "plinth", "material": "leaves", "plant": "leaves", "place": "lie", "select": "top", "count": 12, "size": 0.5},
+  {"op": "add", "name": "ground", "shape": "cylinder", "radius": 1.2, "height": 0.02, "segments": 12},
+  {"op": "scatter", "name": "grass", "object": "ground", "select": "top", "material": "leaves", "plant": "grass", "place": "stand", "count": 24, "size": 0.45, "keep": false},
+  {"op": "shadow"},
+  {"op": "render", "view": ["iso", "front"], "size": 512, "file": "ruin.png"},
+  {"op": "export", "file": "ruin.glb", "pivot": "base"}
+]

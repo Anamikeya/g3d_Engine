@@ -1,0 +1,35 @@
+[
+ [
+  {"op": "trim_sheet", "name": "kit", "strips": [{"name": "stone", "pattern": "bricks", "height": 4, "repeat": 4, "color": "#8d8878", "color2": "#4a463c", "roughness": 0.9, "bump": 1}, {"name": "wood", "pattern": "planks", "height": 3, "repeat": 3, "color": "#75553a", "color2": "#24180e", "bump": 0.9}, {"name": "iron", "pattern": "metal", "height": 1, "color": "#5d5b58", "color2": "#6b3d20", "roughness": 0.55, "bump": 0.7}], "covers": 1.6},
+  {"op": "add", "name": "arch", "shape": "prism", "depth": 0.4, "points": [[-0.95, 0], [0.95, 0], [0.95, 1.75], [0.904, 2.044], [0.769, 2.308], [0.558, 2.519], [0.294, 2.654], [0.0, 2.7], [-0.294, 2.654], [-0.558, 2.519], [-0.769, 2.308], [-0.904, 2.044], [-0.95, 1.75]]},
+  {"op": "add", "name": "hole", "shape": "prism", "depth": 1, "points": [[-0.6, -0.1], [0.6, -0.1], [0.6, 1.75], [0.571, 1.935], [0.485, 2.103], [0.353, 2.235], [0.185, 2.321], [0.0, 2.35], [-0.185, 2.321], [-0.353, 2.235], [-0.485, 2.103], [-0.571, 1.935], [-0.6, 1.75]]},
+  {"op": "assign", "object": ["arch", "hole"], "material": "kit", "strip": "stone"},
+  {"op": "boolean", "object": "arch", "type": "subtract", "with": "hole"},
+  {"op": "bevel", "object": "arch", "amount": 0.02},
+  {"op": "add", "name": "leaf", "shape": "prism", "depth": 0.08, "at": [0, 0, 0.02], "points": [[-0.59, 0.01], [0.59, 0.01], [0.59, 1.75], [0.561, 1.932], [0.477, 2.097], [0.347, 2.227], [0.182, 2.311], [0.0, 2.34], [-0.182, 2.311], [-0.347, 2.227], [-0.477, 2.097], [-0.561, 1.932], [-0.59, 1.75]]},
+  {"op": "assign", "object": "leaf", "material": "kit", "strip": "wood", "along": "y"},
+  {"op": "add", "name": "strap", "shape": "box", "size": [0.95, 0.08, 0.1], "at": [-0.1, 0.5, 0.02]},
+  {"op": "bevel", "object": "strap", "amount": 0.008},
+  {"op": "array", "object": "strap", "count": 2, "move": [0, 1.1, 0]},
+  {"op": "add", "name": "ring", "shape": "torus", "radius": 0.07, "thickness": 0.012, "segments": 14, "sides": 6, "rotate": [90, 0, 0], "at": [0.42, 1.05, 0.085]},
+  {"op": "add", "name": "plate", "shape": "cylinder", "radius": 0.05, "height": 0.02, "segments": 10, "rotate": [90, 0, 0], "at": [0.42, 1.12, 0.065]},
+  {"op": "assign", "object": ["strap", "ring", "plate"], "material": "kit", "strip": "iron"},
+  {"op": "join", "object": ["leaf", "strap", "ring", "plate"]},
+  {"op": "shadow"},
+  {"op": "render", "view": ["iso", "front"], "size": 512}
+ ],
+ [
+  {"op": "add", "name": "side", "shape": "box", "size": [0.35, 1.75, 0.4], "at": [-0.775, 0.875, 0]},
+  {"op": "add", "name": "side_r", "shape": "box", "size": [0.35, 1.75, 0.4], "at": [0.775, 0.875, 0]},
+  {"op": "add", "name": "top", "shape": "box", "size": [1.9, 0.4, 0.4], "at": [0, 2.5, 0]},
+  {"op": "skeleton", "joints": [{"name": "frame", "at": [0, 0, 0]}, {"name": "hinge", "parent": "frame", "at": [-0.59, 0, 0.02]}]},
+  {"op": "attach", "object": "arch", "weights": "frame"},
+  {"op": "attach", "object": "leaf", "weights": "hinge"},
+  {"op": "animate", "name": "open", "motion": "open", "joint": "hinge", "axis": "y", "angle": -95},
+  {"op": "render", "clip": "open", "time": [0.4, 0.8], "size": 512}
+ ],
+ [
+  {"op": "inspect"},
+  {"op": "export", "file": "door.glb", "pivot": "base", "collision": "per_object", "collision_from": ["side", "side_r", "top"], "object": ["arch", "leaf"]}
+ ]
+]

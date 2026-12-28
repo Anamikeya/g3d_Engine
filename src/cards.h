@@ -5,12 +5,13 @@
 
 #include "scene.h"
 
-typedef enum { G3D_CROWN, G3D_STAND, G3D_LIE } g3d_card_place;
+typedef enum { G3D_CROWN, G3D_STAND, G3D_LIE, G3D_BRANCH } g3d_card_place;
 
 typedef struct {
     g3d_card_place place;
     int material, cells; /* drawings along each side of its image */
     int count, seed;
+    int first, last;     /* the drawings to use; last 0 takes all */
     float size, vary;    /* metres, and how much sizes differ, 0 to 1 */
 } g3d_scatter;
 
