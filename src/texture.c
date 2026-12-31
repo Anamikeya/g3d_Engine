@@ -131,6 +131,18 @@ static sample pattern_at(const g3d_surface *s, float u, float v, float aspect, f
         return out;
     }
 
+    if (s->pattern == G3D_WOOD) {
+        /* Rings cut lengthwise: wavy bands that never quite line up. */
+        int slow = (wide + 3) / 4;
+        float bend = layered_noise(u, v, slow, rows, seed + 20);
+        float bands = 0.5f + 0.5f * sinf(2 * G3D_PI * ((float)rows * 2 * v + 3 * bend));
+        float grain = layered_noise(u, v, wide, rows * 20, seed + 60);
+        out.dirt = g3d_clamp(0.3f * bands + 0.6f * grain - 0.12f + 0.3f * (broad - 0.5f), 0, 1);
+        out.height = 0.8f + 0.2f * (grain - 0.5f) - 0.08f * bands;
+        out.gloss = 0.5f * (grain - 0.5f) + 0.2f * bands;
+        return out;
+    }
+
     bool bricks = s->pattern == G3D_BRICKS;
     int row = (int)(v * (float)rows);
     /* Bricks are twice as long as tall; boards run several times their width. */

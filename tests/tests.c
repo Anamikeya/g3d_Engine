@@ -509,14 +509,37 @@ static void test_quality(void)
         "{\"op\":\"export\",\"file\":\"wall.glb\",\"object\":\"wall\",\"collision\":\"box\",\"collision_from\":\"low\"}]");
     CHECK(cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
     cJSON_Delete(answer);
+    /* What agents that saw the engine for the first time stumbled over is now said in the result. */
+    answer = run(&s, "[{\"op\":\"clear\"},{\"op\":\"surface\",\"name\":\"beam\",\"pattern\":\"wood\",\"size\":64},"
+        "{\"op\":\"material\",\"name\":\"lamp\",\"emissive\":\"#ffffff\"},"
+        "{\"op\":\"add\",\"name\":\"box\",\"shape\":\"box\"},{\"op\":\"assign\",\"material\":\"beam\"},"
+        "{\"op\":\"assign\",\"material\":\"lamp\",\"select\":\"top\"},"
+        "{\"op\":\"add\",\"name\":\"ball\",\"shape\":\"sphere\",\"at\":[0,2,0]},{\"op\":\"assign\",\"object\":\"ball\",\"material\":\"beam\"},"
+        "{\"op\":\"shade\",\"object\":\"ball\",\"angle\":80},{\"op\":\"join\",\"object\":[\"box\",\"ball\"]},"
+        "{\"op\":\"render\",\"size\":64,\"zoom\":4,\"target\":[0,2,0]},"
+        "{\"op\":\"bake\",\"object\":\"box\",\"name\":\"baked\",\"size\":64,\"samples\":4}]");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+    cJSON *results = cJSON_GetObjectItem(answer, "results");
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetArrayItem(results, 9), "warnings")) == 1);
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetArrayItem(results, 11), "warnings")) == 1);
+    cJSON_Delete(answer);
+    /* Sixteen thin fins cannot survive with a quarter of the triangles. */
+    answer = run(&s, "[{\"op\":\"clear\"},{\"op\":\"add\",\"name\":\"fin\",\"shape\":\"cylinder\",\"radius\":0.06,\"height\":1,\"segments\":6},"
+        "{\"op\":\"array\",\"object\":\"fin\",\"count\":16,\"move\":[0.2,0,0]},{\"op\":\"export\",\"file\":\"fins.glb\",\"lods\":3}]");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(answer, "results"), 3), "warnings")) > 0);
+    cJSON_Delete(answer);
+    expect_ok(&s, "[{\"op\":\"clear\"},{\"op\":\"cutout\",\"name\":\"plants\",\"pattern\":\"leaves\",\"size\":64},"
+        "{\"op\":\"add\",\"name\":\"wall\",\"shape\":\"box\"}]");
     static const char *const wrong[] = {
+        "[{\"op\":\"trim_sheet\",\"name\":\"x\",\"strips\":[{\"name\":\"a\",\"pattern\":\"wood\",\"height\":0.01},{\"name\":\"b\",\"pattern\":\"wood\"}]}]",
         "[{\"op\":\"export\",\"file\":\"x.glb\",\"collision_from\":\"nothing\"}]",
         "[{\"op\":\"surface\",\"name\":\"x\",\"pattern\":\"rough\",\"patches\":2}]",
         "[{\"op\":\"cutout\",\"name\":\"x\",\"pattern\":\"cracks\",\"with\":\"grass\"}]",
         "[{\"op\":\"cutout\",\"name\":\"x\",\"pattern\":\"grass\",\"with\":\"grass\"}]",
         "[{\"op\":\"scatter\",\"name\":\"x\",\"object\":\"wall\",\"material\":\"plants\",\"plant\":\"needles\",\"count\":3,\"size\":1}]",
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         answer = run(&s, wrong[i]);
         CHECK(!cJSON_IsTrue(cJSON_GetObjectItem(answer, "ok")));
         cJSON_Delete(answer);

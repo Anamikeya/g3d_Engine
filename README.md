@@ -57,7 +57,11 @@ The same character with the ready-made walk, and a chest that opens
 - **Compression:** KTX2 textures and packed meshes, for files under half the size.
 - **Import:** GLB and glTF models with their skeleton and animation.
 
-[docs/PROMPTS.md](docs/PROMPTS.md) has the plan. What is left is a [quality test](docs/QUALITY.md) with fresh agents.
+In a [test with ten new agents](docs/QUALITY.md), 9 made an asset that passes every check:
+
+![Ten assets made by agents that had never seen the engine](docs/images/quality_agents.png)
+
+[docs/PROMPTS.md](docs/PROMPTS.md) has the plan the engine was built from.
 
 ## Build
 

@@ -750,6 +750,12 @@ static bool run_join(g3d_session *session, const cJSON *c, cJSON *result)
         free(use);
         return g3d_fail("join needs at least two different objects");
     }
+    bool mixed = false;
+    for (int i = into; i < scene->object_count; i++)
+        mixed = mixed || (use[i] && scene->objects[i].mesh.smooth_angle > scene->objects[into].mesh.smooth_angle + 10);
+    if (mixed)
+        put_warning(result, "the first object's 'shade' angle of %g now holds for all, so rounded parts can look faceted; change it with 'shade'",
+                    scene->objects[into].mesh.smooth_angle);
     for (int i = scene->object_count - 1; i > into; i--)
         if (use[i]) {
             g3d_mesh_append(&scene->objects[into].mesh, &scene->objects[i].mesh);
@@ -959,14 +965,14 @@ static bool run_material(g3d_session *session, const cJSON *c, cJSON *result)
     return true;
 }
 
-#define PATTERNS "rough|planks|bricks|metal|checker|gradient|bark"
+#define PATTERNS "rough|planks|bricks|metal|checker|gradient|bark|wood"
 
 static g3d_surface read_surface(const cJSON *c, int seed)
 {
     g3d_surface s = { 0 };
     s.pattern = (g3d_pattern)choice(PATTERNS, string(c, "pattern", "rough"));
     bool metal = s.pattern == G3D_METAL;
-    static const int repeats[] = { 6, 5, 8, 2, 8, 1, 8 };
+    static const int repeats[] = { 6, 5, 8, 2, 8, 1, 8, 2 };
     s.color = color_code(c, "color", metal ? "#9a9a98" : "#8d8272");
     s.color2 = color_code(c, "color2", metal ? "#5d4a3a" : "#4a4138");
     s.roughness = number(c, "roughness", metal ? 0.45f : 0.75f);
@@ -1052,7 +1058,9 @@ static bool run_trim_sheet(g3d_session *session, const cJSON *c, cJSON *result)
     }
     for (int i = 0; i < count; i++)
         if (surfaces[i].height / total < 4 * G3D_STRIP_PADDING)
-            return g3d_fail("strip %d is too thin; raise its 'height'", i);
+            return g3d_fail("strip '%s' is too thin; raise its 'height' to %.2g or more, or lower the others",
+                            string(cJSON_GetArrayItem(strips, i), "name", ""),
+                            4 * G3D_STRIP_PADDING * (total - surfaces[i].height) / (1 - 4 * G3D_STRIP_PADDING) + 0.005f);
     int material = surface_material(session, name, surfaces, count, size);
     if (material < 0)
         return false;
@@ -1782,6 +1790,22 @@ static bool run_bake(g3d_session *session, const cJSON *c, cJSON *result)
     /* The shadows go into the texture, so they must not be counted twice. */
     float shadow = scene->shadow;
     scene->shadow = 0;
+    const char *glow = NULL, *clear = NULL;
+    for (int i = 0; i < scene->object_count; i++)
+        for (int f = 0; use[i] && f < scene->objects[i].mesh.face_count; f++) {
+            int m = scene->objects[i].mesh.faces[f].material;
+            if (m < 0)
+                continue;
+            const g3d_material *material = &scene->materials[m];
+            if (material->emissive[0] + material->emissive[1] + material->emissive[2] > 0)
+                glow = material->name;
+            if (material->alpha != G3D_OPAQUE)
+                clear = material->name;
+        }
+    if (glow)
+        put_warning(result, "'%s' glows, which is not baked; keep the glowing faces in an object of their own", glow);
+    if (clear)
+        put_warning(result, "'%s' is see-through, but is baked solid; lay such decals on after baking", clear);
     g3d_model high = g3d_model_new(scene, use);
     use = memset(use, 0, (size_t)scene->object_count * sizeof *use);
     use[low_index] = true;
@@ -1850,9 +1874,10 @@ static bool run_inspect(g3d_session *session, const cJSON *c, cJSON *result)
             cJSON_AddItemToArray(problems, cJSON_CreateString(text));
         }
         if (check.open_edges) {
-            snprintf(text, sizeof text, "%d open edges: the inside can be seen unless the material is double-sided",
+            /* Hidden faces are often removed on purpose. */
+            snprintf(text, sizeof text, "%d open edges; fine where other parts hide them, elsewhere the inside shows",
                      check.open_edges);
-            cJSON_AddItemToArray(problems, cJSON_CreateString(text));
+            cJSON_AddStringToObject(entry, "note", text);
         }
         if (check.degenerate_faces) {
             snprintf(text, sizeof text, "%d faces have no area", check.degenerate_faces);
@@ -2239,6 +2264,7 @@ static bool run_render(g3d_session *session, const cJSON *c, cJSON *result)
         view.mode = (g3d_render_mode)choice("shaded|wireframe|uv|normals|density|weights", string(c, "mode", "shaded"));
         view.overlay = collision_count ? &collisions[0] : NULL;
         g3d_view_fit(&view, posed_count ? posed : &model, posed_count ? posed_count : 1);
+        view.center = vector(c, "target", view.center);
         int stride = size * columns * 3;
         uint8_t *image = g3d_alloc((size_t)stride * (size_t)(size * rows), 1);
         for (int i = 0; i < tiles; i++) {
@@ -2301,6 +2327,39 @@ static void move_pivot(g3d_scene *scene, g3d_model *models, int count, g3d_mesh 
         scene->joints[j].at = g3d_sub(scene->joints[j].at, origin);
 }
 
+/* The share of the asset's picture that a distance version changes clearly,
+   drawn about as small as it will be seen. */
+static float lod_difference(const g3d_scene *scene, const g3d_model *nearest, const g3d_model *lod)
+{
+    enum { SIDE = 128 };
+    static const float cameras[4][2] = { { 30, 15 }, { 120, 15 }, { 210, 15 }, { 300, 15 } };
+    const g3d_model empty = { NULL, 0 };
+    uint8_t *images = g3d_alloc(3 * SIDE * SIDE, 3);
+    uint8_t *near = images, *far = images + 3 * SIDE * SIDE, *back = far + 3 * SIDE * SIDE;
+    g3d_view view = { .size = SIDE, .zoom = 1 };
+    g3d_view_fit(&view, nearest, 1);
+    int covered = 0, changed = 0;
+    for (int i = 0; i < 4; i++) {
+        view.azimuth = cameras[i][0];
+        view.elevation = cameras[i][1];
+        g3d_render(nearest, scene, &view, near, 3 * SIDE);
+        g3d_render(lod, scene, &view, far, 3 * SIDE);
+        g3d_render(&empty, scene, &view, back, 3 * SIDE);
+        for (int p = 0; p < SIDE * SIDE; p++) {
+            int apart = 0, solid = 0;
+            for (int k = 0; k < 3; k++) {
+                int a = near[3 * p + k], b = far[3 * p + k], c = back[3 * p + k];
+                apart = abs(a - b) > apart ? abs(a - b) : apart;
+                solid |= a != c || b != c;
+            }
+            covered += solid;
+            changed += solid && apart > 45;
+        }
+    }
+    free(images);
+    return covered ? (float)changed / (float)covered : 0;
+}
+
 static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
 {
     const char *file = string(c, "file", ""), *textures = string(c, "textures", NULL);
@@ -2346,6 +2405,9 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
     models[0] = make_model(scene, use, integer(c, "max_triangles", 5000), result);
     cJSON *warnings = cJSON_CreateArray();
     bool ok = models[0].part_count || g3d_fail("there is nothing to export");
+    bool leaves = false;
+    for (int i = 0; i < scene->object_count; i++)
+        leaves = leaves || (use[i] && g3d_mesh_has_cards(&scene->objects[i].mesh));
     for (int level = 1; ok && versions && level <= integer(c, "lods", 2); level++) {
         g3d_model lod = make_lod(scene, use, &models[0], level);
         int before = g3d_model_triangles(&models[model_count - 1]), after = g3d_model_triangles(&lod);
@@ -2354,6 +2416,11 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
             g3d_model_free(&lod);
             break;
         }
+        /* Leaves are thinned out on purpose, so they always differ. */
+        float change = leaves ? 0 : lod_difference(scene, &models[0], &lod);
+        if (change > 0.17f)
+            put_warning(result, "LOD %d looks different in %.0f%% of the picture, so parts may be missing or poke through; see it "
+                                "with render and lod %d, and use fewer 'lods' if it is broken", level, 100 * change, level);
         models[model_count++] = lod;
     }
     bool impostor = ok && versions && boolean(c, "impostor", false);
@@ -2419,9 +2486,12 @@ static bool run_export(g3d_session *session, const cJSON *c, cJSON *result)
         put_vector(result, "size_m", g3d_sub(bounds.max, bounds.min));
         cJSON_AddNumberToObject(result, "materials", models[0].part_count);
         cJSON_AddNumberToObject(result, "collision_shapes", collision_count);
+        int plants = 0;
+        for (int p = 0; p < models[0].part_count; p++)
+            plants += models[0].parts[p].material >= 0 && scene->materials[models[0].parts[p].material].plants[0];
         if (models[0].part_count > 2)
-            put_warning(result, "%d materials means %d draw calls; a trim sheet would need one", models[0].part_count,
-                        models[0].part_count);
+            put_warning(result, "%d materials means %d draw calls; a trim sheet would need one%s", models[0].part_count,
+                        models[0].part_count, plants > 1 ? ", and 'with' in 'cutout' puts two plants in one image" : "");
         for (int p = 0; p < models[0].part_count; p++) {
             if (models[0].parts[p].material < 0)
                 put_warning(result, "some faces have no material");
@@ -2593,7 +2663,7 @@ typedef struct {
 #define SELECT_REQUIRED { "select", ANY, true, 0, 0, NULL, SELECT_HELP }
 #define AXIS(text) { "axis", CHOICE, false, 0, 0, "x|y|z", text }
 #define SURFACE_PARAMETERS \
-    { "pattern", CHOICE, true, 0, 0, PATTERNS, "rough suits stone, plaster, rust and soil. planks has grain along U, bark along V. metal is lightly scratched." }, \
+    { "pattern", CHOICE, true, 0, 0, PATTERNS, "rough suits stone, plaster, rust and soil. planks has rows of boards with dark joints and their ends; wood is the same grain without joints, for single beams and slats. Both run along U, bark along V. metal is lightly scratched." }, \
     { "patches", NUMBER, false, 0, 1, NULL, "Share of the surface covered by rust, moss or bare spots. 0.2 is weathered, 0.6 is neglected. Default 0." }, \
     { "patch_color", COLOR, false, 0, 0, NULL, "Default rust; try #4d5a2b for moss." }, \
     { "color", COLOR, false, 0, 0, NULL, "Main color, like #a8743f." }, \
@@ -2745,7 +2815,7 @@ P scatter_parameters[] = {
     { "name", STRING, true, 0, 0, NULL, "Name of the new object that holds the cards." },
     { "object", STRING, true, 0, 0, NULL, "The shape they go on." }, SELECT,
     { "material", STRING, true, 0, 0, NULL, "From 'cutout', or any with a see-through color image." },
-    { "place", CHOICE, false, 0, 0, "crown|stand|lie|branch", "crown fills the shape with leaves and then removes it: use a rough ball. stand is for grass, upright on the surface. lie is for ivy and fallen leaves, flat against it. branch is for pines: twigs reach from the upright middle to the shape, drooping, and the shape is removed: use one tall cone, needles, 150 or so. Default crown." },
+    { "place", CHOICE, false, 0, 0, "crown|stand|lie|branch", "crown fills the shape with leaves and then removes it: use a rough ball. stand is for grass, upright on the surface. lie is for ivy and fallen leaves, flat against it. branch is for pines: twigs reach from the upright middle to the shape, drooping, and the shape is removed: use one tall cone a little wider than the tree, needles, and about 250 cards. Default crown." },
     { "count", INTEGER, true, 1, 5000, NULL, "Number of cards; each costs 4 to 8 triangles, or half that with lie. 40 to 90 make a tree for a phone." },
     { "size", NUMBER, true, 1e-3, 1e3, NULL, "Metres across a whole twig or tuft. Large cards look fuller for less: about 0.6 times the crown's width." },
     { "vary", NUMBER, false, 0, 0.9, NULL, "How much sizes differ. Default 0.3." },
@@ -2796,6 +2866,7 @@ P render_parameters[] = {
     { "azimuth", NUMBER, false, -360, 360, NULL, "Own camera angle, instead of 'view'. 0 is the front, 90 the right." },
     { "elevation", NUMBER, false, -90, 90, NULL, "Own camera height angle." },
     { "zoom", NUMBER, false, 0.1, 20, NULL, "Default 1 fits everything." },
+    { "target", VECTOR, false, 0, 0, NULL, "Point in the middle of the image, to zoom in on a detail. Default: the middle of everything." },
     { "size", INTEGER, false, 64, 2048, NULL, "Pixels per view. Default 512." },
     { "mode", CHOICE, false, 0, 0, "shaded|wireframe|uv|normals|density|weights", "weights colors the surface by the joint that moves it. wireframe shows polygon edges, with selected faces in orange. uv shows a checker: squares should look square and even. density colours texture pixels per metre: blue below 256, green near 512, red above 1024." },
     OBJECTS,
@@ -2805,7 +2876,7 @@ P render_parameters[] = {
     { "time", ANY, false, 0, 0, NULL, "Seconds into the clip: a number, or a list of up to 16. Default: 8 spread over the clip." },
     { "joints", BOOLEAN, false, 0, 0, NULL, "Draw the skeleton in orange on top." },
     { "impostor", BOOLEAN, false, 0, 0, NULL, "Draw the flat pictures that stand in for the model far away." },
-    { "collision", BOOLEAN, false, 0, 0, NULL, "Outline the collision hull in green." }, END };
+    { "collision", BOOLEAN, false, 0, 0, NULL, "Outline one hull around the objects in green. To see other shapes, render the objects named in 'collision_from'." }, END };
 P export_parameters[] = {
     { "file", STRING, true, 0, 0, NULL, "Ends in .glb." }, OBJECTS,
     { "name", STRING, false, 0, 0, NULL, "Name inside the file. Default: the file name." },
@@ -2830,7 +2901,7 @@ static const command commands[] = {
     { "transform", run_transform, CHANGES_SCENE, "Scale, rotate and move an object or some of its faces.", transform_parameters },
     { "extrude", run_extrude, CHANGES_SCENE, "Pull faces out, with walls behind them.", extrude_parameters },
     { "inset", run_inset, CHANGES_SCENE, "Put a smaller face inside each face, for panels and frames.", inset_parameters },
-    { "bevel", run_bevel, CHANGES_SCENE, "Cut sharp edges, so that they catch light.", bevel_parameters },
+    { "bevel", run_bevel, CHANGES_SCENE, "Cut sharp edges, so that they catch light. Needs a closed shape, so do it before delete_faces.", bevel_parameters },
     { "subdivide", run_subdivide, CHANGES_SCENE, "Split every face in smaller ones.", subdivide_parameters },
     { "delete_faces", run_delete_faces, CHANGES_SCENE, "Remove faces, such as ones that are never seen.", delete_faces_parameters },
     { "mirror", run_mirror, CHANGES_SCENE, "Add a mirrored half, joined where it touches the mirror.", mirror_parameters },
@@ -2839,7 +2910,7 @@ static const command commands[] = {
     { "shade", run_shade, CHANGES_SCENE, "Choose which edges look hard. New objects use 30.", shade_parameters },
     { "flip", run_flip, CHANGES_SCENE, "Turn an object's faces the other way.", object_parameters },
     { "duplicate", run_duplicate, CHANGES_SCENE, "Copy an object.", duplicate_parameters },
-    { "join", run_join, CHANGES_SCENE, "Combine objects into one.", join_parameters },
+    { "join", run_join, CHANGES_SCENE, "Combine objects into one. It keeps the 'shade' angle and the 'uv' method of the first.", join_parameters },
     { "delete", run_delete, CHANGES_SCENE, "Remove objects.", delete_parameters },
     { "material", run_material, CHANGES_SCENE, "Make or change a plain material, or one from image files.", material_parameters },
     { "surface", run_surface, CHANGES_SCENE, "Make a tiling material with matching color, normal and roughness images.", surface_parameters },
@@ -2852,7 +2923,7 @@ static const command commands[] = {
     { "attach", run_attach, CHANGES_SCENE, "Let a skeleton move objects. Do this after shaping. Check it with render, using pose and mode weights.", attach_parameters },
     { "animate", run_animate, CHANGES_SCENE, "Make a clip that moves the joints of a skeleton. Look at it with render and 'clip'.", animate_parameters },
     { "boolean", run_boolean, CHANGES_SCENE, "Cut windows and holes, or fuse shapes. Let cutters stick out of the surface. The new faces are selected, for 'assign' or 'bevel' with 'last'.", boolean_parameters },
-    { "shadow", run_shadow, CHANGES_SCENE, "Soft shadows in corners, stored in the vertices of every object. Costs no texture, so it suits trim sheets.", shadow_parameters },
+    { "shadow", run_shadow, CHANGES_SCENE, "Soft shadows in corners, stored in the vertices of every object. Costs no texture, so it suits trim sheets. Long faces need a few extra vertices, or the dark of a corner spreads along them.", shadow_parameters },
     { "bake", run_bake, CHANGES_SCENE, "Turn detail, shadows, wear and dirt into one set of textures. Do this last: later edits that add faces break it.", bake_parameters },
     { "uv", run_uv, CHANGES_SCENE, "Choose how textures wrap. Remembered and redone after later edits.", uv_parameters },
     { "inspect", run_inspect, 0, "Measure objects and list problems.", inspect_parameters },
@@ -2860,7 +2931,7 @@ static const command commands[] = {
     { "export", run_export, 0, "Write a game-ready GLB with LODs and collision, and report it against mobile limits.", export_parameters },
     { "import", run_import, CHANGES_SCENE, "Add the models of a glTF file.", import_parameters },
     { "save_script", run_save_script, 0, "Save the commands that made this scene, to run or change later.", save_script_parameters },
-    { "undo", run_undo, ALONE, "Go back to before the last list of commands that changed the scene.", no_parameters },
+    { "undo", run_undo, ALONE, "Go back to before the last list of commands that changed the scene. Send it alone in a list.", no_parameters },
     { "clear", run_clear, CHANGES_SCENE, "Start again with an empty scene.", no_parameters },
 };
 enum { COMMAND_COUNT = sizeof commands / sizeof *commands };
