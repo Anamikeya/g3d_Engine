@@ -8,7 +8,8 @@ either one. The C version is still the reference.
 
 1. Install Blood 0.0.30. The language changes between releases, so `package.blood` names this one.
    It also needs Clang. On Windows, Blood is experimental: see its
-   [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md).
+   [Windows guide](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md). With Visual
+   Studio 2026, Clang must be version 22 or newer (`winget install LLVM.LLVM`).
 2. Run these from the folder of the repository:
 
 ```

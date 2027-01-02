@@ -32,6 +32,9 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           echo LIB=%LIB%>> "%GITHUB_ENV%"
           echo INCLUDE=%INCLUDE%>> "%GITHUB_ENV%"
+      # Visual Studio 2026 wants a newer Clang than the one on the machine.
+      - if: runner.os == 'Windows'
+        run: choco upgrade llvm -y --no-progress && "/c/Program Files/LLVM/bin/clang" --version
       - name: Install Blood
         run: |
           mkdir "$RUNNER_TEMP/blood"
