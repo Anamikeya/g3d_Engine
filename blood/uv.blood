@@ -1,0 +1,348 @@
+/// UV unwrapping. V grows downwards, as in glTF, so textures appear upright.
+namespace g3d
+
+/// The side (0-5: +X -X +Y -Y +Z -Z) that a direction faces.
+priv fn side_of_direction(n: Vec3) -> u64 {
+    let x = n.x.abs()
+    let y = n.y.abs()
+    let z = n.z.abs()
+    // The margin stops faces at exactly 45 degrees from choosing at random.
+    if y >= x * 0.999 && y >= z * 0.999 { return if n.y >= 0.0 { 2 } else { 3 } }
+    if x >= z * 0.999 { return if n.x >= 0.0 { 0 } else { 1 } }
+    if n.z >= 0.0 { 4 } else { 5 }
+}
+
+priv fn project(p: Vec3, side: u64) -> Vec2 {
+    match side {
+        0 => v2(-p.z, -p.y)
+        1 => v2(p.z, -p.y)
+        2 => v2(p.x, p.z)
+        3 => v2(p.x, -p.z)
+        4 => v2(p.x, -p.y)
+        _ => v2(-p.x, -p.y)
+    }
+}
+
+@derive(Copy)
+struct Chart { id: u64, min: Vec2, size: Vec2, at: Vec2 }
+
+/// Places charts in rows of the given width. Returns the height used.
+priv fn pack_charts(mut charts: Vec<Chart>, width: f32, gap: f32) -> f32 {
+    let x = gap
+    let y = gap
+    let row: f32 = 0.0
+    for c in mut charts {
+        if x > gap && x + c.size.x + gap > width {
+            x = gap
+            y += row + gap
+            row = 0.0
+        }
+        c.at = v2(x, y)
+        x += c.size.x + gap
+        row = most(row, c.size.y)
+    }
+    y + row + gap
+}
+
+priv fn unwrap_smart(mut mesh: Mesh) {
+    let faces = mesh.faces.len()
+    let limit = most(0.5, cos(radians(mesh.smooth_angle)) - 1e-5)
+    let edges = Edges.new(mesh)
+    let normals: Vec<Vec3> = []
+    let side: Vec<u64> = []
+    // NONE waits for a chart, and NONE - 1 never gets one.
+    let id: Vec<u64> = []
+    for f in 0..faces {
+        normals.push(mesh.normal(f))
+        side.push(side_of_direction(normals[f]))
+        id.push(if mesh.faces[f].strip != NONE || mesh.faces[f].card != .None { NONE - 1 } else { NONE })
+    }
+    let charts: Vec<Chart> = []
+    let stack: Vec<u64> = []
+    let widest: f32 = 0.0
+    let area: f32 = 0.0
+    for seed in 0..faces {
+        if id[seed] != NONE { continue }
+        let count = charts.len()
+        stack.push(seed)
+        id[seed] = count
+        let b = no_bounds()
+        while !stack.is_empty() {
+            let f = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            let face = mesh.faces[f]
+            for c in face.first..face.first + face.count {
+                let uv = project(mesh.at(c), side[seed])
+                mesh.corners[c].uv = uv
+                b.add(v3(uv.x, uv.y, 0.0))
+                let twin = edges.twin(mesh, c)
+                if twin == NONE { continue }
+                // Curved-in surfaces can overlap when projected, so only join
+                // faces across edges that bend gently. Edges that look hard are
+                // split too, or a baked pixel would sit on both sides.
+                let g = edges.corner_face[twin]
+                if id[g] == NONE && side[g] == side[seed] && dot(normals[f], normals[g]) > limit {
+                    id[g] = count
+                    stack.push(g)
+                }
+            }
+        }
+        let size = b.size()
+        charts.push(Chart { id: count, min: v2(b.min.x, b.min.y), size: v2(size.x, size.y), at: v2(0.0, 0.0) })
+        widest = most(widest, size.x)
+        area += size.x * size.y
+    }
+    charts.sort_by { a, b => if a.size.y == b.size.y { a.id.cmp(b.id) } else { compare(b.size.y, a.size.y) } }
+    // Try several widths and keep the layout that fills a square best.
+    let best: f32 = 0.0
+    let size: f32 = 0.0
+    let root = area.sqrt()
+    let gap = 0.01 * root
+    for i in 0..24u64 {
+        let width = most(widest + 2.0 * gap, root * (0.9 + 0.05 * i.to_f32()))
+        let used = most(width, pack_charts(mut charts, width, gap))
+        if i == 0 || used < size {
+            size = used
+            best = width
+        }
+    }
+    let _ = pack_charts(mut charts, best, gap)
+    let order: Vec<u64> = Vec.filled(charts.len(), 0)
+    for i in 0..charts.len() { order[charts[i].id] = i }
+    for f in 0..faces {
+        if id[f] >= NONE - 1 { continue }
+        let c = charts[order[id[f]]]
+        let face = mesh.faces[f]
+        for k in face.first..face.first + face.count {
+            let uv = mesh.corners[k].uv
+            mesh.corners[k].uv = if size > 0.0 { v2((uv.x - c.min.x + c.at.x) / size, (uv.y - c.min.y + c.at.y) / size) } else { v2(0.0, 0.0) }
+        }
+    }
+}
+
+priv fn unwrap_cylinder(mut mesh: Mesh) {
+    let bounds = mesh.bounds()
+    let center = bounds.center()
+    let size = bounds.size()
+    let height = most(size.y, 1e-6)
+    let radius = most(most(size.x, size.z) / 2.0, 1e-6)
+    for f in 0..mesh.faces.len() {
+        let face = mesh.faces[f]
+        let lid = mesh.normal(f).y.abs() > 0.8
+        let middle = sub(mesh.center(f), center)
+        let middle_u = 0.5 - std.f32.atan2(middle.z, middle.x) / (2.0 * PI)
+        for c in face.first..face.first + face.count {
+            let p = sub(mesh.at(c), center)
+            if lid {
+                mesh.corners[c].uv = v2(0.5 + p.x / (2.0 * radius), 0.5 + p.z / (2.0 * radius))
+                continue
+            }
+            let u = middle_u
+            if std.f32.hypot(p.x, p.z) > 1e-5 * radius { u = 0.5 - std.f32.atan2(p.z, p.x) / (2.0 * PI) }
+            // Keep faces that cross the seam in one piece.
+            u -= (u - middle_u).round()
+            mesh.corners[c].uv = v2(u, (bounds.max.y - center.y - p.y) / height)
+        }
+    }
+}
+
+/// Whether two faces were cut from one flat face and still lie in its plane.
+priv fn same_patch(mesh: Mesh, f: u64, g: u64) -> bool {
+    if f == g { return true }
+    let a = mesh.faces[f]
+    let b = mesh.faces[g]
+    if a.patch == 0 || a.patch != b.patch || a.strip != b.strip { return false }
+    let normal = mesh.normal(f)
+    let apart = sub(mesh.at(b.first), mesh.at(a.first))
+    dot(normal, mesh.normal(g)) > 0.9999 && dot(apart, normal).abs() <= 1e-3 * length(apart) + 1e-6
+}
+
+/// The faces of a face's patch, or only the face itself.
+priv fn patch_faces(mesh: Mesh, f: u64) -> Vec<u64> {
+    if mesh.faces[f].patch == 0 { return [f] }
+    let out: Vec<u64> = []
+    for g in 0..mesh.faces.len() {
+        if mesh.faces[g].patch == mesh.faces[f].patch && same_patch(mesh, f, g) { out.push(g) }
+    }
+    out
+}
+
+/// Fits the height of a face, or of all faces of its patch, into its strip, and
+/// keeps pixels square along U.
+priv fn fit_strip(mut mesh: Mesh, f: u64, along: Vec3, strip: Strip) {
+    let face = mesh.faces[f]
+    let across = cross(mesh.normal(f), along)
+    let low = HUGE
+    let high = -HUGE
+    let height = strip.bottom - strip.top
+    for g in patch_faces(mesh, f) {
+        let other = mesh.faces[g]
+        for c in other.first..other.first + other.count {
+            let a = dot(mesh.at(c), across)
+            low = least(low, a)
+            high = most(high, a)
+        }
+    }
+    let scale = height / most(high - low, 1e-6)
+    let spare: f32 = 0.0
+    if scale > strip.density {
+        // Too small to need the whole strip: show its middle at normal size.
+        scale = strip.density
+        spare = (height - (high - low) * scale) / 2.0
+    }
+    for c in face.first..face.first + face.count {
+        let p = mesh.at(c)
+        mesh.corners[c].uv = v2(dot(p, along) * scale, strip.top + spare + (high - dot(p, across)) * scale)
+    }
+}
+
+priv fn strip_direction(mesh: Mesh, edges: Edges, f: u64) -> Vec3 {
+    let face = mesh.faces[f]
+    let normal = mesh.normal(f)
+    let best = sub(face.along, mul(normal, dot(face.along, normal)))
+    if length(best) < 0.1 {
+        best = zero3()
+        for g in patch_faces(mesh, f) {
+            let other = mesh.faces[g]
+            for i in 0..other.count {
+                let a = mesh.corners[other.first + i].vertex
+                let b = mesh.corners[other.first + (i + 1) % other.count].vertex
+                let edge = sub(mesh.verts[b], mesh.verts[a])
+                if length(edge) <= length(best) * 1.001 { continue }
+                // Lines inside a patch only divide it up.
+                let twin = if face.patch != 0 { edges.find(mesh, b, a) } else { NONE }
+                if twin == NONE || !same_patch(mesh, f, edges.corner_face[twin]) { best = edge }
+            }
+        }
+    }
+    best = normalize(best)
+    // Keep the top of the strip at the top of the face.
+    if cross(normal, best).y < -1e-4 { mul(best, -1.0) } else { best }
+}
+
+priv fn shift_u(mut mesh: Mesh, f: u64, shift: f32) {
+    let face = mesh.faces[f]
+    for c in face.first..face.first + face.count { mesh.corners[c].uv.x += shift }
+}
+
+priv fn unwrap_strips(mut mesh: Mesh, strips: Vec<Strip>) {
+    let any = false
+    for f in mesh.faces { any = any || f.strip != NONE }
+    if !any { return }
+    let faces = mesh.faces.len()
+    let done: Vec<bool> = Vec.filled(faces, false)
+    let stack: Vec<u64> = []
+    let along: Vec<Vec3> = Vec.filled(faces, zero3())
+    let edges = Edges.new(mesh)
+    for seed in 0..faces {
+        if done[seed] || mesh.faces[seed].strip == NONE { continue }
+        let direction = strip_direction(mesh, edges, seed)
+        for g in patch_faces(mesh, seed) {
+            if done[g] { continue }
+            done[g] = true
+            along[g] = direction
+            fit_strip(mut mesh, g, direction, strips[mesh.faces[g].strip])
+            stack.push(g)
+        }
+        while !stack.is_empty() {
+            // Carry direction and position over to neighbours that continue the
+            // surface, so that the strip runs on without a break.
+            let f = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            let face = mesh.faces[f]
+            let own_normal = mesh.normal(f)
+            let across = cross(own_normal, along[f])
+            for i in 0..face.count {
+                let a = face.first + i
+                let b = face.first + (i + 1) % face.count
+                let twin = edges.find(mesh, mesh.corners[b].vertex, mesh.corners[a].vertex)
+                if twin == NONE { continue }
+                let g = edges.corner_face[twin]
+                let normal = mesh.normal(g)
+                let edge = normalize(sub(mesh.at(b), mesh.at(a)))
+                if done[g] || mesh.faces[g].strip != face.strip || dot(normal, own_normal) < 0.5 || dot(edge, across).abs() < 0.7 { continue }
+                along[g] = normalize(sub(along[f], mul(normal, dot(along[f], normal))))
+                // A direction that was asked for wins over the neighbour's.
+                if length(mesh.faces[g].along) > 0.0 && dot(strip_direction(mesh, edges, g), along[g]).abs() < 0.9 { continue }
+                done[g] = true
+                fit_strip(mut mesh, g, along[g], strips[face.strip])
+                let shift = mesh.corners[b].uv.x - mesh.corners[twin].uv.x
+                shift_u(mut mesh, g, shift)
+                stack.push(g)
+                for h in patch_faces(mesh, g) {
+                    if done[h] { continue }
+                    done[h] = true
+                    along[h] = along[g]
+                    fit_strip(mut mesh, h, along[h], strips[face.strip])
+                    shift_u(mut mesh, h, shift)
+                    stack.push(h)
+                }
+            }
+        }
+    }
+}
+
+priv fn project_sides(mut mesh: Mesh) {
+    let planar = mesh.uv_method == .Planar
+    let bounds = no_bounds()
+    for f in 0..mesh.faces.len() {
+        let side = if planar { mesh.uv_axis * 2 } else { side_of_direction(mesh.normal(f)) }
+        let face = mesh.faces[f]
+        for c in face.first..face.first + face.count {
+            let uv = project(mesh.at(c), side)
+            mesh.corners[c].uv = uv
+            bounds.add(v3(uv.x, uv.y, 0.0))
+        }
+    }
+    let origin = v2(0.0, 0.0)
+    let scale = v2(1.0 / mesh.uv_scale, 1.0 / mesh.uv_scale)
+    if planar {
+        origin = v2(bounds.min.x, bounds.min.y)
+        scale = v2(1.0 / most(bounds.max.x - bounds.min.x, 1e-6), 1.0 / most(bounds.max.y - bounds.min.y, 1e-6))
+    }
+    for c in mut mesh.corners { c.uv = v2((c.uv.x - origin.x) * scale.x, (c.uv.y - origin.y) * scale.y) }
+}
+
+/// Works out UVs again if an edit made them out of date.
+pub fn Mesh.update_uv(mut mesh: Mesh, strips: Vec<Strip>) {
+    if mesh.uv_valid || mesh.faces.is_empty() { return }
+    mesh.uv_valid = true
+    let cards = mesh.has_cards()
+    let fixed = if cards { mesh.corners.clone() } else { [] }
+    match mesh.uv_method {
+        .Smart => unwrap_smart(mut mesh)
+        .Cylinder => unwrap_cylinder(mut mesh)
+        .Box | .Planar => project_sides(mut mesh)
+        .Imported => {}
+    }
+    unwrap_strips(mut mesh, strips)
+    if !cards { return }
+    for f in mesh.faces {
+        if f.card == .None { continue }
+        for c in f.first..f.first + f.count { mesh.corners[c].uv = fixed[c].uv }
+    }
+}
+
+test "automatic UVs fill the square without overlap" {
+    let m = shape_box(v3(1.0, 2.0, 3.0))
+    m.update_uv([])
+    let area: f32 = 0.0
+    for f in m.faces {
+        let a = m.corners[f.first].uv
+        let b = m.corners[f.first + 1].uv
+        let c = m.corners[f.first + 2].uv
+        area += ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs()
+        for k in f.first..f.first + f.count {
+            let uv = m.corners[k].uv
+            assert uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0
+        }
+    }
+    assert area > 0.5 && area < 1.0
+}
+
+test "strips stay inside their band" {
+    let m = shape_box(v3(1.0, 0.2, 1.0))
+    for f in mut m.faces { f.strip = 0 }
+    m.update_uv([Strip { name: "a", material: 0, top: 0.25, bottom: 0.5, density: 1.0 }])
+    for c in m.corners { assert c.uv.y >= 0.2499 && c.uv.y <= 0.5001 }
+}

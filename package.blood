@@ -1,0 +1,62 @@
+Package {
+    name: "g3d"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    entry: "g3d.main"
+    src: "blood"
+    deps: [Dep { name: "image", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["g3dn_*"]
+        common: Link {
+            c_sources: [
+                "blood/native/bridge.cpp"
+                "blood/native/ktx2.cpp"
+                "third_party/mikktspace/mikktspace.c"
+                "third_party/meshoptimizer/allocator.cpp"
+                "third_party/meshoptimizer/vcacheoptimizer.cpp"
+                "third_party/meshoptimizer/simplifier.cpp"
+                "third_party/meshoptimizer/indexcodec.cpp"
+                "third_party/meshoptimizer/vertexcodec.cpp"
+                "third_party/meshoptimizer/vertexfilter.cpp"
+                "third_party/meshoptimizer/indexgenerator.cpp"
+                "third_party/meshoptimizer/vfetchoptimizer.cpp"
+                "third_party/basis_universal/encoder/basisu_backend.cpp"
+                "third_party/basis_universal/encoder/basisu_basis_file.cpp"
+                "third_party/basis_universal/encoder/basisu_bc7enc.cpp"
+                "third_party/basis_universal/encoder/basisu_comp.cpp"
+                "third_party/basis_universal/encoder/basisu_enc.cpp"
+                "third_party/basis_universal/encoder/basisu_etc.cpp"
+                "third_party/basis_universal/encoder/basisu_frontend.cpp"
+                "third_party/basis_universal/encoder/basisu_gpu_texture.cpp"
+                "third_party/basis_universal/encoder/basisu_kernels_sse.cpp"
+                "third_party/basis_universal/encoder/basisu_opencl.cpp"
+                "third_party/basis_universal/encoder/basisu_pvrtc1_4.cpp"
+                "third_party/basis_universal/encoder/basisu_resample_filters.cpp"
+                "third_party/basis_universal/encoder/basisu_resampler.cpp"
+                "third_party/basis_universal/encoder/basisu_ssim.cpp"
+                "third_party/basis_universal/encoder/basisu_uastc_enc.cpp"
+                "third_party/basis_universal/encoder/jpgd.cpp"
+                "third_party/basis_universal/encoder/pvpngreader.cpp"
+                "third_party/basis_universal/transcoder/basisu_transcoder.cpp"
+                "third_party/basis_universal/zstd/zstd.c"
+            ]
+            include_dirs: ["third_party/meshoptimizer", "third_party/mikktspace", "third_party/basis_universal"]
+            c_flags: [
+                "-w"
+                "-fno-strict-aliasing"
+                "-DBASISU_SUPPORT_SSE=0"
+                "-DBASISU_SUPPORT_OPENCL=0"
+                "-DBASISD_USE_UNALIGNED_WORD_READS=0"
+                "-DBASISD_SUPPORT_ATC=0"
+                "-DBASISD_SUPPORT_PVRTC2=0"
+                "-DBASISD_SUPPORT_FXT1=0"
+                "-DBASISD_SUPPORT_ASTC=0"
+                "-DBASISD_SUPPORT_DXT1=0"
+                "-DBASISD_SUPPORT_DXT5A=0"
+                "-DBASISD_SUPPORT_BC7_MODE5=0"
+            ]
+        }
+        linux: Link { libs: ["stdc++", "m"] }
+        macos: Link { libs: ["c++"] }
+    }
+}

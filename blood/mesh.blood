@@ -1,0 +1,494 @@
+/// The polygon mesh used while modelling. Faces may have any number of corners
+/// and run counter-clockwise seen from outside. Triangles appear only on export.
+namespace g3d
+
+pub const MAX_FACES: u64 = 500000
+
+@derive(Copy)
+pub struct Corner { pub vertex: u64, pub uv: Vec2 }
+
+/// Pieces with a fixed image, such as leaves and decals. Their UVs are never
+/// worked out again. Plants also get normals that ignore how each piece is
+/// turned, because evenly lit leaves look like one soft mass.
+@derive(Copy, Eq)
+pub enum Card {
+    None
+    Flat
+    /// Normals point away from the middle of all round cards.
+    Round
+    Up
+}
+
+@derive(Copy)
+pub struct Face {
+    /// The range in corners.
+    pub first: u64 = 0
+    pub count: u64 = 0
+    /// The place in the scene, or NONE.
+    pub material: u64 = NONE
+    /// The trim sheet strip in the scene, or NONE.
+    pub strip: u64 = NONE
+    /// How a strip runs; zero follows the longest edge.
+    pub along: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Faces cut from one flat face share a number, so that strips run on. For
+    /// cards it is a number per card. 0 is neither.
+    pub patch: u64 = 0
+    pub card: Card = Card.None
+    /// What the last edit produced: the "last" selector.
+    pub selected: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum UvMethod {
+    /// Pieces packed without overlap.
+    Smart
+    /// Projected from six sides, repeating every `uv_scale` metres.
+    Box
+    /// Projected along `uv_axis`, stretched to fill the texture.
+    Planar
+    /// Wrapped around Y.
+    Cylinder
+    /// Came with the model.
+    Imported
+}
+
+/// Up to four joints that move a vertex, strongest first. The weights add up to
+/// 255, or are all 0 for a vertex that follows the joints near it.
+@derive(Copy, Eq)
+pub struct Skin { pub joint: [u8; 4], pub weight: [u8; 4] }
+pub fn no_skin() -> Skin { Skin { joint: [0, 0, 0, 0], weight: [0, 0, 0, 0] } }
+
+pub struct Mesh {
+    pub verts: Vec<Vec3>
+    /// One per vertex, or empty if none was set.
+    pub skin: Vec<Skin>
+    pub skinned: bool
+    pub corners: Vec<Corner>
+    pub faces: Vec<Face>
+    /// Edges sharper than this many degrees look hard.
+    pub smooth_angle: f32
+    pub uv_method: UvMethod
+    pub uv_scale: f32
+    pub uv_axis: u64
+    /// False after an edit; `update_uv` works them out again.
+    pub uv_valid: bool
+}
+
+/// A named band of a trim sheet. It repeats along U.
+pub struct Strip {
+    pub name: str
+    pub material: u64
+    /// The usable V range, inside the padding.
+    pub top: f32
+    pub bottom: f32
+    /// Most sheets per metre, so that small faces stay even.
+    pub density: f32
+}
+
+pub fn Mesh.new() -> Mesh {
+    Mesh {
+        verts: [], skin: [], skinned: false, corners: [], faces: []
+        smooth_angle: 30.0, uv_method: .Smart, uv_scale: 1.0, uv_axis: 1, uv_valid: false
+    }
+}
+
+/// Gives every vertex room for weights of its own.
+pub fn Mesh.need_skin(mut mesh: Mesh) {
+    if mesh.skinned { return }
+    mesh.skinned = true
+    mesh.skin = Vec.filled(mesh.verts.len(), no_skin())
+}
+
+pub fn Mesh.vertex(mut mesh: Mesh, position: Vec3) -> u64 {
+    mesh.verts.push(position)
+    if mesh.skinned { mesh.skin.push(no_skin()) }
+    mesh.verts.len() - 1
+}
+
+/// Adds a face with the material and strip of `like`. Repeated neighbouring
+/// vertices are dropped; returns NONE if fewer than 3 remain.
+pub fn Mesh.face(mut mesh: Mesh, vertices: [u64], like: Face) -> u64 {
+    let first = mesh.corners.len()
+    for v in vertices {
+        if mesh.corners.len() > first && mesh.corners[mesh.corners.len() - 1].vertex == v { continue }
+        mesh.corners.push(Corner { vertex: v, uv: v2(0.0, 0.0) })
+    }
+    while mesh.corners.len() > first + 1 && mesh.corners[mesh.corners.len() - 1].vertex == mesh.corners[first].vertex {
+        mesh.corners.truncate(mesh.corners.len() - 1)
+    }
+    let used = mesh.corners.len() - first
+    if used < 3 {
+        mesh.corners.truncate(first)
+        return NONE
+    }
+    mesh.faces.push(Face { first, count: used, selected: false, patch: 0, card: .None, ..like })
+    mesh.faces.len() - 1
+}
+
+pub fn Mesh.append(mut mesh: Mesh, other: Mesh) {
+    let highest: u64 = 0
+    for f in mesh.faces { highest = std.num.max(highest, f.patch) }
+    if other.skinned { mesh.need_skin() }
+    let vert_base = mesh.verts.len()
+    let corner_base = mesh.corners.len()
+    for i in 0..other.verts.len() {
+        let v = mesh.vertex(other.verts[i])
+        if other.skinned { mesh.skin[v] = other.skin[i] }
+    }
+    for c in other.corners { mesh.corners.push(Corner { vertex: c.vertex + vert_base, uv: c.uv }) }
+    for f in other.faces {
+        let patch = if f.patch > 0 { f.patch + highest } else { 0 }
+        mesh.faces.push(Face { first: f.first + corner_base, patch, ..f })
+    }
+}
+
+pub fn Mesh.remove_unused(mut mesh: Mesh) {
+    let remap: Vec<u64> = Vec.filled(mesh.verts.len(), NONE)
+    for f in mesh.faces {
+        for i in f.first..f.first + f.count { remap[mesh.corners[i].vertex] = 0 }
+    }
+    let kept: u64 = 0
+    for v in 0..mesh.verts.len() {
+        if remap[v] == NONE { continue }
+        mesh.verts[kept] = mesh.verts[v]
+        if mesh.skinned { mesh.skin[kept] = mesh.skin[v] }
+        remap[v] = kept
+        kept += 1
+    }
+    mesh.verts.truncate(kept)
+    if mesh.skinned { mesh.skin.truncate(kept) }
+    let corners: Vec<Corner> = Vec.with_capacity(mesh.corners.len())
+    for f in mut mesh.faces {
+        let first = corners.len()
+        for i in f.first..f.first + f.count {
+            let c = mesh.corners[i]
+            corners.push(Corner { vertex: remap[c.vertex], uv: c.uv })
+        }
+        f.first = first
+    }
+    mesh.corners = move corners
+}
+
+pub fn Mesh.flip(mut mesh: Mesh) {
+    for n in 0..mesh.faces.len() {
+        let f = mesh.faces[n]
+        for i in 0..f.count / 2 {
+            let a = f.first + i
+            let b = f.first + f.count - 1 - i
+            let swap = mesh.corners[a]
+            mesh.corners[a] = mesh.corners[b]
+            mesh.corners[b] = swap
+        }
+    }
+}
+
+/// Where a corner is.
+pub fn Mesh.at(mesh: Mesh, corner: u64) -> Vec3 { mesh.verts[mesh.corners[corner].vertex] }
+
+/// Points away from the face. Its length is twice the area.
+pub fn Mesh.area_normal(mesh: Mesh, f: u64) -> Vec3 {
+    let face = mesh.faces[f]
+    let origin = mesh.at(face.first)
+    let sum = zero3()
+    for i in 1..face.count - 1 {
+        sum = add(sum, cross(sub(mesh.at(face.first + i), origin), sub(mesh.at(face.first + i + 1), origin)))
+    }
+    sum
+}
+pub fn Mesh.normal(mesh: Mesh, f: u64) -> Vec3 { normalize(mesh.area_normal(f)) }
+
+pub fn Mesh.center(mesh: Mesh, f: u64) -> Vec3 {
+    let face = mesh.faces[f]
+    let sum = zero3()
+    for i in face.first..face.first + face.count { sum = add(sum, mesh.at(i)) }
+    mul(sum, 1.0 / face.count.to_f32())
+}
+
+pub fn Mesh.bounds(mesh: Mesh) -> Bounds {
+    let b = no_bounds()
+    for p in mesh.verts { b.add(p) }
+    b
+}
+
+pub fn Mesh.volume(mesh: Mesh) -> f64 {
+    if mesh.verts.is_empty() { return 0.0 }
+    // Measured from a point on the mesh, to keep precision far from the origin.
+    let origin = mesh.verts[0]
+    let volume: f64 = 0.0
+    for face in mesh.faces {
+        let a = sub(mesh.at(face.first), origin)
+        for i in 1..face.count - 1 {
+            let b = sub(mesh.at(face.first + i), origin)
+            let c = sub(mesh.at(face.first + i + 1), origin)
+            volume += dot(a, cross(b, c)).to_f64() / 6.0
+        }
+    }
+    volume
+}
+
+pub fn Mesh.triangles(mesh: Mesh) -> u64 {
+    let sum: u64 = 0
+    for f in mesh.faces { sum += f.count - 2 }
+    sum
+}
+
+pub fn Mesh.has_cards(mesh: Mesh) -> bool {
+    for f in mesh.faces {
+        if f.card != .None { return true }
+    }
+    false
+}
+
+/// The middle of the round cards and half their size.
+@derive(Copy)
+pub struct Crown { pub center: Vec3, pub half: Vec3 }
+
+pub fn Mesh.crown(mesh: Mesh) -> Option<Crown> {
+    let b = no_bounds()
+    let any = false
+    for f in mesh.faces {
+        if f.card != .Round { continue }
+        any = true
+        for i in f.first..f.first + f.count { b.add(mesh.at(i)) }
+    }
+    if !any { return .None }
+    let size = b.size()
+    let low = most(0.05 * length(size), 1e-6)
+    .Some(Crown { center: b.center(), half: v3(most(size.x, low) / 2.0, most(size.y, low) / 2.0, most(size.z, low) / 2.0) })
+}
+
+/// One normal per corner, respecting `smooth_angle`.
+pub fn Mesh.normals(mesh: Mesh) -> Vec<Vec3> {
+    let corners = mesh.corners.len()
+    let normals: Vec<Vec3> = Vec.filled(corners, zero3())
+    let face_normals: Vec<Vec3> = Vec.with_capacity(mesh.faces.len())
+    let weights: Vec<f32> = Vec.filled(corners, 0.0)
+    let owner: Vec<u64> = Vec.filled(corners, 0)
+    let start: Vec<u64> = Vec.filled(mesh.verts.len() + 1, 0)
+    for f in 0..mesh.faces.len() {
+        let face = mesh.faces[f]
+        let area = mesh.area_normal(f)
+        let size = length(area)
+        face_normals.push(normalize(area))
+        for i in 0..face.count {
+            let c = face.first + i
+            let p = mesh.at(c)
+            let a = normalize(sub(mesh.at(face.first + (i + 1) % face.count), p))
+            let b = normalize(sub(mesh.at(face.first + (i + face.count - 1) % face.count), p))
+            // Large faces weigh more, so flats next to a bevel stay flat.
+            weights[c] = clamp(dot(a, b), -1.0, 1.0).acos() * size
+            owner[c] = f
+            start[mesh.corners[c].vertex + 1] += 1
+        }
+    }
+    for v in 0..mesh.verts.len() { start[v + 1] += start[v] }
+    let fill = start.clone()
+    let list: Vec<u64> = Vec.filled(corners, 0)
+    for c in 0..corners {
+        let v = mesh.corners[c].vertex
+        list[fill[v]] = c
+        fill[v] += 1
+    }
+    let limit = cos(radians(mesh.smooth_angle)) - 1e-5
+    for c in 0..corners {
+        let v = mesh.corners[c].vertex
+        let own = face_normals[owner[c]]
+        let sum = zero3()
+        for i in start[v]..start[v + 1] {
+            let other = face_normals[owner[list[i]]]
+            if dot(own, other) >= limit { sum = add(sum, mul(other, weights[list[i]])) }
+        }
+        let n = normalize(sum)
+        if dot(n, n) < 0.5 { n = if dot(own, own) > 0.5 { own } else { v3(0.0, 1.0, 0.0) } }
+        normals[c] = n
+    }
+    let crown = mesh.crown()
+    for c in 0..corners {
+        let card = mesh.faces[owner[c]].card
+        if card == .Up { normals[c] = v3(0.0, 1.0, 0.0) }
+        if card != .Round { continue }
+        if crown is .Some(k) {
+            let d = sub(mesh.at(c), k.center)
+            d = normalize(v3(d.x / (k.half.x * k.half.x), d.y / (k.half.y * k.half.y), d.z / (k.half.z * k.half.z)))
+            // Never turned away from the side it is seen from, or it would
+            // catch the light like the rim of a glass.
+            let own = face_normals[owner[c]]
+            d = normalize(add(d, mul(own, 0.3 + most(0.0, 0.1 - dot(d, own)))))
+            if dot(d, d) > 0.5 { normals[c] = d }
+        }
+    }
+    normals
+}
+
+@derive(Copy)
+pub struct Point2 { pub x: f64, pub y: f64 }
+
+priv fn cross2(a: Point2, b: Point2, c: Point2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+priv fn same_point(a: Point2, b: Point2) -> bool { a.x == b.x && a.y == b.y }
+
+/// Splits a counter-clockwise outline into triangles, as three places in
+/// `points` for each. It may touch itself, as an outline that runs into a hole
+/// and back does.
+pub fn triangulate_outline(points: [Point2]) -> Vec<u64> {
+    let ring: Vec<u64> = []
+    let out: Vec<u64> = []
+    for i in 0..points.len() { ring.push(i) }
+    // Clip the ear with the shortest cut, for well-shaped triangles.
+    while ring.len() > 3 {
+        let left = ring.len()
+        let best = NONE
+        let best_length: f64 = 0.0
+        for i in 0..left {
+            let a = points[ring[(i + left - 1) % left]]
+            let b = points[ring[i]]
+            let c = points[ring[(i + 1) % left]]
+            if cross2(a, b, c) <= 0.0 { continue }
+            let size = (c.x - a.x) * (c.x - a.x) + (c.y - a.y) * (c.y - a.y)
+            if best != NONE && size >= best_length { continue }
+            let empty = true
+            for j in 2..left - 1 {
+                let p = points[ring[(i + j) % left]]
+                // An outline with a hole passes twice through some points.
+                if same_point(p, a) || same_point(p, b) || same_point(p, c) { continue }
+                if cross2(a, b, p) >= 0.0 && cross2(b, c, p) >= 0.0 && cross2(c, a, p) >= 0.0 {
+                    empty = false
+                    break
+                }
+            }
+            if empty {
+                best = i
+                best_length = size
+            }
+        }
+        // A degenerate outline still gets the right number of triangles.
+        if best == NONE { best = 0 }
+        out.push(ring[(best + left - 1) % left])
+        out.push(ring[best])
+        out.push(ring[(best + 1) % left])
+        for i in best..left - 1 { ring[i] = ring[i + 1] }
+        ring.truncate(left - 1)
+    }
+    for i in 0..3u64 { out.push(ring[i]) }
+    out
+}
+
+/// Three corner offsets for each triangle of a face.
+pub fn Mesh.triangulate(mesh: Mesh, f: u64) -> Vec<u64> {
+    let face = mesh.faces[f]
+    if face.count == 3 { return [0, 1, 2] }
+    // Flatten along the largest component of the normal, keeping orientation.
+    let n = mesh.area_normal(f)
+    let ax = n.x.abs()
+    let ay = n.y.abs()
+    let az = n.z.abs()
+    let points: Vec<Point2> = []
+    for i in 0..face.count {
+        let p = mesh.at(face.first + i)
+        let flat = if ax > ay && ax > az { v2(if n.x > 0.0 { p.y } else { -p.y }, p.z) }
+            else if ay > az { v2(if n.y > 0.0 { p.z } else { -p.z }, p.x) }
+            else { v2(if n.z > 0.0 { p.x } else { -p.x }, p.y) }
+        points.push(Point2 { x: flat.x.to_f64(), y: flat.y.to_f64() })
+    }
+    triangulate_outline(points)
+}
+
+/// Finds faces by their directed edges.
+pub struct Edges {
+    pub corner_face: Vec<u64>
+    /// A corner plus one, or 0.
+    slots: Vec<u64>
+    mask: u64
+    /// Two faces use an edge in the same direction.
+    pub duplicates: bool
+}
+
+priv fn edge_hash(a: u64, b: u64) -> u64 { hash(a.to_u32().wrapping_mul(0x9e3779b1) ^ hash(b.to_u32())).to_u64() }
+
+pub fn Edges.new(mesh: Mesh) -> Edges {
+    let size: u64 = 16
+    while size < mesh.corners.len() * 2 { size *= 2 }
+    let edges = Edges { corner_face: Vec.filled(mesh.corners.len(), 0), slots: Vec.filled(size, 0), mask: size - 1, duplicates: false }
+    for f in 0..mesh.faces.len() {
+        let face = mesh.faces[f]
+        for c in face.first..face.first + face.count { edges.corner_face[c] = f }
+    }
+    for c in 0..mesh.corners.len() {
+        let a = mesh.corners[c].vertex
+        let b = edges.end(mesh, c)
+        if edges.find(mesh, a, b) != NONE {
+            edges.duplicates = true
+            continue
+        }
+        let slot = edge_hash(a, b) & edges.mask
+        while edges.slots[slot] != 0 { slot = (slot + 1) & edges.mask }
+        edges.slots[slot] = c + 1
+    }
+    edges
+}
+
+pub fn Edges.next(edges: Edges, mesh: Mesh, corner: u64) -> u64 {
+    let face = mesh.faces[edges.corner_face[corner]]
+    if corner + 1 < face.first + face.count { corner + 1 } else { face.first }
+}
+pub fn Edges.previous(edges: Edges, mesh: Mesh, corner: u64) -> u64 {
+    let face = mesh.faces[edges.corner_face[corner]]
+    if corner > face.first { corner - 1 } else { face.first + face.count - 1 }
+}
+/// The vertex where the edge that starts at a corner ends.
+pub fn Edges.end(edges: Edges, mesh: Mesh, corner: u64) -> u64 { mesh.corners[edges.next(mesh, corner)].vertex }
+
+/// The corner where the edge starts, or NONE.
+pub fn Edges.find(edges: Edges, mesh: Mesh, a: u64, b: u64) -> u64 {
+    let slot = edge_hash(a, b) & edges.mask
+    while edges.slots[slot] != 0 {
+        let corner = edges.slots[slot] - 1
+        if mesh.corners[corner].vertex == a && edges.end(mesh, corner) == b { return corner }
+        slot = (slot + 1) & edges.mask
+    }
+    NONE
+}
+/// The corner on the other side of the edge that starts at a corner, or NONE.
+pub fn Edges.twin(edges: Edges, mesh: Mesh, corner: u64) -> u64 {
+    edges.find(mesh, edges.end(mesh, corner), mesh.corners[corner].vertex)
+}
+
+priv fn find_root(mut parent: Vec<u64>, start: u64) -> u64 {
+    let i = start
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+@derive(Copy)
+pub struct Check {
+    pub open_edges: u64
+    pub bad_edges: u64
+    pub degenerate_faces: u64
+    pub pieces: u64
+    pub volume: f64
+}
+
+pub fn Mesh.check(mesh: Mesh) -> Check {
+    let check = Check { open_edges: 0, bad_edges: 0, degenerate_faces: 0, pieces: 0, volume: mesh.volume() }
+    let edges = Edges.new(mesh)
+    let parent: Vec<u64> = []
+    for v in 0..mesh.verts.len() { parent.push(v) }
+    for c in 0..mesh.corners.len() {
+        let a = mesh.corners[c].vertex
+        let b = edges.end(mesh, c)
+        if edges.find(mesh, a, b) != c { check.bad_edges += 1 }
+        else if edges.find(mesh, b, a) == NONE { check.open_edges += 1 }
+        let root = find_root(mut parent, b)
+        let own = find_root(mut parent, a)
+        parent[own] = root
+    }
+    for v in 0..mesh.verts.len() {
+        if parent[v] == v { check.pieces += 1 }
+    }
+    for f in 0..mesh.faces.len() {
+        if length(mesh.area_normal(f)) < 1e-12 { check.degenerate_faces += 1 }
+    }
+    check
+}

@@ -1,0 +1,477 @@
+/// Modelling edits. Those that work on faces use the `selected` marks as input,
+/// and leave the resulting faces selected.
+namespace g3d
+
+/// Replaces a mesh's geometry and keeps its settings.
+priv fn replace_geometry(mut mesh: Mesh, move result: Mesh) {
+    result.smooth_angle = mesh.smooth_angle
+    result.uv_method = mesh.uv_method
+    result.uv_scale = mesh.uv_scale
+    result.uv_axis = mesh.uv_axis
+    mesh = move result
+    mesh.remove_unused()
+}
+
+/// Imported UVs cannot be worked out for new faces, so they give way to the
+/// automatic method.
+pub fn Mesh.topology_changed(mut mesh: Mesh) {
+    mesh.uv_valid = false
+    if mesh.uv_method == .Imported { mesh.uv_method = .Smart }
+}
+/// For edits that move vertices without changing faces.
+pub fn Mesh.shape_changed(mut mesh: Mesh) {
+    if mesh.uv_method != .Imported { mesh.uv_valid = false }
+}
+
+/// Returns how many faces were selected. Without a direction every vertex moves
+/// along the normals around it.
+pub fn Mesh.extrude(mut mesh: Mesh, distance: f32, direction: Option<Vec3>, scale: f32) -> u64 {
+    let edges = Edges.new(mesh)
+    let old_faces = mesh.faces.len()
+    let old_verts = mesh.verts.len()
+    let selected: u64 = 0
+    let moved: Vec<u64> = Vec.filled(old_verts, NONE)
+    let planes: Vec<u64> = Vec.filled(old_verts, 0)
+    let normals: Vec<Vec3> = Vec.filled(old_verts, zero3())
+    let bounds = no_bounds()
+    for f in 0..old_faces {
+        let face = mesh.faces[f]
+        if !face.selected { continue }
+        selected += 1
+        let normal = mesh.normal(f)
+        for c in face.first..face.first + face.count {
+            let v = mesh.corners[c].vertex
+            // Faces lying in one plane must count once, or their number would
+            // tilt the direction.
+            if dot(normals[v], normal) < 0.999 {
+                normals[v] = add(normals[v], normal)
+                planes[v] += 1
+            }
+            moved[v] = 0
+            bounds.add(mesh.verts[v])
+        }
+    }
+    let center = bounds.center()
+    for v in 0..old_verts {
+        if moved[v] == NONE { continue }
+        // Longer at corners, so that walls keep an even thickness.
+        let count = planes[v].to_f32()
+        let n = match direction {
+            .Some(d) => normalize(d)
+            .None => mul(normals[v], count / most(dot(normals[v], normals[v]), 0.3 * count))
+        }
+        let p = add(center, mul(sub(mesh.verts[v], center), scale))
+        moved[v] = mesh.vertex(add(p, mul(n, distance)))
+    }
+    for f in 0..old_faces {
+        let old = mesh.faces[f]
+        if !old.selected { continue }
+        for i in 0..old.count {
+            let a = mesh.corners[old.first + i].vertex
+            let b = mesh.corners[old.first + (i + 1) % old.count].vertex
+            let twin = edges.find(mesh, b, a)
+            if twin != NONE && mesh.faces[edges.corner_face[twin]].selected { continue }
+            let _ = mesh.face([a, b, moved[b], moved[a]], old)
+        }
+    }
+    for f in 0..old_faces {
+        let face = mesh.faces[f]
+        if !face.selected { continue }
+        for c in face.first..face.first + face.count { mesh.corners[c].vertex = moved[mesh.corners[c].vertex] }
+    }
+    mesh.remove_unused()
+    mesh.topology_changed()
+    selected
+}
+
+/// The point `amount` inside the corner between the edges from a to p and from
+/// p to b.
+priv fn inner_corner(a: Vec3, p: Vec3, b: Vec3, normal: Vec3, amount: f32) -> Vec3 {
+    let n1 = normalize(cross(normal, sub(p, a)))
+    let n2 = normalize(cross(normal, sub(b, p)))
+    add(p, mul(add(n1, n2), amount / most(1.0 + dot(n1, n2), 0.05)))
+}
+
+pub fn Mesh.inset(mut mesh: Mesh, amount: f32, depth: f32) fails { Fail } {
+    for f in 0..mesh.faces.len() {
+        let old = mesh.faces[f]
+        if !old.selected { continue }
+        let first = old.first
+        let count = old.count
+        let normal = mesh.normal(f)
+        let base = mesh.verts.len()
+        for i in 0..count {
+            let p = inner_corner(mesh.at(first + (i + count - 1) % count), mesh.at(first + i), mesh.at(first + (i + 1) % count), normal, amount)
+            mesh.vertex(p)
+        }
+        for i in 0..count {
+            let j = (i + 1) % count
+            let before = sub(mesh.at(first + j), mesh.at(first + i))
+            if dot(before, sub(mesh.verts[base + j], mesh.verts[base + i])) <= 0.0 {
+                fail Fail { msg: "an inset of ${plain(amount)} is too large for face $f (its edge is ${plain(length(before))} long); use a smaller amount, or leave out narrow faces made by 'bevel' with 'select' {\"direction\": \"top\", \"angle\": 10}" }
+            }
+        }
+        for i in 0..count {
+            let j = (i + 1) % count
+            let a = mesh.corners[first + i].vertex
+            let b = mesh.corners[first + j].vertex
+            let _ = mesh.face([a, b, base + j, base + i], old)
+        }
+        for i in 0..count {
+            mesh.corners[first + i].vertex = base + i
+            mesh.verts[base + i] = add(mesh.verts[base + i], mul(normal, depth))
+        }
+    }
+    mesh.topology_changed()
+}
+
+/// Where a corner goes when only one of its two edges is cut: along the other.
+priv fn slide(p: Vec3, kept: Vec3, cut: Vec3, amount: f32) -> Vec3 {
+    let along = normalize(sub(kept, p))
+    let sine = length(cross(along, normalize(sub(cut, p))))
+    mul(along, amount / most(sine, 0.2))
+}
+
+struct BevelPlan {
+    /// Per corner: the new vertex.
+    point: Vec<u64>
+    /// The new vertices around each old vertex.
+    polygons: Vec<Vec<u64>>
+    result: Mesh
+}
+
+/// The next corner around the same vertex.
+priv fn around(mesh: Mesh, edges: Edges, c: u64) -> u64 {
+    edges.find(mesh, mesh.corners[c].vertex, mesh.corners[edges.previous(mesh, c)].vertex)
+}
+
+priv fn plan_bevel(mesh: Mesh, edges: Edges, sharp: Vec<bool>, amount: f32) -> BevelPlan {
+    let plan = BevelPlan { point: Vec.filled(mesh.corners.len(), 0), polygons: [], result: Mesh.new() }
+    let done: Vec<bool> = Vec.filled(mesh.corners.len(), false)
+    for seed in 0..mesh.corners.len() {
+        if done[seed] { continue }
+        // Walk around the vertex, starting after a cut edge if there is one.
+        let start = seed
+        let c = seed
+        while true {
+            if sharp[c] {
+                start = c
+                break
+            }
+            c = around(mesh, edges, c)
+            if c == seed { break }
+        }
+        let cuts: u64 = 0
+        c = start
+        while true {
+            if sharp[c] { cuts += 1 }
+            c = around(mesh, edges, c)
+            if c == start { break }
+        }
+
+        let p = mesh.at(start)
+        let offset = zero3()
+        let samples: u64 = 0
+        let polygon: Vec<u64> = []
+        c = start
+        while true {
+            let next = edges.next(mesh, c)
+            let previous = edges.previous(mesh, c)
+            let cut_out = sharp[c]
+            let cut_in = sharp[previous]
+            if cut_out && cut_in {
+                let normal = mesh.normal(edges.corner_face[c])
+                offset = sub(inner_corner(mesh.at(previous), p, mesh.at(next), normal, amount), p)
+                samples = 1
+            } else if cut_out {
+                offset = add(offset, slide(p, mesh.at(previous), mesh.at(next), amount))
+                samples += 1
+            } else if cut_in {
+                offset = add(offset, slide(p, mesh.at(next), mesh.at(previous), amount))
+                samples += 1
+            }
+            done[c] = true
+            plan.point[c] = plan.result.verts.len()
+            let twin = around(mesh, edges, c)
+            if cut_in || twin == start {
+                // A single cut fades out here, so the vertex stays put.
+                let shift = if samples > 0 && cuts > 1 { mul(offset, 1.0 / samples.to_f32()) } else { zero3() }
+                polygon.push(plan.result.vertex(add(p, shift)))
+                offset = zero3()
+                samples = 0
+            }
+            c = twin
+            if c == start { break }
+        }
+        if polygon.len() >= 3 { plan.polygons.push(move polygon) }
+    }
+    plan
+}
+
+priv fn bevel_fits(mesh: Mesh, edges: Edges, plan: BevelPlan) -> bool {
+    for c in 0..mesh.corners.len() {
+        let next = edges.next(mesh, c)
+        let before = sub(mesh.at(next), mesh.at(c))
+        let after = sub(plan.result.verts[plan.point[next]], plan.result.verts[plan.point[c]])
+        if dot(before, after) < 0.02 * dot(before, before) { return false }
+    }
+    true
+}
+
+/// Cuts the edges sharper than `angle` that touch a selected face. Shrinks
+/// `wanted` until it fits, and returns the amount used.
+pub fn Mesh.bevel(mut mesh: Mesh, wanted: f32, angle: f32) -> f32 fails { Fail } {
+    let amount = wanted
+    let edges = Edges.new(mesh)
+    let sharp: Vec<bool> = Vec.filled(mesh.corners.len(), false)
+    let limit = cos(radians(angle))
+    let cut = false
+    let closed = !edges.duplicates
+    if closed {
+        for c in 0..mesh.corners.len() {
+            let twin = edges.twin(mesh, c)
+            if twin == NONE {
+                closed = false
+                break
+            }
+            let f = edges.corner_face[c]
+            let g = edges.corner_face[twin]
+            if (mesh.faces[f].selected || mesh.faces[g].selected) && dot(mesh.normal(f), mesh.normal(g)) < limit {
+                sharp[c] = true
+                cut = true
+            }
+        }
+    }
+    if !closed { fail Fail { msg: "bevel needs a closed mesh, and this one has open or badly joined edges" } }
+    if !cut { fail Fail { msg: "no selected edge is sharper than ${plain(angle)} degrees; use a smaller angle" } }
+
+    for _ in 0..40u64 {
+        let plan = plan_bevel(mesh, edges, sharp, amount)
+        if !bevel_fits(mesh, edges, plan) {
+            amount *= 0.8
+            continue
+        }
+        for face in mesh.faces {
+            let ids: Vec<u64> = []
+            for c in face.first..face.first + face.count { ids.push(plan.point[c]) }
+            let _ = plan.result.face(ids, face)
+        }
+        for c in 0..mesh.corners.len() {
+            let twin = edges.twin(mesh, c)
+            if !sharp[c] || twin < c { continue }
+            let strip = [plan.point[edges.next(mesh, c)], plan.point[c], plan.point[edges.next(mesh, twin)], plan.point[twin]]
+            let face = plan.result.face(strip, mesh.faces[edges.corner_face[c]])
+            if face != NONE { plan.result.faces[face].selected = true }
+        }
+        let face_at: Vec<u64> = Vec.filled(plan.result.verts.len(), 0)
+        for c in 0..mesh.corners.len() { face_at[plan.point[c]] = edges.corner_face[c] }
+        for polygon in plan.polygons {
+            let face = plan.result.face(polygon, mesh.faces[face_at[polygon[0]]])
+            if face != NONE { plan.result.faces[face].selected = true }
+        }
+        let result = std.mem.replace(mut plan.result, Mesh.new())
+        replace_geometry(mut mesh, move result)
+        mesh.topology_changed()
+        return amount
+    }
+    fail Fail { msg: "no bevel fits these edges; the mesh may have folded or zero-area faces" }
+}
+
+pub fn Mesh.subdivide(mut mesh: Mesh, smooth: bool) fails { Fail } {
+    let verts = mesh.verts.len()
+    let corners = mesh.corners.len()
+    if corners > MAX_FACES { fail Fail { msg: "subdividing would create $corners faces; the limit is $MAX_FACES" } }
+    let edges = Edges.new(mesh)
+    if edges.duplicates { fail Fail { msg: "subdivide needs a mesh without badly joined edges; run inspect to see them" } }
+    let result = Mesh.new()
+    let centers: Vec<Vec3> = []
+    for f in 0..mesh.faces.len() { centers.push(mesh.center(f)) }
+    for p in mesh.verts { result.vertex(p) }
+    let face_sum: Vec<Vec3> = Vec.filled(verts, zero3())
+    let edge_sum: Vec<Vec3> = Vec.filled(verts, zero3())
+    let border_sum: Vec<Vec3> = Vec.filled(verts, zero3())
+    let faces_at: Vec<u64> = Vec.filled(verts, 0)
+    let edges_at: Vec<u64> = Vec.filled(verts, 0)
+    let borders_at: Vec<u64> = Vec.filled(verts, 0)
+    let middle: Vec<u64> = Vec.filled(corners, 0)
+    for c in 0..corners {
+        let a = mesh.corners[c].vertex
+        let b = edges.end(mesh, c)
+        let twin = edges.find(mesh, b, a)
+        let half = mix3(mesh.verts[a], mesh.verts[b], 0.5)
+        let center = centers[edges.corner_face[c]]
+        face_sum[a] = add(face_sum[a], center)
+        faces_at[a] += 1
+        if twin < c {
+            middle[c] = middle[twin]
+            continue
+        }
+        let point = half
+        if twin != NONE && smooth { point = mix3(half, mix3(center, centers[edges.corner_face[twin]], 0.5), 0.5) }
+        middle[c] = result.vertex(point)
+        for v in [a, b] {
+            edge_sum[v] = add(edge_sum[v], half)
+            edges_at[v] += 1
+            if twin == NONE {
+                border_sum[v] = add(border_sum[v], half)
+                borders_at[v] += 1
+            }
+        }
+    }
+    if smooth {
+        for v in 0..verts {
+            let p = mesh.verts[v]
+            if borders_at[v] > 0 {
+                result.verts[v] = mix3(p, mul(border_sum[v], 1.0 / borders_at[v].to_f32()), 0.5)
+            } else if faces_at[v] > 0 {
+                let n = faces_at[v].to_f32()
+                let f = mul(face_sum[v], 1.0 / n)
+                let e = mul(edge_sum[v], 1.0 / edges_at[v].to_f32())
+                result.verts[v] = mul(add(add(f, mul(e, 2.0)), mul(p, n - 3.0)), 1.0 / n)
+            }
+        }
+    }
+    for f in 0..mesh.faces.len() {
+        let face = mesh.faces[f]
+        let center = result.vertex(centers[f])
+        for i in 0..face.count {
+            let c = face.first + i
+            let before = face.first + (i + face.count - 1) % face.count
+            let added = result.face([mesh.corners[c].vertex, middle[c], center, middle[before]], face)
+            if added != NONE { result.faces[added].selected = face.selected }
+        }
+    }
+    replace_geometry(mut mesh, move result)
+    mesh.topology_changed()
+}
+
+pub fn Mesh.delete_selected(mut mesh: Mesh) {
+    mesh.faces.retain { f => !f.selected }
+    mesh.remove_unused()
+}
+
+pub fn Mesh.mirror(mut mesh: Mesh, axis: u64, offset: f32) {
+    let tolerance = 1e-4 * length(mesh.bounds().size())
+    for p in mut mesh.verts {
+        if (axis_of(p, axis) - offset).abs() <= tolerance { p = with_axis(p, axis, offset) }
+    }
+    // A face lying on the mirror plane would end up inside the joined shape.
+    for f in 0..mesh.faces.len() {
+        let face = mesh.faces[f]
+        let flat = true
+        for c in face.first..face.first + face.count { flat = flat && axis_of(mesh.at(c), axis) == offset }
+        mesh.faces[f].selected = flat
+    }
+    mesh.faces.retain { f => !f.selected }
+    let old_faces = mesh.faces.len()
+    let twin: Vec<u64> = []
+    for v in 0..mesh.verts.len() {
+        let p = mesh.verts[v]
+        let value = axis_of(p, axis)
+        twin.push(if value == offset { v } else { mesh.vertex(with_axis(p, axis, 2.0 * offset - value)) })
+    }
+    for f in 0..old_faces {
+        let face = mesh.faces[f]
+        let ids: Vec<u64> = []
+        for i in 0..face.count { ids.push(twin[mesh.corners[face.first + face.count - 1 - i].vertex]) }
+        let added = mesh.face(ids, face)
+        if added == NONE { continue }
+        mesh.faces[added].selected = true
+        let first = mesh.faces[added].first
+        for i in 0..mesh.faces[added].count { mesh.corners[first + i].uv = mesh.corners[face.first + face.count - 1 - i].uv }
+    }
+    mesh.remove_unused()
+    // Imported UVs are shared by both halves; others are worked out again.
+    mesh.shape_changed()
+}
+
+priv fn share_along(bounds: Bounds, p: Vec3, axis: u64) -> f32 {
+    let low = axis_of(bounds.min, axis)
+    let size = axis_of(bounds.max, axis) - low
+    if size > 1e-9 { (axis_of(p, axis) - low) / size } else { 0.0 }
+}
+
+pub fn Mesh.taper(mut mesh: Mesh, axis: u64, factor: f32) {
+    let bounds = mesh.bounds()
+    let center = bounds.center()
+    for p in mut mesh.verts {
+        let s = 1.0 + (factor - 1.0) * share_along(bounds, p, axis)
+        let scaled = add(center, mul(sub(p, center), s))
+        p = with_axis(scaled, axis, axis_of(p, axis))
+    }
+    mesh.shape_changed()
+}
+
+pub fn Mesh.twist(mut mesh: Mesh, axis: u64, degrees: f32) {
+    let bounds = mesh.bounds()
+    let center = bounds.center()
+    for p in mut mesh.verts {
+        let turn = with_axis(zero3(), axis, degrees * share_along(bounds, p, axis))
+        p = add(center, rotate(sub(p, center), turn))
+    }
+    mesh.shape_changed()
+}
+
+pub fn Mesh.roughen(mut mesh: Mesh, amount: f32, size: f32, seed: i64) {
+    let normals: Vec<Vec3> = Vec.filled(mesh.verts.len(), zero3())
+    for f in 0..mesh.faces.len() {
+        let normal = mesh.area_normal(f)
+        let face = mesh.faces[f]
+        for c in face.first..face.first + face.count {
+            let v = mesh.corners[c].vertex
+            normals[v] = add(normals[v], normal)
+        }
+    }
+    for v in 0..mesh.verts.len() {
+        let p = mul(mesh.verts[v], 1.0 / size)
+        let n = 0.7 * noise(p, seed) + 0.3 * noise(mul(p, 2.3), seed + 1)
+        mesh.verts[v] = add(mesh.verts[v], mul(normalize(normals[v]), n * amount))
+    }
+    mesh.shape_changed()
+}
+
+priv fn select_up(mut mesh: Mesh) {
+    for f in 0..mesh.faces.len() { mesh.faces[f].selected = mesh.normal(f).y > 0.9 }
+}
+priv fn select_all(mut mesh: Mesh) {
+    for f in mut mesh.faces { f.selected = true }
+}
+
+test "edits keep a box closed" {
+    let m = shape_box(v3(1.0, 1.0, 1.0))
+    select_up(mut m)
+    assert m.extrude(0.5, .None, 1.0) == 1
+    assert_solid(m, 1.5)
+    m.inset(0.1, -0.1)?
+    assert_solid(m, 1.5 - 0.064)
+    let b = shape_box(v3(1.0, 1.0, 1.0))
+    select_all(mut b)
+    assert b.bevel(0.1, 30.0)? == 0.1
+    assert b.faces.len() == 26
+    assert_solid(b, 0.945)
+    select_all(mut b)
+    assert b.bevel(5.0, 30.0)? < 1.0
+    let s = shape_box(v3(1.0, 1.0, 1.0))
+    s.subdivide(true)?
+    assert s.faces.len() == 24
+    s.subdivide(false)?
+    assert s.check().open_edges == 0
+}
+
+test "mirror joins both halves" {
+    let m = shape_box(v3(1.0, 1.0, 1.0))
+    for p in mut m.verts { p.x += 0.5 }
+    m.mirror(0, 0.0)
+    assert_solid(m, 2.0)
+    m.taper(1, 0.5)
+    m.twist(1, 45.0)
+    m.roughen(0.01, 0.3, 4)
+    assert m.check().open_edges == 0
+}
+
+test "an inset that is too large is explained" {
+    let m = shape_box(v3(1.0, 1.0, 1.0))
+    select_all(mut m)
+    let message = try { m.inset(0.6, 0.0)?; "" } catch { Fail { msg } => msg }
+    assert message.contains("too large for face 0")
+}

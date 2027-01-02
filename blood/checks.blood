@@ -1,0 +1,126 @@
+/// Tests that go through the commands, as an agent does.
+namespace g3d
+
+/// Runs a script. Returns the error, or nothing.
+priv fn Session.try_script(mut s: Session, script: str) -> str needs { Native, std.sys.Fs, std.tasks.Tasks } {
+    s.run(json_parse(std.bytes.of_str(script)) ?? Json {}).text_or("error", "")
+}
+
+struct Mistake { script: str, message: str }
+
+test "mistakes are explained and change nothing" {
+    provide { Native, std.tasks.PoolTasks, std.sys.MemFs } {
+        let s = Session.new("work", true)
+        assert s.try_script("[{\"op\":\"undo\"}]").contains("nothing to undo")
+        assert s.try_script("[{\"op\":\"render\"}]").contains("empty")
+        assert s.try_script("[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"}]") == ""
+        let mistakes = [
+            Mistake { script: "[]", message: "expected a list" }
+            Mistake { script: "[{\"op\":\"explode\"}]", message: "the commands are: add" }
+            Mistake { script: "[{\"op\":\"add\",\"name\":\"b\"}]", message: "needs 'shape', one of: box" }
+            Mistake { script: "[{\"op\":\"add\",\"name\":\"b\",\"shape\":\"box\",\"sise\":[1,1,1]}]", message: "no parameter 'sise'" }
+            Mistake { script: "[{\"op\":\"add\",\"name\":\"b\",\"shape\":\"sphere\",\"segments\":1}]", message: "must be from 3 to 256" }
+            Mistake { script: "[{\"op\":\"add\",\"name\":\"b\",\"shape\":\"sphere\",\"segments\":4.5}]", message: "whole number" }
+            Mistake { script: "[{\"op\":\"add\",\"name\":\"b\",\"shape\":\"box\",\"at\":[1,1e30,1]}]", message: "must be [x, y, z]" }
+            Mistake { script: "[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"}]", message: "already used" }
+            // The first command is fine, but nothing may stay.
+            Mistake { script: "[{\"op\":\"add\",\"name\":\"b\",\"shape\":\"box\"},{\"op\":\"bevel\",\"object\":\"c\",\"amount\":1}]", message: "no object 'c'; the scene has: a, b" }
+            Mistake { script: "[{\"op\":\"inset\",\"object\":\"a\",\"select\":\"top\",\"amount\":2}]", message: "too large" }
+            Mistake { script: "[{\"op\":\"inset\",\"object\":\"a\",\"select\":\"roof\",\"amount\":0.1}]", message: "cannot be 'roof'" }
+            Mistake { script: "[{\"op\":\"material\",\"name\":\"m\",\"color\":\"red\"}]", message: "must be a color" }
+            Mistake { script: "[{\"op\":\"material\",\"name\":\"m\",\"color_map\":\"none.png\"}]", message: "cannot open" }
+            Mistake { script: "[{\"op\":\"trim_sheet\",\"name\":\"k\",\"strips\":[{\"name\":\"w\"},{\"name\":\"i\"}]}]", message: "strip 0: 'strip' needs 'pattern'" }
+            Mistake { script: "[{\"op\":\"export\",\"file\":\"../a.glb\"}]", message: "outside the project folder" }
+            Mistake { script: "[{\"op\":\"export\",\"file\":\"a.glb\",\"textures\":\"../up\"}]", message: "'textures' must be" }
+            Mistake { script: "[{\"op\":\"attach\"}]", message: "no joints yet" }
+            Mistake { script: "[{\"op\":\"render\",\"time\":1}]", message: "'time' needs a 'clip'" }
+        ]
+        for m in mistakes {
+            assert s.try_script(m.script).contains(m.message)
+            assert s.scene.objects.len() == 1 && s.scene.materials.is_empty() && s.log.items.len() == 1
+        }
+    }
+}
+
+test "undo goes back one list" {
+    provide { Native, std.tasks.PoolTasks, std.sys.MemFs } {
+        let s = Session.new("", false)
+        assert s.try_script("[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"}]") == ""
+        assert s.try_script("[{\"op\":\"inset\",\"object\":\"a\",\"select\":\"top\",\"amount\":0.2},{\"op\":\"extrude\",\"object\":\"a\",\"select\":\"last\",\"distance\":-0.5}]") == ""
+        assert s.scene.objects[0].mesh.faces.len() == 14 && s.log.items.len() == 3
+        assert s.try_script("[{\"op\":\"undo\"}]") == ""
+        assert s.scene.objects[0].mesh.faces.len() == 6 && s.log.items.len() == 1
+    }
+}
+
+/// A body with a joint, a clip and a trim sheet.
+const ARM: str = "[{\"op\":\"trim_sheet\",\"name\":\"kit\",\"size\":64,\"strips\":[{\"name\":\"wood\",\"pattern\":\"planks\"},{\"name\":\"iron\",\"pattern\":\"metal\"}]},{\"op\":\"add\",\"name\":\"arm\",\"shape\":\"cylinder\",\"radius\":0.2,\"height\":2},{\"op\":\"subdivide\",\"object\":\"arm\",\"smooth\":false},{\"op\":\"assign\",\"material\":\"kit\",\"strip\":\"wood\"},{\"op\":\"skeleton\",\"joints\":[{\"name\":\"low\",\"at\":[0,-1,0]},{\"name\":\"high\",\"parent\":\"low\",\"at\":[0,0,0],\"tail\":[0,1,0]}]},{\"op\":\"attach\"},{\"op\":\"animate\",\"name\":\"wave\",\"loop\":true,\"length\":1,\"keys\":[{\"time\":0,\"pose\":{\"high\":[0,0,0]}},{\"time\":0.5,\"pose\":{\"high\":[0,0,60]}}]}]"
+
+test "an export can be read back" {
+    provide { Native, std.tasks.PoolTasks, std.sys.MemFs } {
+        for compress in ["none", "all"] {
+            let s = Session.new("", false)
+            assert s.try_script(ARM) == ""
+            let triangles = s.scene.objects[0].mesh.triangles()
+            let volume = s.scene.objects[0].mesh.volume()
+            assert s.try_script("[{\"op\":\"export\",\"file\":\"arm.glb\",\"lods\":1,\"compress\":\"$compress\"},{\"op\":\"clear\"},{\"op\":\"import\",\"file\":\"arm.glb\"}]") == ""
+            assert s.scene.objects.len() == 1 && s.scene.images.len() == 3
+            assert s.scene.joints.len() == 2 && s.scene.clips.len() == 1 && s.scene.objects[0].root == 0
+            let mesh: view Mesh = s.scene.objects[0].mesh
+            assert mesh.triangles() == triangles && (mesh.volume() - volume).abs() < 0.005
+            assert mesh.check().open_edges == 0
+        }
+    }
+}
+
+test "damaged files are refused or read safely" {
+    provide { Native, std.tasks.PoolTasks, std.sys.MemFs } {
+        for compress in ["none", "all"] {
+            let s = Session.new("", false)
+            assert s.try_script(ARM) == ""
+            assert s.try_script("[{\"op\":\"export\",\"file\":\"arm.glb\",\"lods\":0,\"compress\":\"$compress\"},{\"op\":\"clear\"}]") == ""
+            let file = read_file("arm.glb")?
+            for i in 1..30u64 {
+                let at = file.len() * i / 30
+                write_file("cut.glb", file.view_of()[0..at])?
+                assert s.try_script("[{\"op\":\"import\",\"file\":\"cut.glb\"}]") != ""
+                let bad = file.clone()
+                bad[at] = bad[at] ^ 255
+                write_file("bad.glb", bad)?
+                // Either way is fine, as long as it comes back.
+                let _ = s.try_script("[{\"op\":\"clear\"},{\"op\":\"import\",\"file\":\"bad.glb\"},{\"op\":\"clear\"}]")
+                assert s.scene.objects.is_empty()
+            }
+        }
+    }
+}
+
+priv fn Server.ask(mut server: Server, line: str) -> Json needs { Native, std.sys.Fs, std.tasks.Tasks } {
+    let text = server.handle(std.bytes.of_str(line)) ?? "null"
+    json_parse(std.bytes.of_str(text)) ?? Json {}
+}
+
+test "the MCP server answers" {
+    provide { Native, std.tasks.PoolTasks, std.sys.MemFs } {
+        let server = Server.new("work")
+        let hello = server.ask("{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}").member("result")
+        assert hello.text_or("protocolVersion", "") == "2025-06-18"
+        assert server.ask("{\"id\":1,\"method\":\"tools/list\"}").member("result").member("tools").items.len() == 2
+        assert server.handle(std.bytes.of_str("{\"method\":\"notifications/initialized\"}")).is_none()
+        assert server.ask("{").member("error").number_or("code", 0.0) == -32700.0
+        assert server.ask("[1]").member("error").number_or("code", 0.0) == -32600.0
+        assert server.ask("{\"id\":1,\"method\":\"fly\"}").member("error").number_or("code", 0.0) == -32601.0
+
+        let call = "{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"commands\":"
+        let drawn = server.ask("$call[{\"op\":\"add\",\"name\":\"a\",\"shape\":\"box\"},{\"op\":\"render\",\"size\":64}]}}}").member("result")
+        assert !drawn.has("isError")
+        let content = drawn.member("content")
+        assert content.items.len() == 2 && content.items[1].text_or("mimeType", "") == "image/png"
+        assert content.items[1].text_or("data", "").starts_with("iVBOR")
+        // Another scene knows nothing of the first.
+        let other = server.ask("$call[{\"op\":\"flip\",\"object\":\"a\"}],\"scene\":\"b\"}}}").member("result")
+        assert other.yes("isError", false)
+        let help = server.ask("{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"help\",\"arguments\":{\"commands\":[\"bevel\"]}}}").member("result")
+        assert help.member("content").items[0].text_or("text", "").starts_with("bevel: ")
+    }
+}

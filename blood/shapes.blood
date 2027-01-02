@@ -1,0 +1,228 @@
+/// Starting shapes. All are centred on the origin unless they take coordinates.
+namespace g3d
+
+/// A loop of vertices, or a single vertex where it has no radius.
+@derive(Copy)
+struct Ring { first: u64, count: u64 }
+
+priv fn add_ring(mut mesh: Mesh, center: Vec3, u: Vec3, v: Vec3, radius: f32, segments: u64) -> Ring {
+    let r = Ring { first: mesh.verts.len(), count: if radius > 1e-7 { segments } else { 1 } }
+    if r.count == 1 {
+        mesh.vertex(center)
+        return r
+    }
+    for i in 0..segments {
+        let a = 2.0 * PI * i.to_f32() / segments.to_f32()
+        mesh.vertex(add(center, add(mul(u, cos(a) * radius), mul(v, sin(a) * radius))))
+    }
+    r
+}
+
+priv fn bridge(mut mesh: Mesh, a: Ring, b: Ring) {
+    let segments = std.num.max(a.count, b.count)
+    if segments == 1 { return }
+    for i in 0..segments {
+        let j = (i + 1) % segments
+        mesh.face([a.first + i % a.count, b.first + i % b.count, b.first + j % b.count, a.first + j % a.count], Face {})
+    }
+}
+
+priv fn cap_ring(mut mesh: Mesh, r: Ring, reverse: bool) {
+    if r.count < 3 { return }
+    let ids: Vec<u64> = []
+    for i in 0..r.count { ids.push(r.first + (if reverse { r.count - 1 - i } else { i })) }
+    let _ = mesh.face(ids, Face {})
+}
+
+priv fn face_outwards(mut mesh: Mesh) {
+    if mesh.volume() < 0.0 { mesh.flip() }
+}
+
+pub fn shape_box(size: Vec3) -> Mesh {
+    let mesh = Mesh.new()
+    for i in 0..8u64 {
+        mesh.vertex(v3(
+            if i & 1 != 0 { size.x / 2.0 } else { -size.x / 2.0 },
+            if i & 2 != 0 { size.y / 2.0 } else { -size.y / 2.0 },
+            if i & 4 != 0 { size.z / 2.0 } else { -size.z / 2.0 },
+        ))
+    }
+    let sides: [[u64; 4]; 6] = [[4, 5, 7, 6], [1, 0, 2, 3], [5, 1, 3, 7], [0, 4, 6, 2], [6, 7, 3, 2], [0, 1, 5, 4]]
+    for side in sides { mesh.face(side, Face {}) }
+    mesh
+}
+
+pub fn shape_plane(width: f32, depth: f32) -> Mesh {
+    let mesh = Mesh.new()
+    mesh.vertex(v3(-width / 2.0, 0.0, depth / 2.0))
+    mesh.vertex(v3(width / 2.0, 0.0, depth / 2.0))
+    mesh.vertex(v3(width / 2.0, 0.0, -depth / 2.0))
+    mesh.vertex(v3(-width / 2.0, 0.0, -depth / 2.0))
+    mesh.face([0, 1, 2, 3], Face {})
+    mesh
+}
+
+const ICO_FACES: [[u64; 3]; 20] = [
+    [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4]
+    [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8]
+    [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]
+]
+
+pub fn shape_icosphere(radius: f32, subdivisions: u64) -> Mesh {
+    let t: f32 = 1.618034
+    let mesh = Mesh.new()
+    let points: [Vec3; 12] = [
+        v3(-1.0, t, 0.0), v3(1.0, t, 0.0), v3(-1.0, -t, 0.0), v3(1.0, -t, 0.0), v3(0.0, -1.0, t), v3(0.0, 1.0, t)
+        v3(0.0, -1.0, -t), v3(0.0, 1.0, -t), v3(t, 0.0, -1.0), v3(t, 0.0, 1.0), v3(-t, 0.0, -1.0), v3(-t, 0.0, 1.0)
+    ]
+    for p in points { mesh.vertex(p) }
+    for f in ICO_FACES { mesh.face(f, Face {}) }
+    for _ in 0..subdivisions {
+        let finer = Mesh.new()
+        let edges = Edges.new(mesh)
+        for p in mesh.verts { finer.vertex(p) }
+        let middle: Vec<u64> = []
+        for c in 0..mesh.corners.len() {
+            let a = mesh.at(c)
+            let b = mesh.verts[edges.end(mesh, c)]
+            let twin = edges.twin(mesh, c)
+            middle.push(if twin < c { middle[twin] } else { finer.vertex(mix3(a, b, 0.5)) })
+        }
+        for f in mesh.faces {
+            let c = f.first
+            for i in 0..3u64 {
+                finer.face([mesh.corners[c + i].vertex, middle[c + i], middle[c + (i + 2) % 3]], Face {})
+            }
+            finer.face([middle[c], middle[c + 1], middle[c + 2]], Face {})
+        }
+        for p in mut finer.verts { p = normalize(p) }
+        mesh = move finer
+    }
+    for p in mut mesh.verts { p = mul(normalize(p), radius) }
+    mesh
+}
+
+pub fn shape_torus(radius: f32, thickness: f32, segments: u64, sides: u64) -> Mesh {
+    let mesh = Mesh.new()
+    let first = Ring { first: 0, count: 0 }
+    let previous = first
+    for i in 0..segments {
+        let a = 2.0 * PI * i.to_f32() / segments.to_f32()
+        let out = v3(cos(a), 0.0, sin(a))
+        let r = add_ring(mut mesh, mul(out, radius), out, v3(0.0, 1.0, 0.0), thickness, sides)
+        if i > 0 { bridge(mut mesh, previous, r) } else { first = r }
+        previous = r
+    }
+    bridge(mut mesh, previous, first)
+    face_outwards(mut mesh)
+    mesh
+}
+
+/// Turns (radius, height) points around Y. With `closed` the last point joins
+/// the first, which makes a ring; otherwise open ends are capped.
+pub fn shape_lathe(profile: [Vec2], segments: u64, closed: bool) -> Mesh fails { Fail } {
+    for i in 0..profile.len() {
+        if profile[i].x < 0.0 { fail Fail { msg: "profile point $i has a negative radius" } }
+    }
+    let mesh = Mesh.new()
+    let first = Ring { first: 0, count: 0 }
+    let previous = first
+    for i in 0..profile.len() {
+        let p = profile[i]
+        let r = add_ring(mut mesh, v3(0.0, p.y, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), p.x, segments)
+        if i > 0 { bridge(mut mesh, previous, r) } else { first = r }
+        previous = r
+    }
+    if closed {
+        bridge(mut mesh, previous, first)
+    } else {
+        cap_ring(mut mesh, first, false)
+        cap_ring(mut mesh, previous, true)
+    }
+    if mesh.faces.is_empty() { fail Fail { msg: "the profile has no surface: at least one point needs a radius above 0" } }
+    face_outwards(mut mesh)
+    mesh
+}
+
+/// Sweeps a circle along a path, with one radius per point.
+pub fn shape_tube(path: [Vec3], radii: [f32], sides: u64) -> Mesh fails { Fail } {
+    let count = path.len()
+    for i in 0..count - 1 {
+        if length(sub(path[i + 1], path[i])) < 1e-6 { fail Fail { msg: "path points $i and ${i + 1} are in the same place" } }
+    }
+    let mesh = Mesh.new()
+    let u = zero3()
+    let first = Ring { first: 0, count: 0 }
+    let previous = first
+    for i in 0..count {
+        let before = if i > 0 { normalize(sub(path[i], path[i - 1])) } else { normalize(sub(path[1], path[0])) }
+        let after = if i + 1 < count { normalize(sub(path[i + 1], path[i])) } else { before }
+        let along = normalize(add(before, after))
+        if length(along) < 0.5 { fail Fail { msg: "the path turns straight back at point $i" } }
+        if i == 0 { u = cross(if along.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }, along) }
+        // Carry the previous ring's direction forward so the tube never twists.
+        u = normalize(sub(u, mul(along, dot(u, along))))
+        if length(u) < 0.5 { fail Fail { msg: "the path bends too sharply at point $i; add points around the bend" } }
+        let r = add_ring(mut mesh, path[i], u, cross(u, along), radii[i], sides)
+        if i > 0 { bridge(mut mesh, previous, r) } else { first = r }
+        previous = r
+    }
+    cap_ring(mut mesh, first, false)
+    cap_ring(mut mesh, previous, true)
+    if mesh.faces.is_empty() { fail Fail { msg: "the tube has no surface: at least one radius must be above 0" } }
+    face_outwards(mut mesh)
+    mesh
+}
+
+priv fn side_of(a: Vec2, b: Vec2, p: Vec2) -> f32 { (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) }
+
+/// Gives thickness along Z to a closed outline in the XY plane.
+pub fn shape_prism(outline: [Vec2], depth: f32) -> Mesh fails { Fail } {
+    let count = outline.len()
+    for i in 0..count {
+        let a = outline[i]
+        let b = outline[(i + 1) % count]
+        if std.f32.hypot(b.x - a.x, b.y - a.y) < 1e-6 {
+            fail Fail { msg: "outline points $i and ${(i + 1) % count} are in the same place; do not repeat the first point at the end" }
+        }
+        for j in i + 2..count {
+            if (j + 1) % count == i { continue }
+            let c = outline[j]
+            let d = outline[(j + 1) % count]
+            if side_of(a, b, c) * side_of(a, b, d) < 0.0 && side_of(c, d, a) * side_of(c, d, b) < 0.0 {
+                fail Fail { msg: "the outline crosses itself between points $i and $j" }
+            }
+        }
+    }
+    let mesh = Mesh.new()
+    for side in 0..2u64 {
+        for p in outline { mesh.vertex(v3(p.x, p.y, if side == 1 { depth / 2.0 } else { -depth / 2.0 })) }
+    }
+    let back = Ring { first: 0, count }
+    let front = Ring { first: count, count }
+    bridge(mut mesh, back, front)
+    cap_ring(mut mesh, back, false)
+    cap_ring(mut mesh, front, true)
+    face_outwards(mut mesh)
+    mesh
+}
+
+priv fn assert_solid(mesh: Mesh, volume: f64) {
+    let c = mesh.check()
+    assert c.open_edges == 0 && c.bad_edges == 0 && c.pieces == 1 && c.degenerate_faces == 0
+    assert (c.volume - volume).abs() < 0.02 * volume
+}
+
+test "shapes are closed and have the right volume" {
+    assert_solid(shape_box(v3(1.0, 2.0, 3.0)), 6.0)
+    assert_solid(shape_icosphere(1.0, 3), 4.15)
+    assert_solid(shape_torus(1.0, 0.25, 64, 32), 1.2337)
+    assert_solid(shape_lathe([v2(0.5, 0.0), v2(0.5, 1.0)], 64, false)?, 0.7854)
+    assert_solid(shape_tube([v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(1.0, 1.0, 0.0)], [0.1, 0.1, 0.1], 24)?, 0.053)
+    assert_solid(shape_prism([v2(0.0, 0.0), v2(2.0, 0.0), v2(2.0, 1.0), v2(1.0, 1.0), v2(1.0, 2.0), v2(0.0, 2.0)], 1.0)?, 3.0)
+}
+
+test "a crossed outline is refused" {
+    let message = try { shape_prism([v2(0.0, 0.0), v2(1.0, 1.0), v2(1.0, 0.0), v2(0.0, 1.0)], 1.0)?; "" } catch { Fail { msg } => msg }
+    assert message.contains("crosses itself")
+}

@@ -1,0 +1,661 @@
+/// Commands that look at the scene, and read and write files.
+namespace g3d
+
+// ---- Measuring ----
+
+priv fn inspect_object(mut s: Session, i: u64, list_faces: bool, mut result: Json) -> Json {
+    let strips = s.scene.strips.clone()
+    s.scene.objects[i].mesh.update_uv(strips)
+    let object: view Object = s.scene.objects[i]
+    let mesh: view Mesh = object.mesh
+    let count = mesh.faces.len()
+    let entry = jobject()
+    let problems = jlist()
+    entry.put_object(object)
+    let check = check_solid(mesh)
+    let closed = check.flat < count && check.open_edges == 0 && check.bad_edges == 0
+    entry.put("closed", jbool(closed))
+    entry.put("pieces", jcount(check.pieces))
+    if closed { entry.put_number("volume", check.volume) }
+    if check.bad_edges > 0 { problems.push(jtext("${check.bad_edges} edges are shared by faces that disagree or overlap")) }
+    // Hidden faces are often removed on purpose.
+    if check.open_edges > 0 { entry.put("note", jtext("${check.open_edges} open edges; fine where other parts hide them, elsewhere the inside shows")) }
+    if check.degenerate_faces > 0 { problems.push(jtext("${check.degenerate_faces} faces have no area")) }
+    if closed && check.volume < 0.0 { problems.push(jtext("inside out; use 'flip'")) }
+    let bare: u64 = 0
+    let seen: Vec<bool> = Vec.filled(s.scene.materials.len(), false)
+    for f in mesh.faces {
+        if f.material == NONE { bare += 1 } else { seen[f.material] = true }
+    }
+    if object.root != NONE { entry.put("skeleton", jtext(s.scene.joints[object.root].name)) }
+    let materials = jlist()
+    for m in 0..seen.len() {
+        if seen[m] { materials.push(jtext(s.scene.materials[m].name)) }
+    }
+    entry.put("materials", move materials)
+    if bare > 0 { problems.push(jtext("$bare faces have no material")) }
+    let density = s.scene.density(s.pictures, mesh)
+    if density > 0.0 { entry.put_number("pixels_per_metre", density) }
+    entry.put("problems", move problems)
+    if !list_faces { return entry }
+    let list = jlist()
+    for f in 0..count {
+        if f == 200 {
+            result.warn("'${object.name}' has $count faces; only the first 200 are listed")
+            break
+        }
+        let face = jobject()
+        face.put("id", jcount(f))
+        face.put("center", rounded_vec(mesh.center(f)))
+        face.put("normal", rounded_vec(mesh.normal(f)))
+        face.put_number("area", length(mesh.area_normal(f)).to_f64() / 2.0)
+        list.push(move face)
+    }
+    entry.put("face_list", move list)
+    entry
+}
+
+fn run_inspect(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let used: Vec<bool> = if s.scene.objects.is_empty() { [] } else { s.scene.need_objects(c, "object")? }
+    let objects = jlist()
+    let triangles: u64 = 0
+    let lowest: f64 = 0.0
+    let highest: f64 = 0.0
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        let entry = inspect_object(mut s, i, c.yes("faces", false), mut result)
+        triangles += s.scene.objects[i].mesh.triangles()
+        let density = entry.number_or("pixels_per_metre", 0.0)
+        if density > 0.0 {
+            if lowest == 0.0 || density < lowest { lowest = density }
+            if density > highest { highest = density }
+        }
+        objects.push(move entry)
+    }
+    result.put("objects", move objects)
+    if highest > 2.5 * lowest {
+        result.warn("textures are ${fixed1(highest / lowest)} times sharper on some objects than on others; see 'pixels_per_metre', and render with mode density")
+    }
+    if !s.scene.joints.is_empty() {
+        let joints = jlist()
+        for joint in s.scene.joints {
+            let entry = jobject()
+            entry.put("name", jtext(joint.name))
+            if joint.parent != NONE { entry.put("parent", jtext(s.scene.joints[joint.parent].name)) }
+            entry.put("at", rounded_vec(joint.at))
+            joints.push(move entry)
+        }
+        result.put("joints", move joints)
+    }
+    if !s.scene.clips.is_empty() {
+        let clips = jlist()
+        for clip in s.scene.clips {
+            let entry = jobject()
+            entry.put("name", jtext(clip.name))
+            entry.put_number("seconds", clip.length.to_f64())
+            entry.put("loop", jbool(clip.loops))
+            clips.push(move entry)
+        }
+        result.put("clips", move clips)
+    }
+    result.put("triangles", jcount(triangles))
+    let names = jlist()
+    for m in s.scene.materials { names.push(jtext(m.name)) }
+    result.put("materials", move names)
+}
+
+/// A number with one digit after the point.
+priv fn fixed1(value: f64) -> str {
+    let tenths = (value * 10.0 + 0.5).floor().to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+// ---- Versions ----
+
+/// All collision shapes for the chosen objects: "none", "hull", "box", or
+/// "per_object" for a hull each. With `fallback` a flat shape gets a thin box.
+priv fn make_collisions(scene: Scene, used: Vec<bool>, kind: str, fallback: bool, mut result: Json) -> Vec<Mesh> fails { Fail } {
+    let list: Vec<Mesh> = []
+    if kind == "none" { return list }
+    let solid = false
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        for f in scene.objects[i].mesh.faces { solid = solid || f.card == .None }
+    }
+    let points: Vec<Vec3> = []
+    for i in 0..used.len() {
+        if used[i] {
+            // Players walk through leaves, but bump into the trunk.
+            let mesh: view Mesh = scene.objects[i].mesh
+            let hard: Vec<bool> = Vec.filled(mesh.verts.len(), false)
+            for f in mesh.faces {
+                if solid && f.card != .None { continue }
+                for k in f.first..f.first + f.count { hard[mesh.corners[k].vertex] = true }
+            }
+            for v in 0..hard.len() {
+                if hard[v] { points.push(mesh.verts[v]) }
+            }
+        }
+        if points.is_empty() || (kind != "per_object" && i + 1 < used.len()) { continue }
+        let hull: Option<Mesh> = .None
+        if kind != "box" {
+            hull = try { .Some(convex_hull(points)?) } catch { Fail { msg } => {
+                if !fallback { fail Fail { msg } }
+                result.warn("the shape is flat, so its collision is a thin box")
+                .None
+            } }
+        }
+        match move hull {
+            .Some(mesh) => list.push(move mesh)
+            .None => {
+                let b = no_bounds()
+                for p in points { b.add(p) }
+                let size = b.size()
+                let center = b.center()
+                let box_ = shape_box(v3(most(size.x, 0.01), most(size.y, 0.01), most(size.z, 0.01)))
+                for p in mut box_.verts { p = add(p, center) }
+                list.push(move box_)
+            }
+        }
+        points.clear()
+    }
+    list
+}
+
+/// The nearest version, within the triangle limit.
+priv fn make_model(mut scene: Scene, used: Vec<bool>, limit: u64, mut result: Json) -> Model needs { Native, std.tasks.Tasks } {
+    let model = Model.new(mut scene, used)
+    model.optimize()
+    let triangles = model.triangles()
+    if triangles <= limit { return model }
+    let Reduced { model: smaller, error } = Model.reduced(scene, used, limit, 1.0)
+    result.warn("reduced from $triangles to ${smaller.triangles()} triangles to meet the limit of $limit (shape changed by ${fixed1(100.0 * error.to_f64())}%)")
+    if smaller.triangles() > limit { result.warn("still above the triangle limit; simplify the shape or use fewer separate pieces") }
+    smaller
+}
+
+priv fn make_lod(scene: Scene, used: Vec<bool>, nearest: Model, level: u64) -> Model needs { Native, std.tasks.Tasks } {
+    let Reduced { model, .. } = Model.reduced(scene, used, nearest.triangles() >> level, 0.01 * (1u64 << level).to_f32())
+    model
+}
+
+/// Adds the picture that stands in for the model far away to the scene.
+priv fn make_far(mut scene: Scene, mut pictures: Pictures, model: Model, name: str, size: u64) -> Model needs { Native, std.tasks.Tasks } {
+    let label = unique_name("${name}_far", "far") { n => scene.find_material(n) != NONE }
+    far_picture(mut scene, mut pictures, model, label, size)
+}
+
+/// Reports how much of each see-through material is drawn for nothing.
+priv fn put_empty(scene: Scene, pictures: Pictures, model: Model, mut result: Json) {
+    let list = jlist()
+    for part in model.parts {
+        if part.material == NONE { continue }
+        let m: view Material = scene.materials[part.material]
+        if m.alpha == .Opaque || m.maps[MAP_COLOR] == NONE { continue }
+        let uvs: Vec<Vec2> = []
+        for i in part.indices { uvs.push(part.vertices[i.to_u64()].uv) }
+        let empty = empty_share(pictures.at(scene, m.maps[MAP_COLOR]), if m.alpha == .Mask { m.alpha_cutoff } else { 0.05 }, uvs)
+        let entry = jobject()
+        entry.put("material", jtext(m.name))
+        entry.put_number("empty_share", empty.to_f64())
+        list.push(move entry)
+        // A few large pieces, like a crack on a wall, cost little.
+        if empty > 0.65 && part.indices.len() > 60 {
+            result.warn("${percent(empty)}% of the area drawn with '${m.name}' is empty, which costs phones as much as if it were not")
+        }
+    }
+    if !list.items.is_empty() { result.put("see_through", move list) }
+}
+
+/// The skeleton that moves the chosen objects, or NONE.
+priv fn Scene.find_skeleton(scene: Scene, used: Vec<bool>) -> u64 fails { Fail } {
+    let root = NONE
+    for o in 0..used.len() {
+        let own = scene.objects[o].root
+        if !used[o] || own == NONE { continue }
+        if root != NONE && root != own {
+            fail failure("the objects follow two skeletons, '${scene.joints[root].name}' and '${scene.joints[own].name}'; handle them one at a time")
+        }
+        root = own
+    }
+    root
+}
+
+// ---- Previews ----
+
+const VIEWS: str = "iso|iso_back|front|back|left|right|top|bottom"
+const MAX_MOMENTS: u64 = 16
+
+priv fn read_pose(scene: Scene, c: Json, mut pose: Vec<Pose>) fails { Fail } {
+    let i = c.find("pose")
+    if i == NONE { return }
+    if c.items[i].kind != .Object { fail failure("'pose' must be an object like {\"knee_l\": [40, 0, 0]}") }
+    for k in 0..c.items[i].keys.len() {
+        let joint = scene.need_joint(c.items[i].keys[k])?
+        match c.items[i].items[k].as_vec3() {
+            .Some(angles) => { pose[joint].turn = quat_from_degrees(angles) }
+            .None => { fail failure("the pose of '${c.items[i].keys[k]}' must be [x, y, z] in degrees") }
+        }
+    }
+}
+
+priv fn Scene.need_clip(scene: Scene, name: str) -> u64 fails { Fail } {
+    let clip = scene.find_clip(name)
+    if clip != NONE { return clip }
+    let names: Vec<str> = []
+    for known in scene.clips { names.push(known.name.clone()) }
+    fail failure("there is no clip '$name'; ${if names.is_empty() { "make one with 'animate'" } else { "the clips are: ${some_names(names)}" }}")
+}
+
+/// A clip, or NONE, and the moments of it to draw.
+struct Moments { clip: u64, times: Vec<f32> }
+
+/// One moment, a list, or 8 spread over the whole clip.
+priv fn read_moments(scene: Scene, c: Json) -> Moments fails { Fail } {
+    if !c.has("clip") {
+        if c.has("time") { fail failure("'time' needs a 'clip'") }
+        return Moments { clip: NONE, times: [0.0] }
+    }
+    if c.yes("impostor", false) { fail failure("the far-away picture does not move; leave out 'clip'") }
+    let clip = scene.need_clip(c.text_or("clip", ""))?
+    let times: Vec<f32> = []
+    match c.get("time") {
+        .None => {
+            // The end of a loop is its start again.
+            let pieces: f32 = if scene.clips[clip].loops { 8.0 } else { 7.0 }
+            for i in 0..8u64 { times.push(scene.clips[clip].length * i.to_f32() / pieces) }
+        }
+        .Some(time) => {
+            if time.kind == .Number { return Moments { clip, times: [time.number.to_f32()] } }
+            if time.kind != .List || time.items.is_empty() || time.items.len() > MAX_MOMENTS {
+                fail failure("'time' must be a number of seconds, or a list of up to $MAX_MOMENTS")
+            }
+            for item in time.items {
+                if item.kind != .Number { fail failure("'time' must list numbers of seconds") }
+                times.push(item.number.to_f32())
+            }
+        }
+    }
+    Moments { clip, times }
+}
+
+/// Where to look from, as azimuth and elevation.
+priv fn read_cameras(c: Json) -> Vec<Vec2> fails { Fail } {
+    let angles = [v2(35.0, 25.0), v2(215.0, 25.0), v2(0.0, 0.0), v2(180.0, 0.0), v2(-90.0, 0.0), v2(90.0, 0.0), v2(0.0, 90.0), v2(0.0, -90.0)]
+    let cameras: Vec<Vec2> = []
+    match c.get("view") {
+        .None => cameras.push(angles[0])
+        .Some(views) => {
+            if views.kind == .Text {
+                let view_ = choice(VIEWS, views.text)
+                if view_ == NONE { fail failure("there is no view '${views.text}'; use one of: $VIEWS") }
+                cameras.push(angles[view_])
+            } else {
+                if views.kind != .List { fail failure("'view' takes up to 8 of: $VIEWS") }
+                for item in views.items {
+                    let view_ = if item.kind == .Text { choice(VIEWS, item.text) } else { NONE }
+                    if view_ == NONE || cameras.len() == 8 { fail failure("'view' takes up to 8 of: $VIEWS") }
+                    cameras.push(angles[view_])
+                }
+                if cameras.is_empty() { fail failure("'view' is an empty list") }
+            }
+        }
+    }
+    if c.has("azimuth") || c.has("elevation") { return [v2(c.num("azimuth", 0.0), c.num("elevation", 0.0))] }
+    cameras
+}
+
+fn run_render(mut s: Session, c: Json, mut result: Json) needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Fail } {
+    let modes: [RenderMode; 6] = [.Shaded, .Wireframe, .UvChecker, .Normals, .Density, .Weights]
+    let cameras = read_cameras(c)?
+    let size = c.int("size", 512)
+    // Several moments are drawn as a row for each view.
+    let Moments { clip, times } = read_moments(s.scene, c)?
+    let tiles = cameras.len() * times.len()
+    let columns: u64 = if cameras.len() > 1 && times.len() > 1 { times.len() } else if tiles == 1 { 1 } else if tiles <= 4 { 2 } else if tiles <= 6 { 3 } else { 4 }
+    let rows = (tiles + columns - 1) / columns
+    if size * columns > 4096 || size * rows > 8192 {
+        fail failure("the image would be ${size * columns} x ${size * rows} pixels; use a smaller 'size'")
+    }
+    let path = if c.has("file") { s.resolve(c.text_or("file", ""))? } else { "" }
+    let used = s.scene.need_objects(c, "object")?
+    let level = c.int("lod", 0)
+    let model = if level > 0 {
+        let nearest = make_model(mut s.scene, used, NONE, mut result)
+        make_lod(s.scene, used, nearest, level)
+    } else { Model.new(mut s.scene, used) }
+    if model.parts.is_empty() { fail failure("there is nothing to draw") }
+    let root = s.scene.find_skeleton(used)?
+    let outline = c.yes("joints", false)
+    if root == NONE && (c.has("pose") || c.has("clip") || outline) { fail failure("no skeleton moves these objects yet; use 'skeleton' and then 'attach'") }
+
+    let shown = s.scene.clone()
+    let models: Vec<Model> = []
+    let bones: Vec<Mesh> = []
+    for time in times {
+        let posed = model.clone()
+        let lines = Mesh.new()
+        if root != NONE {
+            let pose = rest_pose(shown)
+            if clip != NONE { shown.clips[clip].sample(time, mut pose) }
+            read_pose(shown, c, mut pose)?
+            let joints = pose_matrices(shown, pose)
+            posed.pose(joints)
+            if outline { skeleton_outline(shown, root, joints, mut lines) }
+        }
+        models.push(move posed)
+        bones.push(move lines)
+    }
+    let pictures = s.pictures.all.len()
+    if c.yes("impostor", false) {
+        model = make_far(mut shown, mut s.pictures, models[0], "preview", 512)
+        models = [model.clone()]
+        bones = [Mesh.new()]
+    }
+    let hulls = make_collisions(s.scene, used, if c.yes("collision", false) { "hull" } else { "none" }, true, mut result)?
+    let look = RenderView {
+        size
+        mode: modes[choice("shaded|wireframe|uv|normals|density|weights", c.text_or("mode", "shaded"))]
+        azimuth: 0.0
+        elevation: 0.0
+        zoom: c.num("zoom", 1.0)
+        overlay: if hulls.is_empty() { Mesh.new() } else { hulls[0].clone() }
+        bones: Mesh.new()
+        center: zero3()
+        radius: 1.0
+    }
+    look.fit(models)
+    look.center = c.vec("target", look.center)
+    let sheet = Picture.blank("preview", size * columns, size * rows)
+    for i in 0..tiles {
+        let moment = i % times.len()
+        let camera = cameras[i / times.len()]
+        look.azimuth = camera.x
+        look.elevation = camera.y
+        look.bones = bones[moment].clone()
+        render(models[moment], shown, s.pictures, look, mut sheet, i % columns * size, i / columns * size)
+    }
+    // The far-away picture was only for this preview.
+    s.pictures.all.truncate(pictures)
+    let Picture { pixels, .. } = move sheet
+    let png = png_encode(size * columns, size * rows, move pixels)?
+    if !path.is_empty() {
+        write_file(path, png)?
+        result.put("file", jtext(c.text_or("file", "")))
+    }
+    s.previews.push(move png)
+    result.put("triangles", jcount(model.triangles()))
+    if cameras.len() > 1 { result.put(if times.len() > 1 { "views_top_to_bottom" } else { "views_left_to_right" }, c.items[c.find("view")].clone()) }
+    if times.len() > 1 {
+        let list = jlist()
+        for time in times { list.push(rounded(time.to_f64())) }
+        result.put("seconds_left_to_right", move list)
+    }
+}
+
+// ---- Files ----
+
+priv fn move_pivot(mut scene: Scene, mut models: Vec<Model>, mut collisions: Vec<Mesh>, pivot: str) {
+    let b = models[0].bounds()
+    let origin = b.center()
+    if pivot == "base" { origin.y = b.min.y }
+    for model in mut models {
+        for part in mut model.parts {
+            for v in mut part.vertices { v.position = sub(v.position, origin) }
+        }
+    }
+    for mesh in mut collisions {
+        for p in mut mesh.verts { p = sub(p, origin) }
+    }
+    for joint in mut scene.joints { joint.at = sub(joint.at, origin) }
+}
+
+/// The share of the asset's picture that a distance version changes clearly,
+/// drawn about as small as it will be seen.
+priv fn lod_difference(scene: Scene, pictures: Pictures, nearest: Model, lod: Model) -> f32 needs { std.tasks.Tasks } {
+    let side: u64 = 128
+    let look = RenderView { size: side, mode: .Shaded, azimuth: 0.0, elevation: 15.0, zoom: 1.0, overlay: Mesh.new(), bones: Mesh.new(), center: zero3(), radius: 1.0 }
+    look.fit([nearest.clone()])
+    let covered: u64 = 0
+    let changed: u64 = 0
+    for turn in [30.0f32, 120.0, 210.0, 300.0] {
+        look.azimuth = turn
+        let sheet = Picture.blank("", 3 * side, side)
+        render(nearest, scene, pictures, look, mut sheet, 0, 0)
+        render(lod, scene, pictures, look, mut sheet, side, 0)
+        render(Model { parts: [] }, scene, pictures, look, mut sheet, 2 * side, 0)
+        for p in 0..side * side {
+            let at = 4 * (p / side * 3 * side + p % side)
+            let apart: i64 = 0
+            let solid = false
+            for k in at..at + 3 {
+                let a = sheet.pixels[k].to_i64()
+                let b = sheet.pixels[k + 4 * side].to_i64()
+                let back = sheet.pixels[k + 8 * side].to_i64()
+                if (a - b).abs() > apart { apart = (a - b).abs() }
+                solid = solid || a != back || b != back
+            }
+            if !solid { continue }
+            covered += 1
+            if apart > 45 { changed += 1 }
+        }
+    }
+    if covered > 0 { changed.to_f32() / covered.to_f32() } else { 0.0 }
+}
+
+priv fn is_plain_folder(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || !path_is_inside(name) { return false }
+    for c in std.bytes.of_str(name) {
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 45 && c <= 47) || c == 95) { return false }
+    }
+    true
+}
+
+/// The asset itself and then its versions for further away.
+priv fn make_versions(mut scene: Scene, pictures: Pictures, used: Vec<bool>, c: Json, versions: bool, mut result: Json) -> Vec<Model> needs { Native, std.tasks.Tasks } fails { Fail } {
+    let nearest = make_model(mut scene, used, c.int("max_triangles", 5000), mut result)
+    if nearest.parts.is_empty() { fail failure("there is nothing to export") }
+    let models: Vec<Model> = [move nearest]
+    if !versions { return models }
+    let leaves = false
+    for i in 0..used.len() { leaves = leaves || (used[i] && scene.objects[i].mesh.has_cards()) }
+    for level in 1..=c.int("lods", 2) {
+        let lod = make_lod(scene, used, models[0], level)
+        let before = models[models.len() - 1].triangles()
+        let after = lod.triangles()
+        if after == 0 || after.to_f32() > before.to_f32() * 0.85 {
+            result.warn("no LOD $level: the shape cannot lose more triangles without looking different")
+            break
+        }
+        // Leaves are thinned out on purpose, so they always differ.
+        let change = if leaves { 0.0 } else { lod_difference(scene, pictures, models[0], lod) }
+        if change > 0.17 {
+            result.warn("LOD $level looks different in ${percent(change)}% of the picture, so parts may be missing or poke through; see it with render and lod $level, and use fewer 'lods' if it is broken")
+        }
+        models.push(move lod)
+    }
+    models
+}
+
+/// Reports the skeleton of an export and returns its first joint, or NONE.
+priv fn report_skeleton(scene: Scene, used: Vec<bool>, mut result: Json) -> u64 fails { Fail } {
+    let root = scene.find_skeleton(used)?
+    if root == NONE { return root }
+    let joints: u64 = 0
+    for j in 0..scene.joints.len() {
+        if scene.is_under(j, root) { joints += 1 }
+    }
+    result.put("joints", jcount(joints))
+    if joints > 64 { result.warn("$joints joints are slow on phones; stay below 64") }
+    for o in 0..used.len() {
+        if used[o] && scene.objects[o].root == NONE {
+            result.warn("'${scene.objects[o].name}' is not attached to the skeleton, so it only follows '${scene.joints[root].name}'")
+        }
+    }
+    root
+}
+
+priv fn report_models(scene: Scene, models: Vec<Model>, collisions: u64, impostor: bool, mut result: Json) {
+    let lods = jlist()
+    for i in 0..models.len() {
+        let entry = jobject()
+        entry.put("triangles", jcount(models[i].triangles()))
+        entry.put("vertices", jcount(models[i].vertices()))
+        if impostor && i == models.len() - 1 { entry.put("impostor", jbool(true)) }
+        lods.push(move entry)
+    }
+    result.put("lods", move lods)
+    result.put("size_m", rounded_vec(models[0].bounds().size()))
+    let count = models[0].parts.len()
+    result.put("materials", jcount(count))
+    result.put("collision_shapes", jcount(collisions))
+    let plants: u64 = 0
+    for part in models[0].parts {
+        if part.material != NONE && scene.materials[part.material].plants[0] > 0 { plants += 1 }
+    }
+    if count > 2 {
+        result.warn("$count materials means $count draw calls; a trim sheet would need one${if plants > 1 { ", and 'with' in 'cutout' puts two plants in one image" } else { "" }}")
+    }
+    for part in models[0].parts {
+        if part.material == NONE { result.warn("some faces have no material") }
+        if part.vertices.len() > 65535 { result.warn("a part has more than 65,535 vertices, which some phones draw slowly") }
+    }
+}
+
+fn run_export(mut s: Session, c: Json, mut result: Json) needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Fail } {
+    let file = c.text_or("file", "")
+    if file.len() < 5 || !file.ends_with(".glb") { fail failure("'file' must end in .glb") }
+    if c.has("textures") && !is_plain_folder(c.text_or("textures", "")) {
+        fail failure("'textures' must be a folder name beside the file, using letters, digits, '-', '_' and '/'")
+    }
+    let layout = c.text_or("layout", "one_file")
+    let compress = c.text_or("compress", "none")
+    let pack_meshes = compress == "meshes" || compress == "all"
+    if layout == "godot" && pack_meshes { fail failure("Godot cannot read compressed meshes; use compress textures with layout godot") }
+    let path = s.resolve(file)?
+    let used = s.scene.need_objects(c, "object")?
+    check_size(c.int("impostor_size", 512))?
+    let versions = layout != "godot"
+    if !versions && (c.has("lods") || c.yes("impostor", false)) {
+        result.warn("layout godot has only the nearest version; use layout separate to get the others")
+    }
+    let stem = file_of(file)
+    let name = if c.has("name") { c.text_or("name", "") } else { stem[0..stem.len() - 4].clone() }
+    // A copy, because the far-away picture adds images that are only for the
+    // file.
+    let scene = s.scene.clone()
+    let models = make_versions(mut scene, s.pictures, used, c, versions, mut result)?
+    let pictures = s.pictures.all.len()
+    let impostor = versions && c.yes("impostor", false)
+    if impostor {
+        let far = make_far(mut scene, mut s.pictures, models[0], name, c.int("impostor_size", 512))
+        models.push(move far)
+    }
+    let solid = if c.has("collision_from") { scene.need_objects(c, "collision_from")? } else { used.clone() }
+    let collisions = make_collisions(scene, solid, c.text_or("collision", "hull"), !c.has("collision"), mut result)?
+    let pivot = c.text_or("pivot", "keep")
+    if pivot != "keep" { move_pivot(mut scene, mut models, mut collisions, pivot) }
+    let root = report_skeleton(scene, used, mut result)?
+    let clips: Vec<bool> = Vec.filled(scene.clips.len(), !c.has("clips"))
+    if c.get("clips") is .Some(wanted) {
+        if wanted.kind == .Text { clips[scene.need_clip(wanted.text)?] = true }
+        for one in wanted.items { clips[scene.need_clip(one.text)?] = true }
+    }
+    if !clips.is_empty() && root == NONE { result.warn("no clips were written, because these objects are not attached to a skeleton") }
+
+    result.put("file", jtext(file))
+    report_models(scene, models, collisions.len(), impostor, mut result)
+    put_empty(scene, s.pictures, models[0], mut result)
+    let textures: Option<str> = if c.has("textures") { .Some(c.text_or("textures", "")) } else { .None }
+    let base = path[0..path.len() - 4].clone()
+    let warnings: Vec<str> = []
+    let options = Export {
+        path: .Some(path.clone())
+        name: name.clone()
+        textures: textures.clone()
+        max_texture: c.int("max_texture", 1024)
+        root
+        clips: clips.clone()
+        pack_meshes
+        pack_textures: compress == "textures" || compress == "all"
+        godot: layout == "godot"
+    }
+    let main_models: Vec<Model> = if layout == "one_file" { models.clone() } else { [models[0].clone()] }
+    let main_collisions: Vec<Mesh> = if layout == "separate" { [] } else { collisions.clone() }
+    gltf_write(scene, s.pictures, main_models, main_collisions, options, mut result, mut warnings)?
+    if compress != "none" {
+        // The same file in the plain form, to compare with.
+        let plain_form = options.clone()
+        plain_form.path = .None
+        plain_form.pack_meshes = false
+        plain_form.pack_textures = false
+        let measured = jobject()
+        let ignored: Vec<str> = []
+        gltf_write(scene, s.pictures, main_models, main_collisions, plain_form, mut measured, mut ignored)?
+        let before = jobject()
+        for key in ["file_bytes", "texture_bytes"] { before.put(key, jnumber(measured.number_or(key, 0.0))) }
+        result.put("without_compression", move before)
+    }
+    if layout == "separate" {
+        // The versions, and then the collision.
+        let others = jlist()
+        for i in 1..=models.len() {
+            let last = i == models.len()
+            if last && collisions.is_empty() { break }
+            let ending = if last { "_collision" } else { "_LOD$i" }
+            let extra = options.clone()
+            extra.path = .Some("$base$ending.glb")
+            extra.clips = []
+            if !last { extra.name = "$name$ending" }
+            let report = jobject()
+            gltf_write(scene, s.pictures, if last { [] } else { [models[i].clone()] }, if last { collisions.clone() } else { [] }, extra, mut report, mut warnings)?
+            let entry = jobject()
+            entry.put("file", jtext("${file[0..file.len() - 4]}$ending.glb"))
+            entry.put("file_bytes", jnumber(report.number_or("file_bytes", 0.0)))
+            others.push(move entry)
+        }
+        result.put("other_files", move others)
+    }
+    s.pictures.all.truncate(pictures)
+    for text in warnings { result.warn(text) }
+}
+
+fn run_import(mut s: Session, c: Json, mut result: Json) needs { Native, std.sys.Fs } fails { Fail } {
+    let path = s.resolve(c.text_or("file", ""))?
+    let clips = s.scene.clips.len()
+    let warnings: Vec<str> = []
+    let names = gltf_read(mut s.scene, mut s.pictures, path, s.confined, mut warnings)?
+    let objects = jlist()
+    for name in names {
+        let entry = jobject()
+        entry.put_object(s.scene.objects[s.scene.find_object(name)])
+        objects.push(move entry)
+    }
+    result.put("objects", move objects)
+    if s.scene.clips.len() > clips {
+        let list = jlist()
+        for i in clips..s.scene.clips.len() { list.push(jtext(s.scene.clips[i].name)) }
+        result.put("clips", move list)
+    }
+    for text in warnings { result.warn(text) }
+}
+
+fn run_save_script(mut s: Session, c: Json, mut result: Json) needs { std.sys.Fs } fails { Fail } {
+    let path = s.resolve(c.text_or("file", ""))?
+    write_file(path, std.bytes.of_str("${s.log.pretty()}\n"))?
+    result.put("file", jtext(c.text_or("file", "")))
+    result.put("commands", jcount(s.log.items.len()))
+}
+
+fn run_undo(mut s: Session, mut result: Json) fails { Fail } {
+    let last = try { s.history.pop()? } catch { _ => { fail failure("there is nothing to undo") } }
+    let Snapshot { scene, log_size } = move last
+    s.scene = move scene
+    s.log.items.truncate(log_size)
+    result.put("objects", jcount(s.scene.objects.len()))
+}
+
+fn run_clear(mut s: Session) {
+    s.scene = Scene.new()
+    s.log.items.clear()
+}

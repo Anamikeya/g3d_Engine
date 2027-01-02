@@ -1,0 +1,275 @@
+/// Joints: which ones move each vertex, and posing a model with them.
+namespace g3d
+
+/// Moves points from the rest pose to where a joint puts them.
+@derive(Copy)
+pub struct Matrix { pub x: Vec3, pub y: Vec3, pub z: Vec3, pub at: Vec3 }
+
+/// Joints are turned only relative to their parent, so at rest none are turned.
+pub fn Scene.is_under(scene: Scene, joint: u64, root: u64) -> bool {
+    let j = joint
+    while j != NONE && j != root { j = scene.joints[j].parent }
+    j != NONE
+}
+
+/// The lines a joint moves: to each of its children, or to its own end.
+priv fn bone_ends(scene: Scene, joint: u64) -> Vec<Vec3> {
+    let j: view Joint = scene.joints[joint]
+    let ends: Vec<Vec3> = []
+    for i in joint + 1..scene.joints.len() {
+        if scene.joints[i].parent == joint { ends.push(scene.joints[i].at) }
+    }
+    if j.tail is .Some(tail) { ends.push(tail) } else if ends.is_empty() {
+        // A guess: half as long as the bone before it.
+        ends.push(if j.parent == NONE { j.at } else { add(j.at, mul(sub(j.at, scene.joints[j.parent].at), 0.5)) })
+    }
+    ends
+}
+
+@derive(Copy)
+struct BoneDistance { facing: f32, straight: f32 }
+
+/// How far a joint's bones are from a point on the surface. `straight` ignores
+/// the way it faces.
+priv fn bone_distance(from: Vec3, ends: Vec<Vec3>, p: Vec3, normal: Vec3) -> BoneDistance {
+    let out = BoneDistance { facing: HUGE, straight: HUGE }
+    for end in ends {
+        let line = sub(end, from)
+        let along = clamp(dot(sub(p, from), line) / most(dot(line, line), 1e-12), 0.0, 1.0)
+        let to = sub(add(from, mul(line, along)), p)
+        let distance = length(to)
+        // A bone in front of the surface belongs to another part of the body,
+        // like the arm that hangs beside a chest.
+        let outside = if distance > 0.0 { dot(to, normal) / distance } else { 0.0 }
+        out.straight = least(out.straight, distance)
+        out.facing = least(out.facing, distance * (1.0 + 4.0 * clamp(outside + 0.1, 0.0, 1.0)))
+    }
+    out
+}
+
+/// Averages the weights of neighbours that are close together, which removes
+/// creases where the nearest joint changes.
+priv fn smooth_weights(mesh: Mesh, reach: Vec<f32>, mut weights: Vec<f32>, joints: u64) {
+    for _ in 0..3u64 {
+        let sum: Vec<f32> = Vec.filled(weights.len(), 0.0)
+        let share: Vec<f32> = Vec.filled(mesh.verts.len(), 0.0)
+        for face in mesh.faces {
+            for i in 0..face.count {
+                let a = mesh.corners[face.first + i].vertex
+                let b = mesh.corners[face.first + (i + 1) % face.count].vertex
+                let near = 1.0 - length(sub(mesh.verts[a], mesh.verts[b])) / (least(reach[a], reach[b]) + 1e-9)
+                if near <= 0.0 { continue }
+                share[a] += near
+                share[b] += near
+                for j in 0..joints {
+                    sum[a * joints + j] += near * weights[b * joints + j]
+                    sum[b * joints + j] += near * weights[a * joints + j]
+                }
+            }
+        }
+        for v in 0..mesh.verts.len() {
+            if share[v] <= 0.0 { continue }
+            for j in v * joints..(v + 1) * joints { weights[j] = 0.5 * (weights[j] + sum[j] / share[v]) }
+        }
+    }
+}
+
+/// Keeps the four strongest joints, in steps that add up to exactly 255.
+/// Rounding leans down, so that the strongest never ends below the second.
+pub fn pack_weights(weights: [f32], joint_of: Vec<u64>) -> Skin {
+    let best = [NONE, NONE, NONE, NONE]
+    for j in 0..weights.len() {
+        if weights[j] <= 0.004 { continue }
+        for k in 0..4u64 {
+            if best[k] == NONE || weights[j] > weights[best[k]] {
+                let i: u64 = 3
+                while i > k {
+                    best[i] = best[i - 1]
+                    i -= 1
+                }
+                best[k] = j
+                break
+            }
+        }
+    }
+    let skin = no_skin()
+    let total: f32 = 0.0
+    for b in best {
+        if b != NONE { total += weights[b] }
+    }
+    let left: u64 = 255
+    for i in 0..4u64 {
+        let k = 3 - i
+        if best[k] == NONE { continue }
+        let share = if k > 0 { (255.0 * weights[best[k]] / total + 0.25).to_u64() } else { left }
+        if share > 0 { skin.joint[k] = joint_of[best[k]].to_u8() }
+        skin.weight[k] = share.to_u8()
+        left -= share
+    }
+    skin
+}
+
+/// Weights for every vertex of an attached object. Vertices without weights of
+/// their own follow the nearest joints.
+pub fn skin_object(scene: Scene, object: Object) -> Vec<Skin> {
+    let mesh: view Mesh = object.mesh
+    let count = mesh.verts.len()
+    let out: Vec<Skin> = if mesh.skinned { mesh.skin.clone() } else { Vec.filled(count, no_skin()) }
+    let own: u64 = 0
+    for s in out {
+        if s.weight[0] > 0 { own += 1 }
+    }
+    if own == count { return out }
+
+    let joint_of: Vec<u64> = []
+    for j in 0..scene.joints.len() {
+        if scene.joints[j].bone && scene.is_under(j, object.root) { joint_of.push(j) }
+    }
+    if joint_of.is_empty() { joint_of.push(object.root) }
+    let joints = joint_of.len()
+    let ends: Vec<Vec<Vec3>> = []
+    for j in joint_of { ends.push(bone_ends(scene, j)) }
+    let normals: Vec<Vec3> = Vec.filled(count, zero3())
+    for f in 0..mesh.faces.len() {
+        let face = mesh.faces[f]
+        let normal = mesh.area_normal(f)
+        for c in face.first..face.first + face.count { normals[mesh.corners[c].vertex] = add(normals[mesh.corners[c].vertex], normal) }
+    }
+    let weights: Vec<f32> = Vec.filled(count * joints, 0.0)
+    let reach: Vec<f32> = Vec.filled(count, 0.0)
+    let distance: Vec<f32> = Vec.filled(joints, 0.0)
+    let straight: Vec<f32> = Vec.filled(joints, 0.0)
+    for v in 0..count {
+        let closest = HUGE
+        for j in 0..joints {
+            let d = bone_distance(scene.joints[joint_of[j]].at, ends[j], mesh.verts[v], normalize(normals[v]))
+            distance[j] = d.facing
+            straight[j] = d.straight
+            closest = least(closest, d.straight)
+        }
+        let nearest: u64 = 0
+        for j in 0..joints {
+            // The inside of a belt faces the body, and still belongs to it.
+            if straight[j] > 2.0 * closest { distance[j] = 5.0 * straight[j] }
+            if distance[j] < distance[nearest] { nearest = j }
+        }
+        // Only joints next to the nearest one may help, so that one leg never
+        // pulls at the other.
+        let main = joint_of[nearest]
+        for j in 0..joints {
+            let joint = joint_of[j]
+            if joint != main && scene.joints[joint].parent != main && scene.joints[main].parent != joint { continue }
+            let ratio = (distance[nearest] + 1e-6) / (distance[j] + 1e-6)
+            weights[v * joints + j] = ratio.pow(2.0 / object.softness)
+        }
+        reach[v] = distance[nearest]
+    }
+    smooth_weights(mesh, reach, mut weights, joints)
+    for v in 0..count {
+        if out[v].weight[0] == 0 { out[v] = pack_weights(weights.view_of()[v * joints..(v + 1) * joints], joint_of) }
+    }
+    out
+}
+
+// ---- Posing ----
+
+priv fn Matrix.turn(m: Matrix, d: Vec3) -> Vec3 { add(mul(m.x, d.x), add(mul(m.y, d.y), mul(m.z, d.z))) }
+
+/// How a joint differs from its rest pose.
+@derive(Copy)
+pub struct Pose { pub turn: Quat, pub move_by: Vec3, pub scale: Vec3 }
+
+/// One for each joint, all at rest.
+pub fn rest_pose(scene: Scene) -> Vec<Pose> {
+    Vec.filled(scene.joints.len(), Pose { turn: no_turn(), move_by: zero3(), scale: v3(1.0, 1.0, 1.0) })
+}
+
+/// One matrix per joint.
+pub fn pose_matrices(scene: Scene, pose: Vec<Pose>) -> Vec<Matrix> {
+    let out: Vec<Matrix> = []
+    // Parents always come before their children in the list.
+    for j in 0..scene.joints.len() {
+        let p = pose[j]
+        let m = Matrix {
+            x: mul(p.turn.turn(v3(1.0, 0.0, 0.0)), p.scale.x)
+            y: mul(p.turn.turn(v3(0.0, 1.0, 0.0)), p.scale.y)
+            z: mul(p.turn.turn(v3(0.0, 0.0, 1.0)), p.scale.z)
+            at: zero3()
+        }
+        let at = scene.joints[j].at
+        let moved = add(at, p.move_by)
+        let parent = scene.joints[j].parent
+        if parent != NONE {
+            let up = out[parent]
+            m.x = up.turn(m.x)
+            m.y = up.turn(m.y)
+            m.z = up.turn(m.z)
+            moved = add(up.turn(moved), up.at)
+        }
+        m.at = sub(moved, m.turn(at))
+        out.push(m)
+    }
+    out
+}
+
+pub fn skin_direction(joints: [Matrix], skin: Skin, d: Vec3) -> Vec3 {
+    if skin.weight[0] == 0 { return d }
+    let sum = zero3()
+    for i in 0..4u64 {
+        if skin.weight[i] > 0 { sum = add(sum, mul(joints[skin.joint[i].to_u64()].turn(d), skin.weight[i].to_f32() / 255.0)) }
+    }
+    sum
+}
+
+pub fn skin_point(joints: [Matrix], skin: Skin, p: Vec3) -> Vec3 {
+    let sum = skin_direction(joints, skin, p)
+    for i in 0..4u64 {
+        if skin.weight[i] > 0 { sum = add(sum, mul(joints[skin.joint[i].to_u64()].at, skin.weight[i].to_f32() / 255.0)) }
+    }
+    sum
+}
+
+/// Adds a slim spike for every bone, to draw over a model.
+pub fn skeleton_outline(scene: Scene, root: u64, joints: Vec<Matrix>, mut out: Mesh) {
+    for j in 0..scene.joints.len() {
+        if !scene.is_under(j, root) { continue }
+        let from = scene.joints[j].at
+        for end in bone_ends(scene, j) {
+            let line = sub(end, from)
+            let across = cross(line, if line.y.abs() > 0.7 * length(line) { v3(0.0, 0.0, 1.0) } else { v3(0.0, 1.0, 0.0) })
+            let side = mul(normalize(across), 0.08 * length(line))
+            let other = mul(normalize(cross(line, side)), length(side))
+            let middle = mix3(from, end, 0.15)
+            let ids: Vec<u64> = []
+            for p in [from, end, add(middle, side), add(middle, other), sub(middle, side), sub(middle, other)] {
+                ids.push(out.vertex(add(joints[j].turn(p), joints[j].at)))
+            }
+            for k in 0..4u64 {
+                let _ = out.face([ids[0], ids[2 + (k + 1) % 4], ids[2 + k]], Face {})
+                let _ = out.face([ids[1], ids[2 + k], ids[2 + (k + 1) % 4]], Face {})
+            }
+        }
+    }
+}
+
+test "a bent arm keeps its weights tidy" {
+    let scene = Scene.new()
+    let root = scene.add_joint(Joint { name: "upper", parent: NONE, at: zero3(), tail: .None, bone: true })?
+    let _ = scene.add_joint(Joint { name: "lower", parent: root, at: v3(0.5, 0.0, 0.0), tail: .Some(v3(1.0, 0.0, 0.0)), bone: true })?
+    let points: Vec<Vec3> = []
+    for i in 0..11u64 { points.push(v3(i.to_f32() / 10.0, 0.0, 0.0)) }
+    let radii: Vec<f32> = Vec.filled(11, 0.1)
+    let o = scene.add_object("arm", shape_tube(points, radii, 8)?)
+    scene.objects[o].root = root
+    let skin = skin_object(scene, scene.objects[o])
+    for s in skin {
+        let total: u64 = 0
+        for w in s.weight { total += w.to_u64() }
+        assert total == 255 && s.weight[0] >= s.weight[1]
+    }
+    let pose = rest_pose(scene)
+    pose[1].turn = quat_from_degrees(v3(0.0, 0.0, 90.0))
+    let matrices = pose_matrices(scene, pose)
+    let end = skin_point(matrices, skin[skin.len() - 1], v3(1.0, 0.0, 0.0))
+    assert length(sub(end, v3(0.5, 0.5, 0.0))) < 0.02
+}

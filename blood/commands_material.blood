@@ -1,0 +1,407 @@
+/// Commands that make materials and put them on shapes.
+namespace g3d
+
+/// An existing material to change, or a new one.
+priv fn Scene.material_slot(mut scene: Scene, name: str) -> u64 fails { Fail } {
+    let index = scene.find_material(name)
+    if index != NONE { return index }
+    check_name(name)?
+    scene.add_material(Material { name: name.clone() })
+}
+
+/// Loads an image file. Returns its place in the scene.
+priv fn Session.load_map(mut s: Session, file: str) -> u64 needs { Native, std.sys.Fs } fails { Fail } {
+    let data = read_file(s.resolve(file)?)?
+    let stem = file_of(file)
+    let dot: u64 = 0
+    for i in 0..stem.len() {
+        if stem.byte(i) == 46 { dot = i }
+    }
+    if dot > 0 { stem = stem[0..dot].clone() }
+    let name = unique_name(stem, "image") { n => s.scene.find_image(s.pictures, n) != NONE }
+    s.scene.add_image(mut s.pictures, Picture.decode(data, name)?)
+}
+
+fn run_material(mut s: Session, c: Json, mut result: Json) needs { Native, std.sys.Fs } fails { Fail } {
+    let index = s.scene.material_slot(c.text_or("name", ""))?
+    let m = s.scene.materials[index].clone()
+    if parse_color(c.text_or("color", "")) is .Some(rgba) {
+        m.color = [to_linear(rgba[0]), to_linear(rgba[1]), to_linear(rgba[2]), rgba[3]]
+        if rgba[3] < 1.0 && !c.has("alpha") { m.alpha = .Blend }
+    }
+    if parse_color(c.text_or("emissive", "")) is .Some(rgba) { m.emissive = [to_linear(rgba[0]), to_linear(rgba[1]), to_linear(rgba[2])] }
+    m.metallic = c.num("metallic", m.metallic)
+    m.roughness = c.num("roughness", m.roughness)
+    m.double_sided = c.yes("double_sided", m.double_sided)
+    if c.has("alpha") { m.alpha = match c.text_or("alpha", "opaque") { "cutout" => Alpha.Mask, "blend" => Alpha.Blend, _ => Alpha.Opaque } }
+    // In the order of the MAP constants.
+    let maps = ["color_map", "surface_map", "normal_map", "occlusion_map", "emissive_map"]
+    for i in 0..MAP_COUNT {
+        if c.has(maps[i]) { m.maps[i] = s.load_map(c.text_or(maps[i], ""))? }
+    }
+    result.put("material", jtext(m.name))
+    if m.metallic > 0.05 && m.metallic < 0.95 && m.maps[MAP_SURFACE] == NONE {
+        result.warn("real surfaces are either metal (1) or not (0); ${plain(m.metallic)} looks unnatural")
+    }
+    s.scene.materials[index] = move m
+}
+
+const PATTERNS: str = "rough|planks|bricks|metal|checker|gradient|bark|wood"
+
+priv fn read_surface(c: Json, seed: u64) -> Surface {
+    let index = choice(PATTERNS, c.text_or("pattern", "rough"))
+    let patterns: [Pattern; 8] = [.Rough, .Planks, .Bricks, .Metal, .Checker, .Gradient, .Bark, .Wood]
+    let repeats: [u64; 8] = [6, 5, 8, 2, 8, 1, 8, 2]
+    let metal = patterns[index] == .Metal
+    Surface {
+        pattern: patterns[index]
+        color: c.color_code("color", if metal { "#9a9a98" } else { "#8d8272" })
+        color2: c.color_code("color2", if metal { "#5d4a3a" } else { "#4a4138" })
+        roughness: c.num("roughness", if metal { 0.45 } else { 0.75 })
+        metallic: c.num("metallic", if metal { 1.0 } else { 0.0 })
+        bump: c.num("bump", 0.5)
+        repeat: c.int("repeat", repeats[index])
+        seed: c.int("seed", seed)
+        patches: c.num("patches", 0.0)
+        patch_color: c.color_code("patch_color", "#7a4526")
+        height: c.num("height", 1.0)
+    }
+}
+
+/// Puts an image in the scene, in place of one with the same name.
+priv fn Session.put_image(mut s: Session, move picture: Picture) -> u64 {
+    let slot = s.scene.find_image(s.pictures, picture.name)
+    if slot == NONE { return s.scene.add_image(mut s.pictures, move picture) }
+    s.scene.images[slot] = s.pictures.add(move picture)
+    slot
+}
+
+/// Gives a material a set of images, which hold all its values.
+priv fn Session.use_images(mut s: Session, name: str, move set: PictureSet) -> u64 fails { Fail } {
+    let index = s.scene.material_slot(name)?
+    let PictureSet { color, normal, surface } = move set
+    let color_slot = s.put_image(move color)
+    let normal_slot = s.put_image(move normal)
+    let surface_slot = s.put_image(move surface)
+    s.scene.materials[index].maps[MAP_COLOR] = color_slot
+    s.scene.materials[index].maps[MAP_NORMAL] = normal_slot
+    s.scene.materials[index].maps[MAP_SURFACE] = surface_slot
+    s.scene.materials[index].maps[MAP_OCCLUSION] = surface_slot
+    s.scene.materials[index].metallic = 1.0
+    s.scene.materials[index].roughness = 1.0
+    s.scene.materials[index].color = [1.0, 1.0, 1.0, 1.0]
+    index
+}
+
+fn check_size(size: u64) fails { Fail } {
+    if size & (size - 1) != 0 { fail failure("'size' must be 64, 128, 256, 512, 1024 or 2048") }
+}
+
+fn run_surface(mut s: Session, c: Json, mut result: Json) needs { std.tasks.Tasks } fails { Fail } {
+    let name = c.text_or("name", "")
+    let size = c.int("size", 512)
+    check_size(size)?
+    let _ = s.use_images(name, surface_pictures(name, [read_surface(c, 1)], size))?
+    result.put("material", jtext(name))
+}
+
+fn run_trim_sheet(mut s: Session, c: Json, mut result: Json) needs { std.tasks.Tasks } fails { Fail } {
+    let strips = c.items[c.find("strips")].clone()
+    let name = c.text_or("name", "")
+    let size = c.int("size", 1024)
+    if strips.kind != .List || strips.items.len() < 2 || strips.items.len() > 16 {
+        fail failure("'strips' must be a list of 2 to 16 strips; for a single surface use 'surface'")
+    }
+    check_size(size)?
+    if s.scene.find_material(name) != NONE { fail failure("the name '$name' is already used by a material") }
+    let surfaces: Vec<Surface> = []
+    let total: f32 = 0.0
+    for i in 0..strips.items.len() {
+        if strips.items[i].kind != .Object { fail failure("strip $i must be an object") }
+        check_item("strip", strips.items[i], "strip $i: ")?
+        surfaces.push(read_surface(strips.items[i], i + 1))
+        total += surfaces[i].height
+    }
+    for i in 0..surfaces.len() {
+        if surfaces[i].height / total < 4.0 * STRIP_PADDING {
+            let needed = 4.0 * STRIP_PADDING * (total - surfaces[i].height) / (1.0 - 4.0 * STRIP_PADDING) + 0.005
+            fail failure("strip '${strips.items[i].text_or("name", "")}' is too thin; raise its 'height' to ${digits(needed.to_f64(), 2)} or more, or lower the others")
+        }
+    }
+    let material = s.use_images(name, surface_pictures(name, surfaces, size))?
+    result.put("material", jtext(name))
+    let list = jlist()
+    let top: f32 = 0.0
+    for i in 0..surfaces.len() {
+        let strip = strips.items[i].text_or("name", "")
+        check_new_name(strip, s.scene.find_strip(material, strip) != NONE)?
+        let share = surfaces[i].height / total
+        s.scene.strips.push(Strip { name: strip.clone(), material, top: top + STRIP_PADDING, bottom: top + share - STRIP_PADDING, density: 1.0 / c.num("covers", 1.0) })
+        top += share
+        list.push(jtext(strip))
+    }
+    result.put("strips", move list)
+}
+
+/// The level direction that runs round the upright middle of the mesh.
+priv fn Mesh.around_y(mesh: Mesh, f: u64) -> Vec3 {
+    let up = v3(0.0, 1.0, 0.0)
+    let level = cross(up, mesh.normal(f))
+    if length(level) < 0.3 {
+        level = cross(up, sub(mesh.center(f), mesh.bounds().center()))
+        level.y = 0.0
+        // A disc has no way round.
+        if length(level) < 1e-6 { return v3(1.0, 0.0, 0.0) }
+    }
+    normalize(level)
+}
+
+fn run_assign(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let name = c.text_or("material", "")
+    let material = s.scene.find_material(name)
+    if material == NONE { fail failure("there is no material '$name'; make it with 'material', 'surface', 'cutout' or 'trim_sheet'") }
+    let strip = NONE
+    if c.has("strip") {
+        strip = s.scene.find_strip(material, c.text_or("strip", ""))
+        if strip == NONE { fail failure("material '$name' has no strip '${c.text_or("strip", "")}'") }
+    }
+    let way = c.text_or("along", "")
+    let along = if way.len() == 1 { unit_axis(way.byte(0).to_u64() - 120) } else { zero3() }
+    let used = s.scene.need_objects(c, "object")?
+    let faces: u64 = 0
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        let last = s.scene.objects[i].mesh.selection()
+        faces += s.scene.select(i, c)?
+        let count = s.scene.objects[i].mesh.faces.len()
+        for f in 0..count {
+            if !s.scene.objects[i].mesh.faces[f].selected { continue }
+            let run = if way == "around" { s.scene.objects[i].mesh.around_y(f) } else { along }
+            s.scene.objects[i].mesh.faces[f].material = material
+            s.scene.objects[i].mesh.faces[f].strip = strip
+            s.scene.objects[i].mesh.faces[f].along = run
+        }
+        s.scene.objects[i].mesh.put_selection(last)
+        s.scene.objects[i].mesh.moved()
+        if strip != NONE { s.scene.objects[i].mesh.uv_valid = false }
+    }
+    result.put("faces", jcount(faces))
+    if strip != NONE { return }
+    for known in s.scene.strips {
+        if known.material == material {
+            result.warn("'$name' is a trim sheet; name a 'strip', or the faces will show all of them")
+            return
+        }
+    }
+}
+
+// ---- See-through pieces ----
+
+const PLANTS: str = "leaves|needles|grass"
+const CUTOUTS: str = "leaves|needles|grass|cracks|stain|stripes|arrow"
+
+fn run_cutout(mut s: Session, c: Json, mut result: Json) needs { std.tasks.Tasks } fails { Fail } {
+    let patterns: [CutoutPattern; 7] = [.Leaves, .Needles, .Grass, .Cracks, .Stain, .Stripes, .Arrow]
+    let colors = ["#3f6b26", "#1f4427", "#3d6a22", "#171411", "#4a3524", "#e0b020", "#e8e6df"]
+    let colors2 = ["#8fae4a", "#4f7d3f", "#a9b35a", "#171411", "#2a1d14", "#1c1c1c", "#e8e6df"]
+    let name = c.text_or("name", "")
+    let index = choice(CUTOUTS, c.text_or("pattern", "leaves"))
+    let plant = index < 3
+    let size = c.int("size", if plant { 512 } else { 256 })
+    check_size(size)?
+    // One given colour is meant for the whole drawing.
+    let color = c.color_code("color", colors[index])
+    let single = c.has("color") && !c.has("color2") && patterns[index] != .Stripes
+    let o = Cutout {
+        pattern: patterns[index]
+        color
+        color2: if single { color } else { c.color_code("color2", colors2[index]) }
+        roughness: c.num("roughness", if plant { 0.75 } else { 0.85 })
+        wear: c.num("wear", 0.4)
+        seed: c.int("seed", 1)
+        other: .None
+        other_color: 0
+        other_color2: 0
+    }
+    let other = index
+    if c.has("with") {
+        other = choice(PLANTS, c.text_or("with", "leaves"))
+        if !plant || other == index { fail failure("'with' adds a second kind of plant; 'pattern' must be another one of $PLANTS") }
+        o.other = .Some(patterns[other])
+        o.other_color = c.color_code("with_color", colors[other])
+        o.other_color2 = if c.has("with_color") && !c.has("with_color2") { o.other_color } else { c.color_code("with_color2", colors2[other]) }
+    } else if c.has("with_color") || c.has("with_color2") { fail failure("'with_color' is for the second plant; name it in 'with'") }
+    let material = s.use_images(name, cutout_pictures(name, o, size))?
+    s.scene.materials[material].alpha = match o.pattern { .Cracks | .Stain => Alpha.Blend, _ => Alpha.Mask }
+    s.scene.materials[material].cells = o.pattern.cells()
+    s.scene.materials[material].plants = if plant { [index + 1, other + 1] } else { [0, 0] }
+    result.put("material", jtext(name))
+}
+
+priv fn Scene.need_material(scene: Scene, c: Json) -> u64 fails { Fail } {
+    let index = scene.find_material(c.text_or("material", ""))
+    if index == NONE { fail failure("there is no material '${c.text_or("material", "")}'; make it with 'cutout', 'material' or 'trim_sheet'") }
+    index
+}
+
+fn run_scatter(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let on = s.scene.target(c)?
+    let name = c.text_or("name", "")
+    let material = s.scene.need_material(c)?
+    check_new_name(name, s.scene.find_object(name) != NONE)?
+    let _ = s.scene.select(on, c)?
+    let cells = s.scene.materials[material].cells
+    let place = match c.text_or("place", "crown") { "stand" => Place.Stand, "lie" => Place.Lie, "branch" => Place.Branch, _ => Place.Crown }
+    let o = Scatter {
+        place
+        material
+        cells: c.int("cells", if cells > 0 { cells } else { 1 })
+        count: c.int("count", 1)
+        seed: c.int("seed", 1).to_u32()
+        first: 0
+        last: 0
+        size: c.num("size", 1.0)
+        vary: c.num("vary", 0.3)
+    }
+    if c.has("plant") {
+        let plant = choice(PLANTS, c.text_or("plant", "leaves")) + 1
+        let plants = s.scene.materials[material].plants
+        if c.has("cells") || (plants[0] != plant && plants[1] != plant) {
+            fail failure("material '${s.scene.materials[material].name}' has no ${c.text_or("plant", "")}; add them with 'with' in 'cutout'")
+        }
+        if plants[0] != plants[1] {
+            o.first = if plants[0] == plant { 0 } else { 2 }
+            o.last = o.first + 1
+        }
+    }
+    let Scattered { mesh, empty } = scatter_cards(s.scene, s.pictures, s.scene.objects[on].mesh, o)?
+    mesh.uv_method = .Imported
+    mesh.uv_valid = true
+    let root = s.scene.objects[on].root
+    // A crown's shape only says where the leaves go.
+    if !c.yes("keep", place != .Crown && place != .Branch) { let _ = s.scene.objects.try_remove(on) }
+    let object = s.scene.add_object(name, move mesh)
+    s.scene.objects[object].root = root
+    result.put_object(s.scene.objects[object])
+    result.put_number("empty_share", empty.to_f64())
+}
+
+fn run_decal(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let on = s.scene.target(c)?
+    let name = c.text_or("name", "")
+    let material = s.scene.need_material(c)?
+    check_new_name(name, s.scene.find_object(name) != NONE)?
+    let size = match c.items[c.find("size")].numbers(2) {
+        .Some(found) => found
+        .None => Vec.filled(2, 0.0)
+    }
+    if size[0] < 1e-4 || size[1] < 1e-4 { fail failure("'size' must be [width, height] in metres") }
+    let direction: Option<Vec3> = if c.has("direction") { .Some(c.vec("direction", zero3())) } else { .None }
+    if direction is .Some(d) && length(d) < 1e-6 { fail failure("'direction' has no length") }
+    let o = Decal {
+        at: c.vec("at", zero3())
+        direction
+        width: size[0]
+        height: size[1]
+        turn: c.num("rotate", 0.0)
+        depth: c.num("depth", 0.5 * most(size[0], size[1]))
+        offset: c.num("offset", 0.003)
+        uv_min: v2(0.0, 0.0)
+        uv_max: v2(1.0, 1.0)
+        material
+    }
+    if c.has("strip") {
+        let strip = s.scene.find_strip(material, c.text_or("strip", ""))
+        if strip == NONE { fail failure("material '${s.scene.materials[material].name}' has no strip '${c.text_or("strip", "")}'") }
+        o.uv_min.y = s.scene.strips[strip].top
+        o.uv_max.y = s.scene.strips[strip].bottom
+        o.uv_max.x = (o.uv_max.y - o.uv_min.y) * size[0] / size[1]
+    }
+    let mesh = lay_decal(s.scene.objects[on].mesh, o)?
+    mesh.uv_method = .Imported
+    mesh.uv_valid = true
+    let root = s.scene.objects[on].root
+    let object = s.scene.add_object(name, move mesh)
+    s.scene.objects[object].root = root
+    result.put_object(s.scene.objects[object])
+}
+
+// ---- Baking ----
+
+fn run_shadow(mut s: Session, c: Json, mut result: Json) {
+    s.scene.shadow = c.num("strength", 0.7)
+    s.scene.shadow_reach = c.num("reach", 0.3)
+    result.put_number("strength", s.scene.shadow.to_f64())
+}
+
+/// What baking cannot keep.
+priv fn Scene.warn_unbaked(scene: Scene, used: Vec<bool>, mut result: Json) {
+    let glow = NONE
+    let clear = NONE
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        for f in scene.objects[i].mesh.faces {
+            if f.material == NONE { continue }
+            let light = scene.materials[f.material].emissive
+            if light[0] + light[1] + light[2] > 0.0 { glow = f.material }
+            if scene.materials[f.material].alpha != .Opaque { clear = f.material }
+        }
+    }
+    if glow != NONE { result.warn("'${scene.materials[glow].name}' glows, which is not baked; keep the glowing faces in an object of their own") }
+    if clear != NONE { result.warn("'${scene.materials[clear].name}' is see-through, but is baked solid; lay such decals on after baking") }
+}
+
+fn run_bake(mut s: Session, c: Json, mut result: Json) needs { Native, std.tasks.Tasks } fails { Fail } {
+    let low_index = s.scene.target(c)?
+    let name = c.text_or("name", "")
+    check_new_name(name, s.scene.find_material(name) != NONE)?
+    check_size(c.int("size", 1024))?
+    if s.scene.objects[low_index].mesh.has_cards() {
+        fail failure("'${s.scene.objects[low_index].name}' has leaves or decals on it; bake the solid shape first, and add those afterwards")
+    }
+    let own = !c.has("from")
+    let alone: Vec<bool> = Vec.filled(s.scene.objects.len(), false)
+    alone[low_index] = true
+    let used = if own { alone.clone() } else { s.scene.need_objects(c, "from")? }
+    if !own && used[low_index] { fail failure("'from' cannot include the object itself; leave 'from' out to bake the object's own materials") }
+    let size = length(s.scene.objects[low_index].mesh.bounds().size())
+    let o = BakeOptions {
+        size: c.int("size", 1024)
+        samples: c.int("samples", 32)
+        distance: c.num("distance", size * if own { 0.002 } else { 0.03 })
+        shadow: c.num("shadow", 0.8)
+        shadow_reach: c.num("reach", 0.2 * size)
+        wear: c.num("wear", 0.0)
+        dirt: c.num("dirt", 0.0)
+        edge: c.num("edge", 0.012 * size)
+        wear_color: if c.has("wear_color") { .Some(c.color_code("wear_color", "#808080")) } else { .None }
+        dirt_color: c.color_code("dirt_color", "#2b2118")
+        wear_metallic: c.num("wear_metallic", 0.0)
+        wear_roughness: c.num("wear_roughness", 0.6)
+        seed: c.int("seed", 1).to_i64()
+    }
+    s.scene.warn_unbaked(used, mut result)
+    // The shadows go into the texture, so they must not be counted twice.
+    let shadow = s.scene.shadow
+    s.scene.shadow = 0.0
+    let high = Model.new(mut s.scene, used)
+    for f in mut s.scene.objects[low_index].mesh.faces {
+        f.material = NONE
+        f.strip = NONE
+    }
+    s.scene.objects[low_index].mesh.uv_method = .Smart
+    s.scene.objects[low_index].mesh.uv_valid = false
+    let low = Model.new(mut s.scene, alone)
+    for part in mut low.parts { part.add_tangents() }
+    let Baked { images, missed } = bake(s.scene, s.pictures, low, high, o, name)
+    s.scene.shadow = shadow
+    let material = s.use_images(name, move images)?
+    for f in mut s.scene.objects[low_index].mesh.faces { f.material = material }
+    // From here on the texture belongs to exactly these UVs.
+    s.scene.objects[low_index].mesh.uv_method = .Imported
+    result.put("material", jtext(name))
+    result.put_number("pixels_per_metre", s.scene.density(s.pictures, s.scene.objects[low_index].mesh))
+    if missed > 0.02 {
+        result.warn("${percent(missed)}% of the surface found no detail within ${short(o.distance)} m; raise 'distance' or move the shapes closer together")
+    }
+}

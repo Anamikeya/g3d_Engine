@@ -1,0 +1,482 @@
+/// Flat pieces with see-through images: plants scattered over a shape, and
+/// decals laid on a surface.
+namespace g3d
+
+const MOST_CORNERS: u64 = 6
+
+@derive(Copy, Eq)
+pub enum Place { Crown, Stand, Lie, Branch }
+
+@derive(Copy)
+pub struct Scatter {
+    pub place: Place
+    pub material: u64
+    /// Drawings along each side of its image.
+    pub cells: u64
+    pub count: u64
+    pub seed: u32
+    /// The drawings to use. Last 0 takes all.
+    pub first: u64
+    pub last: u64
+    /// Metres.
+    pub size: f32
+    /// How much sizes differ, 0 to 1.
+    pub vary: f32
+}
+
+priv fn turn2(a: Vec2, b: Vec2, c: Vec2) -> f32 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+/// The smallest outline around some points that bends outwards everywhere.
+priv fn outline_around(mut points: Vec<Vec2>) -> Vec<Vec2> {
+    points.sort_by { a, b => if a.x == b.x { compare(a.y, b.y) } else { compare(a.x, b.x) } }
+    let hull: Vec<Vec2> = []
+    let start: u64 = 0
+    for pass in 0..2u64 {
+        for i in 0..points.len() {
+            let p = points[if pass == 1 { points.len() - 1 - i } else { i }]
+            while hull.len() >= start + 2 && turn2(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 { hull.truncate(hull.len() - 1) }
+            hull.push(p)
+        }
+        hull.truncate(hull.len() - 1)
+        start = hull.len()
+    }
+    hull
+}
+
+/// An outline with few corners around the visible part of a cell, because a
+/// phone pays for every see-through pixel it draws. Coordinates go from 0 to 1
+/// in the cell, with Y down.
+priv fn card_outline(picture: Picture, cutoff: f32, cells: u64, cell: u64) -> Vec<Vec2> {
+    let width = picture.width / cells
+    let height = picture.height / cells
+    let left = cell % cells * width
+    let top = cell / cells * height
+    let points: Vec<Vec2> = []
+    for y in 0..height {
+        let first = NONE
+        let last: u64 = 0
+        for x in 0..width {
+            if picture.pixels[4 * ((top + y) * picture.width + left + x) + 3].to_f32() >= 255.0 * cutoff {
+                if first == NONE { first = x }
+                last = x
+            }
+        }
+        if first == NONE { continue }
+        for k in 0..4u64 {
+            let x = if k & 1 == 1 { last + 1 } else { first }
+            points.push(v2(x.to_f32() / width.to_f32(), (y + k / 2).to_f32() / height.to_f32()))
+        }
+    }
+    if points.is_empty() { return [] }
+    let hull = outline_around(mut points)
+    // Drop the side whose neighbours can be extended at the least cost.
+    while hull.len() > MOST_CORNERS {
+        let n = hull.len()
+        let best = NONE
+        let best_area = HUGE
+        let best_point = v2(0.0, 0.0)
+        for i in 0..n {
+            let a = hull[(i + n - 1) % n]
+            let b = hull[i]
+            let c = hull[(i + 1) % n]
+            let d = hull[(i + 2) % n]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let ex = d.x - c.x
+            let ey = d.y - c.y
+            let bend = dx * ey - dy * ex
+            if bend <= 1e-9 { continue }
+            let t = ((c.x - a.x) * ey - (c.y - a.y) * ex) / bend
+            let p = v2(a.x + dx * t, a.y + dy * t)
+            let area = turn2(b, p, c).abs()
+            if t >= 1.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= 1.0 && p.y <= 1.0 && area < best_area {
+                best = i
+                best_area = area
+                best_point = p
+            }
+        }
+        // Nothing fits inside the cell: use all of it.
+        if best == NONE { return [v2(0.0, 0.0), v2(1.0, 0.0), v2(1.0, 1.0), v2(0.0, 1.0)] }
+        hull[best] = best_point
+        let _ = hull.try_remove((best + 1) % n)
+    }
+    hull
+}
+
+/// See-through share of the image area inside some triangles, three UVs each.
+pub fn empty_share(picture: Picture, cutoff: f32, uvs: [Vec2]) -> f32 {
+    let empty: f64 = 0.0
+    let total: f64 = 0.0
+    for t in 0..uvs.len() / 3 {
+        let p = uvs[3 * t]
+        let q = uvs[3 * t + 1]
+        let r = uvs[3 * t + 2]
+        let area = turn2(p, q, r).abs().to_f64()
+        let hollow: u64 = 0
+        for i in 0..12u64 {
+            for j in 0..12 - i {
+                let a = (i.to_f32() + 0.33) / 12.0
+                let b = (j.to_f32() + 0.33) / 12.0
+                let c = 1.0 - a - b
+                let u = p.x * a + q.x * b + r.x * c
+                let v = p.y * a + q.y * b + r.y * c
+                let x = ((u - u.floor()) * picture.width.to_f32()).to_u64()
+                let y = ((v - v.floor()) * picture.height.to_f32()).to_u64()
+                x = if x < picture.width { x } else { picture.width - 1 }
+                y = if y < picture.height { y } else { picture.height - 1 }
+                if picture.pixels[4 * (y * picture.width + x) + 3].to_f32() < 255.0 * cutoff { hollow += 1 }
+            }
+        }
+        empty += area * hollow.to_f64() / 78.0
+        total += area
+    }
+    if total > 0.0 { (empty / total).to_f32() } else { 0.0 }
+}
+
+priv fn random_direction(mut state: u32) -> Vec3 {
+    let y = 2.0 * random_unit(mut state) - 1.0
+    let angle = 2.0 * PI * random_unit(mut state)
+    let r = (1.0 - y * y).sqrt()
+    v3(r * cos(angle), y, r * sin(angle))
+}
+
+priv fn flat_against(v: Vec3, normal: Vec3) -> Vec3 { sub(v, mul(normal, dot(v, normal))) }
+
+priv fn in_image(p: Vec2, cell: u64, cells: u64) -> Vec2 {
+    v2((p.x + (cell % cells).to_f32()) / cells.to_f32(), (p.y + (cell / cells).to_f32()) / cells.to_f32())
+}
+
+struct Drawing { cell: u64, outline: Vec<Vec2> }
+
+/// The selected triangles of a mesh, as vertices, with their areas added up.
+struct Ground { index: Vec<u64>, sum: Vec<f64> }
+
+priv fn ground_of(mesh: Mesh) -> Ground {
+    let g = Ground { index: [], sum: [0.0] }
+    for f in 0..mesh.faces.len() {
+        if !mesh.faces[f].selected { continue }
+        let first = mesh.faces[f].first
+        let local = mesh.triangulate(f)
+        for t in 0..local.len() / 3 {
+            let a = mesh.corners[first + local[3 * t]].vertex
+            let b = mesh.corners[first + local[3 * t + 1]].vertex
+            let c = mesh.corners[first + local[3 * t + 2]].vertex
+            g.index.push(a)
+            g.index.push(b)
+            g.index.push(c)
+            let area = length(cross(sub(mesh.verts[b], mesh.verts[a]), sub(mesh.verts[c], mesh.verts[a])))
+            g.sum.push(g.sum[g.sum.len() - 1] + area.to_f64())
+        }
+    }
+    g
+}
+
+pub struct Scattered {
+    pub mesh: Mesh
+    /// See-through share of the area of the cards.
+    pub empty: f32
+}
+
+@derive(Copy)
+struct CardSpot { p: Vec3, normal: Vec3, up: Vec3, size: f32, base: f32, card: Card }
+
+/// Where one card goes, or nothing if it has no direction to face.
+priv fn place_card(o: Scatter, i: u64, on: Mesh, ground: Ground, center: Vec3, widest: f32, mut state: u32, mut at: u64) -> Option<CardSpot> {
+    let triangles = ground.index.len() / 3
+    let all = ground.sum[triangles]
+    // Equal steps through the area spread cards evenly without a pattern.
+    let along = all * (i.to_f64() + random_unit(mut state).to_f64()) / o.count.to_f64()
+    let p = zero3()
+    let p0 = zero3()
+    let p1 = zero3()
+    let p2 = zero3()
+    let outward = zero3()
+    let reach: f32 = 0.0
+    for tries in 0..60u64 {
+        if tries > 0 || o.place == .Branch {
+            along = all * random_unit(mut state).to_f64()
+            at = 0
+        }
+        while at + 1 < triangles && ground.sum[at + 1] <= along { at += 1 }
+        let a = random_unit(mut state).sqrt()
+        let b = random_unit(mut state)
+        p0 = on.verts[ground.index[3 * at]]
+        p1 = on.verts[ground.index[3 * at + 1]]
+        p2 = on.verts[ground.index[3 * at + 2]]
+        p = add(mul(p0, 1.0 - a), add(mul(p1, a * (1.0 - b)), mul(p2, a * b)))
+        outward = v3(p.x - center.x, 0.0, p.z - center.z)
+        reach = length(outward)
+        // Short branches cover less, so a narrow top needs more of them.
+        if o.place != .Branch || random_unit(mut state) * reach < 0.12 * widest { break }
+    }
+    let face = normalize(cross(sub(p1, p0), sub(p2, p0)))
+    let size = o.size * (1.0 + o.vary * (2.0 * random_unit(mut state) - 1.0))
+    let inward = random_unit(mut state)
+    let loose = random_direction(mut state)
+    let spot = CardSpot { p, normal: zero3(), up: zero3(), size, base: 0.5, card: .Flat }
+    match o.place {
+        .Branch => {
+            let slope = 0.1 + 0.35 * inward
+            spot.size = least(size, most(reach, 0.15 * widest) * (1.05 + 0.2 * loose.x))
+            outward = if reach > 1e-6 { mul(outward, 1.0 / reach) } else { v3(1.0, 0.0, 0.0) }
+            spot.up = normalize(v3(outward.x, -slope, outward.z))
+            spot.p = v3(center.x, p.y + slope * spot.size, center.z)
+            spot.normal = normalize(flat_against(add(v3(0.0, 1.0, 0.0), mul(loose, 0.5)), spot.up))
+            spot.base = 0.02
+            spot.card = .Round
+        }
+        .Crown => {
+            spot.p = mix3(p, center, 0.4 * inward * inward)
+            spot.normal = normalize(add(normalize(sub(spot.p, center)), mul(loose, 0.6)))
+            spot.up = add(v3(0.0, 0.7, 0.0), random_direction(mut state))
+            spot.card = .Round
+        }
+        .Stand => {
+            let angle = i.to_f32() * 2.3999632
+            spot.up = normalize(add(add(face, v3(0.0, 1.0, 0.0)), mul(loose, 0.25)))
+            spot.normal = v3(cos(angle), 0.0, sin(angle))
+            spot.base = 0.02
+            spot.card = .Up
+        }
+        .Lie => {
+            spot.normal = normalize(add(face, mul(loose, 0.2)))
+            spot.up = if face.y.abs() > 0.9 { loose } else { add(v3(0.0, 1.0, 0.0), mul(loose, 0.5)) }
+            spot.p = add(p, mul(face, (0.03 + 0.08 * inward) * size))
+        }
+    }
+    if o.place == .Stand { spot.normal = normalize(flat_against(spot.normal, spot.up)) } else { spot.up = normalize(flat_against(spot.up, spot.normal)) }
+    if length(spot.normal) < 0.5 || length(spot.up) < 0.5 { .None } else { .Some(spot) }
+}
+
+/// Makes cards on the selected faces of `on`.
+pub fn scatter_cards(scene: Scene, pictures: Pictures, on: Mesh, o: Scatter) -> Scattered fails { Fail } {
+    let material: view Material = scene.materials[o.material]
+    let map = material.maps[MAP_COLOR]
+    if map == NONE || material.alpha == .Opaque {
+        fail Fail { msg: "material '${material.name}' has no see-through image; make one with 'cutout', or give 'material' a color_map and alpha cutout" }
+    }
+    let picture: view Picture = pictures.at(scene, map)
+    if picture.width < o.cells || picture.height < o.cells {
+        fail Fail { msg: "the image of '${material.name}' is too small for ${o.cells} cells" }
+    }
+    let cutoff = if material.alpha == .Mask { material.alpha_cutoff } else { 0.1 }
+    let drawings: Vec<Drawing> = []
+    let seen: Vec<Vec2> = []
+    for cell in 0..o.cells * o.cells {
+        if o.last > 0 && (cell < o.first || cell > o.last) { continue }
+        let outline = card_outline(picture, cutoff, o.cells, cell)
+        if outline.len() < 3 { continue }
+        for k in 1..outline.len() - 1 {
+            seen.push(in_image(outline[0], cell, o.cells))
+            seen.push(in_image(outline[k], cell, o.cells))
+            seen.push(in_image(outline[k + 1], cell, o.cells))
+        }
+        drawings.push(Drawing { cell, outline })
+    }
+    if drawings.is_empty() { fail Fail { msg: "the image of '${material.name}' has nothing visible in it" } }
+    let ground = ground_of(on)
+    if ground.sum[ground.sum.len() - 1] <= 0.0 { fail Fail { msg: "the shape has no surface to put cards on" } }
+    let out = Mesh.new()
+    let bounds = on.bounds()
+    let center = bounds.center()
+    let widest = 0.5 * most(bounds.size().x, bounds.size().z)
+    let state = hash(o.seed.wrapping_add(77))
+    let at: u64 = 0
+    for i in 0..o.count {
+        let found = place_card(o, i, on, ground, center, widest, mut state, mut at)
+        let spot = match found {
+            .Some(s) => s
+            .None => { continue }
+        }
+        let right = cross(spot.up, spot.normal)
+        let drawing: view Drawing = drawings[(random_unit(mut state) * drawings.len().to_f32()).to_u64() % drawings.len()]
+        let n = drawing.outline.len()
+        let uv: Vec<Vec2> = []
+        let ids: Vec<u64> = []
+        for k in 0..n {
+            // The outline runs clockwise on screen, where Y points down.
+            let corner = drawing.outline[n - 1 - k]
+            let x = (corner.x - 0.5) * spot.size
+            let y = (1.0 - corner.y - spot.base) * spot.size
+            uv.push(in_image(corner, drawing.cell, o.cells))
+            ids.push(out.vertex(add(spot.p, add(mul(right, x), mul(spot.up, y)))))
+        }
+        for _ in 0..(if spot.card == .Flat { 1u64 } else { 2 }) {
+            let f = out.face(ids, Face { material: o.material })
+            if f != NONE {
+                out.faces[f].card = spot.card
+                out.faces[f].patch = i + 1
+                out.faces[f].selected = true
+                let first = out.faces[f].first
+                for k in 0..out.faces[f].count { out.corners[first + k].uv = uv[k] }
+            }
+            ids.reverse()
+            uv.reverse()
+        }
+    }
+    Scattered { mesh: out, empty: empty_share(picture, cutoff, seen) }
+}
+
+/// Takes the cards out of a mesh and returns a share of them, made larger to
+/// cover the same area.
+pub fn Mesh.take_cards(mut mesh: Mesh, share: f32) -> Mesh {
+    let cards = mesh.clone()
+    // Multiples of the golden ratio pick an even mix out of any range.
+    cards.faces.retain { face =>
+        let order = face.patch.to_f32() * 0.61803399
+        face.card != .None && (if face.patch != 0 { order - order.floor() < share } else { share >= 0.2 })
+    }
+    mesh.faces.retain { face => face.card == .None }
+    mesh.remove_unused()
+    cards.remove_unused()
+    if share >= 1.0 { return cards }
+    let grow = (1.0 / clamp(share, 0.05, 1.0)).pow(0.4)
+    let done: Vec<bool> = Vec.filled(cards.verts.len(), false)
+    for f in 0..cards.faces.len() {
+        let face = cards.faces[f]
+        let center = cards.center(f)
+        if face.patch == 0 || done[cards.corners[face.first].vertex] { continue }
+        for c in face.first..face.first + face.count {
+            let v = cards.corners[c].vertex
+            // Standing cards grow from the ground up.
+            let from = cards.verts[v].y
+            cards.verts[v] = mix3(center, cards.verts[v], grow)
+            if face.card == .Up && from < center.y { cards.verts[v].y = from }
+            done[v] = true
+        }
+    }
+    cards
+}
+
+// ---- Decals ----
+
+@derive(Copy)
+pub struct Decal {
+    /// Near the surface.
+    pub at: Vec3
+    /// The way the decal faces. Without one it takes the nearest face.
+    pub direction: Option<Vec3>
+    pub width: f32
+    pub height: f32
+    pub turn: f32
+    pub depth: f32
+    pub offset: f32
+    pub uv_min: Vec2
+    pub uv_max: Vec2
+    pub material: u64
+}
+
+/// `at` is in the decal's own axes.
+@derive(Copy)
+struct DecalCorner { at: Vec3, p: Vec3, normal: Vec3 }
+
+priv fn point_to_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let n = normalize(cross(sub(b, a), sub(c, a)))
+    let corner = [a, b, c]
+    let best = HUGE
+    let above = length(n) > 0.5
+    for i in 0..3u64 {
+        let e = sub(corner[(i + 1) % 3], corner[i])
+        let d = sub(p, corner[i])
+        above = above && dot(cross(e, d), n) >= 0.0
+        let t = clamp(dot(d, e) / most(dot(e, e), 1e-20), 0.0, 1.0)
+        best = least(best, length(sub(d, mul(e, t))))
+    }
+    if above { dot(sub(p, a), n).abs() } else { best }
+}
+
+priv fn clip_decal(corners: Vec<DecalCorner>, axis: u64, sign: f32, limit: f32) -> Vec<DecalCorner> {
+    let out: Vec<DecalCorner> = []
+    for i in 0..corners.len() {
+        let a = corners[i]
+        let b = corners[(i + 1) % corners.len()]
+        let da = limit - sign * axis_of(a.at, axis)
+        let db = limit - sign * axis_of(b.at, axis)
+        if da >= 0.0 { out.push(a) }
+        if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+            let t = da / (da - db)
+            out.push(DecalCorner { at: mix3(a.at, b.at, t), p: mix3(a.p, b.p, t), normal: mix3(a.normal, b.normal, t) })
+        }
+    }
+    out
+}
+
+priv fn nearest_normal(mesh: Mesh, at: Vec3) -> Vec3 {
+    let nearest = HUGE
+    let facing = zero3()
+    for f in 0..mesh.faces.len() {
+        if mesh.faces[f].card != .None { continue }
+        let first = mesh.faces[f].first
+        let local = mesh.triangulate(f)
+        for t in 0..local.len() / 3 {
+            let distance = point_to_triangle(at, mesh.at(first + local[3 * t]), mesh.at(first + local[3 * t + 1]), mesh.at(first + local[3 * t + 2]))
+            if distance < nearest {
+                nearest = distance
+                facing = mesh.normal(f)
+            }
+        }
+    }
+    facing
+}
+
+/// Copies the part of the surface under the decal, and raises it a little.
+pub fn lay_decal(on: Mesh, o: Decal) -> Mesh fails { Fail } {
+    let facing = match o.direction {
+        .Some(d) => normalize(d)
+        .None => nearest_normal(on, o.at)
+    }
+    let top = if facing.y.abs() > 0.99 { v3(0.0, 0.0, if facing.y > 0.0 { -1.0 } else { 1.0 }) } else { v3(0.0, 1.0, 0.0) }
+    let straight = normalize(flat_against(top, facing))
+    let side = cross(straight, facing)
+    let c = cos(radians(o.turn))
+    let s = sin(radians(o.turn))
+    let right = add(mul(side, c), mul(straight, s))
+    let up = sub(mul(straight, c), mul(side, s))
+    let limits = [o.width / 2.0, o.height / 2.0, o.depth]
+    let normals = on.normals()
+    let out = Mesh.new()
+    out.smooth_angle = on.smooth_angle
+    for f in 0..on.faces.len() {
+        // Skip the far side, and faces so steep that the image would smear.
+        if on.faces[f].card != .None || dot(on.normal(f), facing) < 0.3 { continue }
+        let local = on.triangulate(f)
+        for t in 0..local.len() / 3 {
+            let corners: Vec<DecalCorner> = []
+            for k in 0..3u64 {
+                let at = on.faces[f].first + local[3 * t + k]
+                let d = sub(on.at(at), o.at)
+                corners.push(DecalCorner { at: v3(dot(d, right), dot(d, up), dot(d, facing)), p: on.at(at), normal: normals[at] })
+            }
+            for cut in 0..6u64 {
+                if !corners.is_empty() { corners = clip_decal(corners, cut / 2, if cut & 1 == 1 { -1.0 } else { 1.0 }, limits[cut / 2]) }
+            }
+            if corners.len() < 3 { continue }
+            let ids: Vec<u64> = []
+            for corner in corners {
+                let p = add(corner.p, mul(normalize(corner.normal), o.offset))
+                let id = NONE
+                for v in 0..out.verts.len() {
+                    if length(sub(out.verts[v], p)) < 1e-3 * o.offset + 1e-6 {
+                        id = v
+                        break
+                    }
+                }
+                ids.push(if id == NONE { out.vertex(p) } else { id })
+            }
+            let face = out.face(ids, Face { material: o.material })
+            if face == NONE { continue }
+            out.faces[face].card = .Flat
+            out.faces[face].selected = true
+            let first = out.faces[face].first
+            for i in first..first + out.faces[face].count {
+                let k: u64 = 0
+                while ids[k] != out.corners[i].vertex { k += 1 }
+                let x = clamp(corners[k].at.x / o.width + 0.5, 0.0, 1.0)
+                let y = clamp(0.5 - corners[k].at.y / o.height, 0.0, 1.0)
+                out.corners[i].uv = v2(o.uv_min.x + (o.uv_max.x - o.uv_min.x) * x, o.uv_min.y + (o.uv_max.y - o.uv_min.y) * y)
+            }
+        }
+    }
+    if out.faces.is_empty() { fail Fail { msg: "the decal does not reach the surface; move 'at' onto it or raise 'depth'" } }
+    out
+}

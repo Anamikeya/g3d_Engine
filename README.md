@@ -76,6 +76,8 @@ ctest --test-dir build -C Release
 
 The program is `build/g3d`, or `build\Release\g3d.exe` with Visual Studio.
 
+There is also a version written in Blood, with the same commands: see [docs/BLOOD.md](docs/BLOOD.md).
+
 ## Use it from an AI agent
 
 Add it to an MCP client, such as Claude Code, Claude Desktop or Cursor. Files are

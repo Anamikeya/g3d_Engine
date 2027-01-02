@@ -1,0 +1,828 @@
+/// Casting rays to move detail and soft shadows into textures and vertices.
+namespace g3d
+
+// ---- Ray casting with a tree of boxes ----
+
+@derive(Copy)
+struct RayTriangle { a: Vec3, ab: Vec3, ac: Vec3, part: u32, triangle: u32 }
+
+/// Count 0 means that the children are at first and first + 1.
+@derive(Copy)
+struct RayNode { bounds: Bounds, first: u32, count: u32 }
+
+pub struct RayTree { triangles: Vec<RayTriangle>, nodes: Vec<RayNode> }
+
+@derive(Copy)
+struct RayHit { distance: f32, u: f32, v: f32, triangle: u32, back: bool }
+
+priv fn RayTriangle.center(t: RayTriangle, axis: u64) -> f32 { 3.0 * axis_of(t.a, axis) + axis_of(t.ab, axis) + axis_of(t.ac, axis) }
+
+priv fn RayTriangle.bounds(t: RayTriangle) -> Bounds {
+    let b = no_bounds()
+    b.add(t.a)
+    b.add(add(t.a, t.ab))
+    b.add(add(t.a, t.ac))
+    b
+}
+
+priv fn Bounds.area(b: Bounds) -> f32 {
+    let s = b.size()
+    s.x * s.y + s.y * s.z + s.z * s.x
+}
+
+priv fn sort_along(mut triangles: [RayTriangle], axis: u64) {
+    std.slice.sort_by(mut triangles) { a, b =>
+        let ca = a.center(axis)
+        let cb = b.center(axis)
+        // A fixed order for ties keeps results the same on every system.
+        if ca != cb { compare(ca, cb) } else if a.part != b.part { a.part.cmp(b.part) } else { a.triangle.cmp(b.triangle) }
+    }
+}
+
+/// Splits where rays will have the least to test, which matters because assets
+/// mix very large and very small triangles. `cost` is scratch space.
+priv fn build_node(mut tree: RayTree, index: u64, first: u64, count: u64, depth: u64, mut cost: Vec<f32>) {
+    let whole = no_bounds()
+    for i in first..first + count { whole.join(tree.triangles[i].bounds()) }
+    tree.nodes[index] = RayNode { bounds: whole, first: first.to_u32(), count: count.to_u32() }
+    if count <= 2 { return }
+    let half = count / 2
+    let axis: u64 = 0
+    let best = HUGE
+    for a in 0..3u64 {
+        sort_along(mut tree.triangles.slice_mut(first, first + count), a)
+        let side = no_bounds()
+        for i in 0..count - 1 {
+            side.join(tree.triangles[first + i].bounds())
+            cost[i + 1] = side.area() * (i + 1).to_f32()
+        }
+        side = no_bounds()
+        for k in 1..count {
+            let i = count - k
+            side.join(tree.triangles[first + i].bounds())
+            let total = cost[i] + side.area() * (count - i).to_f32()
+            if total < best {
+                best = total
+                axis = a
+                half = i
+            }
+        }
+    }
+    // Keeps the tree within the stack used by cast.
+    if depth > 32 { half = count / 2 }
+    sort_along(mut tree.triangles.slice_mut(first, first + count), axis)
+    let children = tree.nodes.len()
+    tree.nodes[index].first = children.to_u32()
+    tree.nodes[index].count = 0
+    let empty = RayNode { bounds: no_bounds(), first: 0, count: 0 }
+    tree.nodes.push(empty)
+    tree.nodes.push(empty)
+    build_node(mut tree, children, first, half, depth + 1, mut cost)
+    build_node(mut tree, children + 1, first + half, count - half, depth + 1, mut cost)
+}
+
+/// Leaves and decals let light through, so they can be left out.
+priv fn RayTree.new(model: Model, scene: Scene, solid_only: bool) -> RayTree {
+    let tree = RayTree { triangles: [], nodes: [RayNode { bounds: no_bounds(), first: 0, count: 0 }] }
+    for p in 0..model.parts.len() {
+        let part: view Part = model.parts[p]
+        if solid_only && part.material != NONE && scene.materials[part.material].alpha != .Opaque { continue }
+        for t in 0..part.indices.len() / 3 {
+            let a = part.vertices[part.indices[3 * t]].position
+            let ab = sub(part.vertices[part.indices[3 * t + 1]].position, a)
+            let ac = sub(part.vertices[part.indices[3 * t + 2]].position, a)
+            tree.triangles.push(RayTriangle { a, ab, ac, part: p.to_u32(), triangle: t.to_u32() })
+        }
+    }
+    let count = tree.triangles.len()
+    let cost: Vec<f32> = Vec.filled(count + 1, 0.0)
+    if count > 0 { build_node(mut tree, 0, 0, count, 0, mut cost) }
+    tree
+}
+
+/// Where a ray enters a box, or HUGE when it misses.
+priv fn enter_box(b: Bounds, o: Vec3, inverse: Vec3, limit: f32) -> f32 {
+    let x0 = (b.min.x - o.x) * inverse.x
+    let x1 = (b.max.x - o.x) * inverse.x
+    let y0 = (b.min.y - o.y) * inverse.y
+    let y1 = (b.max.y - o.y) * inverse.y
+    let z0 = (b.min.z - o.z) * inverse.z
+    let z1 = (b.max.z - o.z) * inverse.z
+    let near = most(most(least(x0, x1), least(y0, y1)), most(least(z0, z1), 0.0))
+    let far = least(least(most(x0, x1), most(y0, y1)), least(most(z0, z1), limit))
+    // Flat boxes need a little room for rounding.
+    if near <= far * 1.00001 + 1e-7 { near } else { HUGE }
+}
+
+priv fn one_over(v: f32) -> f32 { 1.0 / (if v != 0.0 { v } else { 1e-20 }) }
+
+/// The nearest hit closer than `limit`.
+priv fn RayTree.cast(tree: RayTree, origin: Vec3, direction: Vec3, limit: f32, front_only: bool) -> Option<RayHit> {
+    if tree.triangles.is_empty() { return .None }
+    let nodes = tree.nodes.view_of()
+    let triangles = tree.triangles.view_of()
+    let stack: [u32; 64] = [0; 64]
+    let distances: [f32; 64] = [0.0; 64]
+    let depth: u64 = 1
+    let inverse = v3(one_over(direction.x), one_over(direction.y), one_over(direction.z))
+    let hit = RayHit { distance: limit, u: 0.0, v: 0.0, triangle: std.u32.MAX, back: false }
+    distances[0] = enter_box(nodes[0].bounds, origin, inverse, limit)
+    while depth > 0 {
+        depth -= 1
+        if distances[depth] > hit.distance { continue }
+        let node = nodes[stack[depth]]
+        if node.count == 0 {
+            let near = node.first
+            let far = node.first + 1
+            let a = enter_box(nodes[near].bounds, origin, inverse, hit.distance)
+            let b = enter_box(nodes[far].bounds, origin, inverse, hit.distance)
+            if b < a {
+                let swap = a
+                a = b
+                b = swap
+                far = near
+                near = node.first + 1
+            }
+            if b < HUGE {
+                stack[depth] = far
+                distances[depth] = b
+                depth += 1
+            }
+            if a < HUGE {
+                stack[depth] = near
+                distances[depth] = a
+                depth += 1
+            }
+            continue
+        }
+        for i in node.first..node.first + node.count {
+            let t = triangles[i]
+            let p = cross(direction, t.ac)
+            let det = dot(t.ab, p)
+            if det.abs() < 1e-20 || (front_only && det < 0.0) { continue }
+            let s = sub(origin, t.a)
+            let q = cross(s, t.ab)
+            let u = dot(s, p) / det
+            let v = dot(direction, q) / det
+            let distance = dot(t.ac, q) / det
+            if u < -1e-5 || v < -1e-5 || u + v > 1.00001 || distance < 0.0 || distance >= hit.distance { continue }
+            hit = RayHit { distance, u, v, triangle: i, back: det < 0.0 }
+        }
+    }
+    if hit.triangle == std.u32.MAX { .None } else { .Some(hit) }
+}
+
+// ---- Shadows and edges ----
+
+/// Directions around +Z, more often close to it, spread evenly.
+priv fn ray_fan(samples: u64) -> Vec<Vec3> {
+    let count = if samples < 256 { samples } else { 256 }
+    let fan: Vec<Vec3> = []
+    for i in 0..count {
+        let r2 = (i.to_f32() + 0.5) / count.to_f32()
+        let r = r2.sqrt()
+        let angle = 2.0 * PI * i.to_f32() * 0.61803399
+        fan.push(v3(r * cos(angle), r * sin(angle), (1.0 - r2).sqrt()))
+    }
+    fan
+}
+
+@derive(Copy)
+struct Axes { x: Vec3, y: Vec3, z: Vec3 }
+
+/// Axes with `n` as Z, turned by a share of a full circle.
+priv fn turned_axes(n: Vec3, turn: f32) -> Axes {
+    let t = normalize(cross(n, if n.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }))
+    let b = cross(n, t)
+    let c = cos(2.0 * PI * turn)
+    let s = sin(2.0 * PI * turn)
+    Axes { x: add(mul(t, c), mul(b, s)), y: sub(mul(b, c), mul(t, s)), z: n }
+}
+
+priv fn Axes.along(axes: Axes, d: Vec3) -> Vec3 { add(mul(axes.z, d.z), add(mul(axes.x, d.x), mul(axes.y, d.y))) }
+
+/// Share of the light that reaches a point: 1 is open, 0 is shut in. `buried` is
+/// set for points inside another object.
+@derive(Copy)
+struct Openness { light: f32, buried: bool }
+
+priv fn openness(tree: RayTree, p: Vec3, n: Vec3, fan: Vec<Vec3>, reach: f32, turn: f32) -> Openness {
+    let blocked: f32 = 0.0
+    let backs: u64 = 0
+    let origin = add(p, mul(n, reach * 0.002))
+    let axes = turned_axes(n, turn)
+    for d in fan {
+        if tree.cast(origin, axes.along(d), reach, false) is .Some(hit) {
+            if hit.back { backs += 1 }
+            blocked += 1.0 - (hit.distance / reach) * (hit.distance / reach)
+        }
+    }
+    Openness { light: 1.0 - blocked / fan.len().to_f32(), buried: backs * 2 > fan.len() }
+}
+
+/// How close a point is to an outward edge: rays sent into the solid leave it
+/// again soon only near edges.
+priv fn edginess(tree: RayTree, p: Vec3, n: Vec3, fan: Vec<Vec3>, width: f32, turn: f32) -> f32 {
+    let out: f32 = 0.0
+    let inward = mul(n, -1.0)
+    let origin = add(p, mul(inward, width * 0.01))
+    let axes = turned_axes(inward, turn)
+    for d in fan {
+        if tree.cast(origin, axes.along(d), width, false) is .Some(hit) {
+            if hit.back { out += 1.0 - hit.distance / width }
+        }
+    }
+    clamp(out / fan.len().to_f32() * 3.0, 0.0, 1.0)
+}
+
+/// Darkens vertices that other surfaces shield from light.
+pub fn shade_vertices(scene: Scene, mut model: Model, strength: f32, reach: f32) needs { std.tasks.Tasks } {
+    let tree = RayTree.new(model, scene, true)
+    let fan = ray_fan(64)
+    for part in mut model.parts {
+        let list: Vec<u64> = Vec.from_fn(part.indices.len() / 3) { t => t }
+        let lights = std.tasks.par_map(list) { t => light_triangle(tree, part, t, fan, reach) }
+        for t in 0..lights.len() {
+            for i in 0..3u64 {
+                let at = part.indices[3 * t + i]
+                part.vertices[at].shade *= 1.0 - strength * (1.0 - lights[t][i])
+            }
+        }
+        // Equal corners must agree, or the surface would show its triangles.
+        let hashes: Vec<u32> = []
+        for v in part.vertices { hashes.push(hash3(hash3(0, v.position), v.normal)) }
+        let same = first_equal(hashes) { a, b => same3(part.vertices[a].position, part.vertices[b].position) && same3(part.vertices[a].normal, part.vertices[b].normal) }
+        let sum: Vec<f32> = Vec.filled(same.len(), 0.0)
+        let count: Vec<f32> = Vec.filled(same.len(), 0.0)
+        for i in 0..same.len() {
+            sum[same[i]] += part.vertices[i].shade
+            count[same[i]] += 1.0
+        }
+        for i in 0..same.len() { part.vertices[i].shade = sum[same[i]] / count[same[i]] }
+    }
+}
+
+priv fn light_triangle(tree: RayTree, part: Part, t: u64, fan: Vec<Vec3>, reach: f32) -> [f32; 3] {
+    let a = part.vertices[part.indices[3 * t]]
+    let b = part.vertices[part.indices[3 * t + 1]]
+    let c = part.vertices[part.indices[3 * t + 2]]
+    let center = add(mul(a.position, 1.0 / 3.0), add(mul(b.position, 1.0 / 3.0), mul(c.position, 1.0 / 3.0)))
+    let light: [f32; 3] = [0.0, 0.0, 0.0]
+    let hidden = [false, false, false]
+    let sum: f32 = 0.0
+    let seen: f32 = 0.0
+    let i: u64 = 0
+    for v in [a, b, c] {
+        // Just inside the triangle, away from the faces beside it.
+        let open = openness(tree, mix3(v.position, center, 0.02), v.normal, fan, reach, 0.0)
+        light[i] = open.light
+        hidden[i] = open.buried
+        if !open.buried {
+            sum += open.light
+            seen += 1.0
+        }
+        i += 1
+    }
+    // A corner inside another object would darken the visible part too.
+    for k in 0..3u64 {
+        if hidden[k] && seen > 0.0 { light[k] = sum / seen }
+    }
+    light
+}
+
+// ---- Baking textures ----
+
+@derive(Copy)
+pub struct BakeOptions {
+    /// Pixels.
+    pub size: u64
+    /// How far the detailed surface may lie from the simple one.
+    pub distance: f32
+    /// Rays per point for shadows and wear.
+    pub samples: u64
+    pub shadow: f32
+    /// How far apart surfaces can be to darken each other.
+    pub shadow_reach: f32
+    pub wear: f32
+    pub dirt: f32
+    /// Width of the wear on edges.
+    pub edge: f32
+    /// A brighter version of each material is used without this colour.
+    pub wear_color: Option<u32>
+    pub dirt_color: u32
+    pub wear_metallic: f32
+    pub wear_roughness: f32
+    pub seed: i64
+}
+
+/// Colours are linear, and the normal is in tangent space.
+@derive(Copy)
+struct Texel {
+    color: Vec3
+    occlusion: f32
+    roughness: f32
+    metallic: f32
+    normal: Vec3
+    alpha: f32
+    filled: bool
+}
+
+priv fn empty_texel() -> Texel {
+    Texel { color: zero3(), occlusion: 0.0, roughness: 0.0, metallic: 0.0, normal: zero3(), alpha: 0.0, filled: false }
+}
+
+struct Baker {
+    options: BakeOptions
+    tree: RayTree
+    fan: Vec<Vec3>
+    wear: Vec3
+    dirt: Vec3
+    /// Size of the noise that breaks up wear and dirt.
+    grain: f32
+}
+
+/// The simple model's surface at a point: position, and the frame that viewers
+/// use for normal maps, not normalised.
+@derive(Copy)
+struct Frame { position: Vec3, n: Vec3, t: Vec3, b: Vec3 }
+
+priv fn smooth_step(from: f32, to: f32, x: f32) -> f32 {
+    let t = clamp((x - from) / (to - from), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn Texel.blend(mut out: Texel, color: Vec3, metallic: f32, roughness: f32, amount: f32) {
+    out.color = mix3(out.color, color, amount)
+    out.metallic += (metallic - out.metallic) * amount
+    out.roughness += (roughness - out.roughness) * amount
+}
+
+pub fn code_to_linear(code: u32) -> Vec3 {
+    v3(to_linear(((code >> 16) & 255).to_f32() / 255.0), to_linear(((code >> 8) & 255).to_f32() / 255.0), to_linear((code & 255).to_f32() / 255.0))
+}
+
+/// The normal at a point of a part, given its weights in the triangle, with the
+/// material's normal map applied when `detail` is set.
+pub fn sample_normal(scene: Scene, pictures: Pictures, part: Part, triangle: u64, weights: [f32; 3], uv: Vec2, detail: bool) -> Vec3 {
+    let n = zero3()
+    let t = zero3()
+    let side: f32 = 0.0
+    for i in 0..3u64 {
+        let v: view Vertex = part.vertices[part.indices[3 * triangle + i]]
+        n = add(n, mul(v.normal, weights[i]))
+        t = add(t, mul(v3(v.tangent[0], v.tangent[1], v.tangent[2]), weights[i]))
+        side += v.tangent[3]
+    }
+    if !detail || part.material == NONE || side == 0.0 { return normalize(n) }
+    let map = scene.materials[part.material].maps[MAP_NORMAL]
+    if map == NONE { return normalize(n) }
+    let b = mul(cross(n, t), if side < 0.0 { -1.0 } else { 1.0 })
+    let texel = pictures.at(scene, map).sample(uv)
+    let sum = add(mul(t, texel[0] * 2.0 - 1.0), mul(b, texel[1] * 2.0 - 1.0))
+    normalize(add(sum, mul(n, texel[2] * 2.0 - 1.0)))
+}
+
+/// The detailed model across from a point: material, normal in the simple
+/// model's frame, and where it was hit.
+@derive(Copy)
+struct Across { sample: Sample, normal: Vec3, at: Vec3, face: Vec3 }
+
+priv fn look_across(k: Baker, scene: Scene, pictures: Pictures, high: Model, f: Frame) -> Option<Across> {
+    let up = normalize(f.n)
+    let distance = k.options.distance
+    let hit = match k.tree.cast(add(f.position, mul(up, distance)), mul(up, -1.0), 2.0 * distance, true) {
+        .Some(h) => h
+        .None => { return .None }
+    }
+    let triangle = k.tree.triangles[hit.triangle]
+    let part: view Part = high.parts[triangle.part]
+    let index = triangle.triangle.to_u64()
+    let w = [1.0 - hit.u - hit.v, hit.u, hit.v]
+    let uv = v2(0.0, 0.0)
+    for i in 0..3u64 {
+        let own = part.vertices[part.indices[3 * index + i]].uv
+        uv.x += own.x * w[i]
+        uv.y += own.y * w[i]
+    }
+    let normal = sample_normal(scene, pictures, part, index, w, uv, true)
+    // Undo exactly what a viewer does: normal = x t + y b + z n.
+    let bn = cross(f.b, f.n)
+    let det = dot(f.t, bn)
+    let local = v3(0.0, 0.0, 1.0)
+    if det.abs() > 1e-8 {
+        let v = v3(dot(normal, bn), dot(normal, cross(f.n, f.t)), dot(normal, cross(f.t, f.b)))
+        local = normalize(mul(v, if det < 0.0 { -1.0 } else { 1.0 }))
+        // A map cannot point into the surface.
+        local.z = most(local.z, 0.02)
+    }
+    .Some(Across {
+        sample: sample_material(scene, pictures, part.material, uv)
+        normal: local
+        at: add(f.position, mul(up, distance - hit.distance))
+        face: normalize(cross(triangle.ab, triangle.ac))
+    })
+}
+
+/// Shadow, dirt and wear at a point of the detailed surface.
+priv fn age_texel(k: Baker, at: Vec3, face: Vec3, seed: u32, mut out: Texel) {
+    let o = k.options
+    let state = seed
+    let turn = random_unit(mut state)
+    let light: f32 = 1.0
+    if o.shadow > 0.0 || o.dirt > 0.0 { light = openness(k.tree, at, face, k.fan, o.shadow_reach, turn).light }
+    out.occlusion *= 1.0 - o.shadow * (1.0 - light)
+    if o.dirt <= 0.0 && o.wear <= 0.0 { return }
+    let q = mul(at, 1.0 / k.grain)
+    let raw = 0.6 * noise(q, o.seed) + 0.4 * noise(mul(q, 2.7), o.seed + 1) + 0.3 * noise(mul(q, 7.3), o.seed + 2)
+    let grain = clamp(0.5 + 0.8 * raw, 0.0, 1.0)
+    if o.dirt > 0.0 {
+        let amount = smooth_step(0.95 - 0.75 * o.dirt, 1.25 - 0.5 * o.dirt, 1.5 * (1.0 - light) + 0.55 * grain)
+        out.blend(k.dirt, 0.0, most(out.roughness, 0.85), 0.85 * amount)
+    }
+    if o.wear > 0.0 {
+        let edge = edginess(k.tree, at, face, k.fan, o.edge, turn)
+        let amount = smooth_step(0.9 - 0.8 * o.wear, 1.1 - 0.7 * o.wear, edge * (0.15 + 1.1 * grain))
+        if o.wear_color is .Some(_) {
+            out.blend(k.wear, o.wear_metallic, o.wear_roughness, amount)
+        } else {
+            // Polished metal, or the paler inside of anything else.
+            let metal = out.metallic > 0.5
+            let rest = if metal { 0.65 } else { 0.75 }
+            let worn = v3(1.0 - (1.0 - out.color.x) * rest, 1.0 - (1.0 - out.color.y) * rest, 1.0 - (1.0 - out.color.z) * rest)
+            out.blend(worn, out.metallic, if metal { 0.6 * out.roughness } else { most(out.roughness, 0.7) }, amount)
+        }
+    }
+}
+
+/// A triangle of the simple model, laid out in pixels.
+@derive(Copy)
+struct Patch { part: u32, triangle: u32, c: [Vec2; 3], area: f32, x0: f32, y0: f32, x1: f32, y1: f32 }
+
+priv fn lay_out(low: Model, size: u64) -> Vec<Patch> {
+    let out: Vec<Patch> = []
+    for p in 0..low.parts.len() {
+        for t in 0..low.parts[p].indices.len() / 3 {
+            let c = [v2(0.0, 0.0), v2(0.0, 0.0), v2(0.0, 0.0)]
+            let b = Patch { part: p.to_u32(), triangle: t.to_u32(), c, area: 0.0, x0: HUGE, y0: HUGE, x1: 0.0, y1: 0.0 }
+            for i in 0..3u64 {
+                let uv = low.parts[p].vertices[low.parts[p].indices[3 * t + i]].uv
+                b.c[i] = v2(uv.x * size.to_f32(), uv.y * size.to_f32())
+                b.x0 = least(b.x0, b.c[i].x)
+                b.y0 = least(b.y0, b.c[i].y)
+                b.x1 = most(b.x1, b.c[i].x)
+                b.y1 = most(b.y1, b.c[i].y)
+            }
+            b.area = turn_of(b.c)
+            if b.area.abs() >= 1e-9 { out.push(b) }
+        }
+    }
+    out
+}
+
+priv fn turn_of(c: [Vec2; 3]) -> f32 { (c[1].x - c[0].x) * (c[2].y - c[0].y) - (c[1].y - c[0].y) * (c[2].x - c[0].x) }
+
+/// Weights of the three corners at a place in the texture.
+priv fn Patch.weights(b: Patch, x: f32, y: f32) -> [f32; 3] {
+    let w: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        let s = b.c[(i + 1) % 3]
+        let e = b.c[(i + 2) % 3]
+        w[i] = ((e.x - s.x) * (y - s.y) - (e.y - s.y) * (x - s.x)) / b.area
+    }
+    w
+}
+
+priv fn frame_at(part: Part, triangle: u64, weights: [f32; 3]) -> Frame {
+    let w: [f32; 3] = [0.0, 0.0, 0.0]
+    let total: f32 = 0.0
+    for i in 0..3u64 {
+        // Stay on the triangle.
+        w[i] = most(weights[i], 0.0)
+        total += w[i]
+    }
+    let f = Frame { position: zero3(), n: zero3(), t: zero3(), b: zero3() }
+    for i in 0..3u64 {
+        let v: view Vertex = part.vertices[part.indices[3 * triangle + i]]
+        f.position = add(f.position, mul(v.position, w[i] / total))
+        f.n = add(f.n, mul(v.normal, w[i] / total))
+        f.t = add(f.t, mul(v3(v.tangent[0], v.tangent[1], v.tangent[2]), w[i] / total))
+    }
+    let side = part.vertices[part.indices[3 * triangle]].tangent[3]
+    f.b = mul(cross(f.n, f.t), if side < 0.0 { -1.0 } else { 1.0 })
+    f
+}
+
+/// Samples across a texel, so that fine grain averages out instead of
+/// flickering.
+const FINE: u64 = 4
+
+priv fn bake_texel(k: Baker, scene: Scene, pictures: Pictures, low: Model, high: Model, b: Patch, x: u64, y: u64) -> Texel {
+    let part: view Part = low.parts[b.part]
+    let out = empty_texel()
+    let at = zero3()
+    let face = zero3()
+    let nearest = HUGE
+    let found: f32 = 0.0
+    for j in 0..FINE * FINE {
+        let dx = ((j % FINE).to_f32() + 0.5) / FINE.to_f32()
+        let dy = ((j / FINE).to_f32() + 0.5) / FINE.to_f32()
+        let f = frame_at(part, b.triangle.to_u64(), b.weights(x.to_f32() + dx, y.to_f32() + dy))
+        if look_across(k, scene, pictures, high, f) is .Some(s) {
+            out.color = add(out.color, s.sample.color)
+            out.occlusion += s.sample.occlusion
+            out.roughness += s.sample.roughness * s.sample.roughness * s.sample.roughness * s.sample.roughness
+            out.metallic += s.sample.metallic
+            out.normal = add(out.normal, s.normal)
+            found += 1.0
+            let off = (dx - 0.5).abs() + (dy - 0.5).abs()
+            if off < nearest {
+                nearest = off
+                at = s.at
+                face = s.face
+            }
+        }
+    }
+    if found == 0.0 { return out }
+    let share = 1.0 / found
+    let long = length(out.normal) * share
+    // Relief too fine for this texture still scatters light, so it becomes
+    // roughness: the more normals disagree, the shorter their average.
+    let scatter = (1.0 - long) / most(long, 0.1)
+    out.color = mul(out.color, share)
+    out.occlusion *= share
+    out.metallic *= share
+    out.roughness = least(out.roughness * share + 2.0 * scatter, 1.0).sqrt().sqrt()
+    out.normal = normalize(out.normal)
+    out.filled = true
+    age_texel(k, at, face, (y * k.options.size + x).to_u32(), mut out)
+    out
+}
+
+struct BakedRow { texels: Vec<Texel>, points: u64, misses: u64 }
+
+priv fn bake_row(k: Baker, scene: Scene, pictures: Pictures, low: Model, high: Model, patches: Vec<Patch>, mine: Vec<u32>, y: u64) -> BakedRow {
+    let size = k.options.size
+    let out = BakedRow { texels: Vec.filled(size, empty_texel()), points: 0, misses: 0 }
+    // Slivers may lie between the middles of all texels, and filtering reads a
+    // little past every border, so a second pass takes those too.
+    for margin in [0.0f32, 0.75] {
+        for p in mine {
+            let b = patches[p]
+            let room: [f32; 3] = [0.0, 0.0, 0.0]
+            for i in 0..3u64 {
+                let s = b.c[(i + 1) % 3]
+                let e = b.c[(i + 2) % 3]
+                room[i] = -1e-4 - margin * std.f32.hypot(e.x - s.x, e.y - s.y) / b.area.abs()
+            }
+            let x = most(b.x0 - 1.0, 0.0).to_u64()
+            while x < size && x.to_f32() < b.x1 + 1.0 {
+                let w = b.weights(x.to_f32() + 0.5, y.to_f32() + 0.5)
+                // The middle decides whether the texel is ours.
+                if !out.texels[x].filled && w[0] >= room[0] && w[1] >= room[1] && w[2] >= room[2] {
+                    let texel = bake_texel(k, scene, pictures, low, high, b, x, y)
+                    if margin == 0.0 {
+                        out.points += 1
+                        if !texel.filled { out.misses += 1 }
+                    }
+                    if texel.filled { out.texels[x] = texel }
+                }
+                x += 1
+            }
+        }
+    }
+    out
+}
+
+/// Grows each piece outwards, so that smaller versions of the texture do not
+/// pick up empty pixels at its border.
+priv fn spread_borders(mut texels: Vec<Texel>, size: u64) {
+    let edge: Vec<u64> = []
+    for i in 0..texels.len() {
+        if texels[i].filled { edge.push(i) }
+    }
+    while !edge.is_empty() {
+        let next: Vec<u64> = []
+        for i in edge {
+            let x = i % size
+            let y = i / size
+            for to in [if x + 1 < size { i + 1 } else { NONE }, if x > 0 { i - 1 } else { NONE }, if y + 1 < size { i + size } else { NONE }, if y > 0 { i - size } else { NONE }] {
+                if to == NONE || texels[to].filled { continue }
+                texels[to] = texels[i]
+                texels[to].alpha = 0.0
+                next.push(to)
+            }
+        }
+        edge = move next
+    }
+}
+
+priv fn write_texels(name: str, size: u64, texels: Vec<Texel>, cut: bool) -> PictureSet {
+    let set = PictureSet {
+        color: Picture.blank(set_name(name, "color"), size, size)
+        normal: Picture.blank(set_name(name, "normal"), size, size)
+        surface: Picture.blank(set_name(name, "surface"), size, size)
+    }
+    for i in 0..texels.len() {
+        let t = texels[i]
+        for c in 0..3u64 {
+            set.color.pixels[4 * i + c] = to_byte(to_srgb(clamp(axis_of(t.color, c), 0.0, 1.0)))
+            set.normal.pixels[4 * i + c] = to_byte(axis_of(t.normal, c) * 0.5 + 0.5)
+        }
+        set.surface.pixels[4 * i] = to_byte(t.occlusion)
+        set.surface.pixels[4 * i + 1] = to_byte(most(t.roughness, 0.05))
+        set.surface.pixels[4 * i + 2] = to_byte(t.metallic)
+        if cut { set.color.pixels[4 * i + 3] = to_byte(t.alpha) }
+    }
+    set
+}
+
+pub struct Baked {
+    pub images: PictureSet
+    /// The share of the surface where no detail was found.
+    pub missed: f32
+}
+
+/// Writes the look of `high` into images for the UVs of `low`, which must not
+/// overlap.
+pub fn bake(scene: Scene, pictures: Pictures, low: Model, high: Model, options: BakeOptions, name: str) -> Baked needs { std.tasks.Tasks } {
+    let size = options.size
+    let k = Baker {
+        options
+        tree: RayTree.new(high, scene, false)
+        fan: ray_fan(options.samples)
+        wear: code_to_linear(options.wear_color ?? 0)
+        dirt: code_to_linear(options.dirt_color)
+        grain: most(0.04 * length(low.bounds().size()), 1e-5)
+    }
+    let patches = lay_out(low, size)
+    let rows: Vec<Vec<u32>> = Vec.from_fn(size) { _ => [] }
+    for p in 0..patches.len() {
+        let y = most(patches[p].y0 - 1.0, 0.0).to_u64()
+        while y < size && y.to_f32() < patches[p].y1 + 1.0 {
+            rows[y].push(p.to_u32())
+            y += 1
+        }
+    }
+    let list: Vec<u64> = Vec.from_fn(size) { y => y }
+    let baked = std.tasks.par_map_dynamic(list, 2) { y => bake_row(k, scene, pictures, low, high, patches, rows[y], y) }
+    let texels: Vec<Texel> = Vec.with_capacity(size * size)
+    let points: u64 = 0
+    let misses: u64 = 0
+    for row in baked {
+        points += row.points
+        misses += row.misses
+        for t in row.texels { texels.push(t) }
+    }
+    spread_borders(mut texels, size)
+    Baked { images: write_texels(name, size, texels, false), missed: if points > 0 { misses.to_f32() / points.to_f32() } else { 0.0 } }
+}
+
+// ---- Far-away pictures ----
+
+/// What a ray meets, looking through the empty parts of leaves and mixing in
+/// see-through layers.
+priv fn look_through(tree: RayTree, scene: Scene, pictures: Pictures, model: Model, from: Vec3, direction: Vec3, reach: f32) -> Texel {
+    let out = empty_texel()
+    let step = reach * 1e-5
+    let origin = from
+    let limit = reach
+    for _ in 0..256u64 {
+        if out.alpha >= 0.99 { break }
+        let hit = match tree.cast(origin, direction, limit, false) {
+            .Some(h) => h
+            .None => { break }
+        }
+        let triangle = tree.triangles[hit.triangle]
+        let part: view Part = model.parts[triangle.part]
+        let index = triangle.triangle.to_u64()
+        let w = [1.0 - hit.u - hit.v, hit.u, hit.v]
+        origin = add(origin, mul(direction, hit.distance + step))
+        limit -= hit.distance + step
+        let known = part.material != NONE
+        if hit.back && !(known && scene.materials[part.material].double_sided) { continue }
+        let uv = v2(0.0, 0.0)
+        let shade: f32 = 0.0
+        for i in 0..3u64 {
+            let v: view Vertex = part.vertices[part.indices[3 * index + i]]
+            uv = v2(uv.x + v.uv.x * w[i], uv.y + v.uv.y * w[i])
+            shade += v.shade * w[i]
+        }
+        let s = sample_material(scene, pictures, part.material, uv)
+        let alpha: Alpha = if known { scene.materials[part.material].alpha } else { .Opaque }
+        if alpha == .Mask && s.alpha < scene.materials[part.material].alpha_cutoff { continue }
+        let cover = (if alpha == .Blend { clamp(s.alpha, 0.0, 1.0) } else { 1.0 }) * (1.0 - out.alpha)
+        let normal = sample_normal(scene, pictures, part, index, w, uv, true)
+        out.color = add(out.color, mul(add(mul(s.color, shade), s.emissive), cover))
+        out.occlusion += cover * s.occlusion
+        out.roughness += cover * s.roughness
+        out.metallic += cover * s.metallic
+        out.normal = add(out.normal, mul(normal, if hit.back { -cover } else { cover }))
+        out.alpha += cover
+    }
+    out
+}
+
+const ACROSS: u64 = 3
+const MARGIN: u64 = 2
+
+/// One of the four views, laid out in the sheet.
+@derive(Copy)
+struct FarSide { facing: Vec3, right: Vec3, width: f32, height: f32, left: u64, top: u64 }
+
+priv fn far_texel(tree: RayTree, scene: Scene, pictures: Pictures, model: Model, side: FarSide, center: Vec3, reach: f32, x: u64, y: u64, inner: f32) -> Texel {
+    let t = empty_texel()
+    for j in 0..ACROSS * ACROSS {
+        let u = (x.to_f32() - MARGIN.to_f32() + ((j % ACROSS).to_f32() + 0.5) / ACROSS.to_f32()) / inner - 0.5
+        let v = 0.5 - (y.to_f32() - MARGIN.to_f32() + ((j / ACROSS).to_f32() + 0.5) / ACROSS.to_f32()) / inner
+        let from = add(add(center, mul(side.facing, reach)), mul(side.right, u * side.width))
+        from.y += v * side.height
+        let s = look_through(tree, scene, pictures, model, from, mul(side.facing, -1.0), 2.0 * reach)
+        t.color = add(t.color, s.color)
+        t.occlusion += s.occlusion
+        t.roughness += s.roughness
+        t.metallic += s.metallic
+        t.normal = add(t.normal, s.normal)
+        t.alpha += s.alpha
+    }
+    let cover = t.alpha
+    if cover <= 0.0 { return empty_texel() }
+    t.color = mul(t.color, 1.0 / cover)
+    t.occlusion /= cover
+    t.roughness /= cover
+    t.metallic /= cover
+    t.normal = normalize(v3(dot(t.normal, side.right), t.normal.y, most(dot(t.normal, side.facing), 0.4 * cover)))
+    t.alpha = cover / (ACROSS * ACROSS).to_f32()
+    t.filled = true
+    t
+}
+
+/// Draws a model from four sides into one set of images, and adds these and a
+/// material to the scene. The result is two crossed flat pictures that stand in
+/// for the model far away. Names must be new.
+pub fn far_picture(mut scene: Scene, mut pictures: Pictures, model: Model, name: str, size: u64) -> Model needs { Native, std.tasks.Tasks } {
+    let cell = size / 2
+    let inner = cell - 2 * MARGIN
+    let tree = RayTree.new(model, scene, false)
+    let bounds = model.bounds()
+    let extent = bounds.size()
+    let center = bounds.center()
+    let reach = length(extent) + 1e-6
+    let texels: Vec<Texel> = Vec.filled(size * size, empty_texel())
+    let quads = Mesh.new()
+    quads.uv_method = .Imported
+    // Front, right, back, left.
+    let ways = [v3(0.0, 0.0, 1.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, -1.0), v3(-1.0, 0.0, 0.0)]
+    let list: Vec<u64> = Vec.from_fn(cell) { y => y }
+    for i in 0..4u64 {
+        let side = FarSide {
+            facing: ways[i]
+            right: cross(v3(0.0, 1.0, 0.0), ways[i])
+            width: most(if i & 1 == 1 { extent.z } else { extent.x }, 1e-6)
+            height: most(extent.y, 1e-6)
+            left: i % 2 * cell
+            top: i / 2 * cell
+        }
+        let rows = std.tasks.par_map_dynamic(list, 2) { y =>
+            let row: Vec<Texel> = []
+            for x in 0..cell { row.push(far_texel(tree, scene, pictures, model, side, center, reach, x, y, inner.to_f32())) }
+            row
+        }
+        for y in 0..cell {
+            for x in 0..cell { texels[(side.top + y) * size + side.left + x] = rows[y][x] }
+        }
+        let u0 = (side.left + MARGIN).to_f32() / size.to_f32()
+        let v0 = (side.top + MARGIN).to_f32() / size.to_f32()
+        let span = inner.to_f32() / size.to_f32()
+        let ids: Vec<u64> = []
+        for k in 0..4u64 {
+            let p = add(center, mul(side.right, (if k == 1 || k == 2 { 0.5 } else { -0.5 }) * side.width))
+            p.y += (if k >= 2 { 0.5 } else { -0.5 }) * side.height
+            ids.push(quads.vertex(p))
+        }
+        let f = quads.face(ids, Face { material: scene.materials.len() })
+        if f == NONE { continue }
+        quads.faces[f].card = .Flat
+        for k in 0..4u64 {
+            quads.corners[quads.faces[f].first + k].uv = v2(u0 + (if k == 1 || k == 2 { span } else { 0.0 }), v0 + (if k >= 2 { 0.0 } else { span }))
+        }
+    }
+    quads.uv_valid = true
+    spread_borders(mut texels, size)
+    let PictureSet { color, normal, surface } = write_texels(name, size, texels, true)
+    let color_map = scene.add_image(mut pictures, move color)
+    let normal_map = scene.add_image(mut pictures, move normal)
+    let surface_map = scene.add_image(mut pictures, move surface)
+    let material = Material {
+        name: name.clone(), metallic: 1.0, roughness: 1.0, alpha: .Mask, alpha_cutoff: 0.4
+        maps: [color_map, surface_map, normal_map, surface_map, NONE]
+    }
+    let _ = scene.add_material(move material)
+    // Build it alone, without the scene's shadows, which are in the picture.
+    let alone = scene.clone()
+    alone.shadow = 0.0
+    alone.objects.clear()
+    let _ = alone.add_object("far", move quads)
+    let out = Model.new(mut alone, [true])
+    out.optimize()
+    out
+}

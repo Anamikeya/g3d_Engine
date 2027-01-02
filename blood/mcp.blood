@@ -1,0 +1,244 @@
+/// The Model Context Protocol over standard input and output: one JSON message
+/// per line.
+namespace g3d
+
+const MAX_SCENES: u64 = 16
+/// The first revision without a handshake.
+const MODERN: str = "2026-07-28"
+const VERSIONS: [str; 5] = [MODERN, "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+const INSTRUCTIONS: str = "g3d builds game-ready 3D assets for mobile games. Send lists of commands with the run tool; the scene is kept between calls. Units are metres, Y is up and the front faces +Z.\nWork like this: 1) Make one trim_sheet with a strip for every real material the asset or kit needs. 2) Build the main shapes with add, then render and compare with the request. 3) Add detail with inset, extrude and bevel. 4) assign faces to strips. 5) render from iso, iso_back and front, and fix what looks wrong. 6) inspect, and solve the problems it lists. 7) export, and read the warnings. For several assets that share textures, export each with the same textures folder.\nLists are all or nothing: if a command fails, none of the list applies. Call help before using a command for the first time."
+
+struct Workspace { name: str, session: Session }
+
+/// Scenes are made on first use, and only see files in `root`.
+pub struct Server { root: str, scenes: Vec<Workspace> }
+
+pub fn Server.new(root: str) -> Server { Server { root: root.clone(), scenes: [] } }
+
+priv fn object1(key: str, move value: Json) -> Json {
+    let out = jobject()
+    out.put(key, move value)
+    out
+}
+priv fn list1(move value: Json) -> Json {
+    let out = jlist()
+    out.push(move value)
+    out
+}
+
+/// A parameter called "commands" that is a list.
+priv fn commands_schema(move item: Json) -> Json {
+    let list = object1("type", jtext("array"))
+    list.put("items", move item)
+    object1("commands", move list)
+}
+priv fn schema(move properties: Json) -> Json {
+    let out = object1("type", jtext("object"))
+    out.put("properties", move properties)
+    out.put("required", list1(jtext("commands")))
+    out
+}
+priv fn tool(name: str, title: str, description: str, move input: Json) -> Json {
+    let out = object1("name", jtext(name))
+    out.put("title", jtext(title))
+    out.put("description", jtext(description))
+    out.put("inputSchema", move input)
+    out
+}
+
+priv fn tool_list() -> Json {
+    let intro = "Run a list of 3D modelling commands and get their results, plus any rendered images. Example: [{\"op\":\"add\",\"name\":\"body\",\"shape\":\"box\",\"size\":[1,1,1]},{\"op\":\"bevel\",\"object\":\"body\",\"amount\":0.03},{\"op\":\"render\"}]. Commands (* marks required parameters; call help for details):\n"
+    let op = object1("type", jtext("string"))
+    op.put("enum", command_names())
+    let item = object1("type", jtext("object"))
+    item.put("properties", object1("op", op.clone()))
+    item.put("required", list1(jtext("op")))
+    let properties = commands_schema(move item)
+    let scene = object1("type", jtext("string"))
+    scene.put("description", jtext("Name of the scene to work in, made on first use. Use different names for unrelated work. Default: main."))
+    properties.put("scene", move scene)
+    let tools = list1(tool("run", "Run modelling commands", "$intro${help_all()}", schema(move properties)))
+    let help = tool("help", "Command reference", "Explain every parameter of one or more commands.", schema(commands_schema(move op)))
+    help.put("annotations", object1("readOnlyHint", jbool(true)))
+    tools.push(move help)
+    tools
+}
+
+priv fn text_item(text: str) -> Json {
+    let out = object1("type", jtext("text"))
+    out.put("text", jtext(text))
+    out
+}
+priv fn refusal(text: str) -> Json {
+    let out = object1("content", list1(text_item(text)))
+    out.put("isError", jbool(true))
+    out
+}
+
+/// The place of a scene, or NONE.
+priv fn Server.find_scene(mut server: Server, name: str) -> u64 {
+    for i in 0..server.scenes.len() {
+        if server.scenes[i].name == name { return i }
+    }
+    if name.is_empty() || name.len() >= NAME_MAX || server.scenes.len() == MAX_SCENES { return NONE }
+    server.scenes.push(Workspace { name: name.clone(), session: Session.new(server.root, true) })
+    server.scenes.len() - 1
+}
+
+priv fn Server.call_run(mut server: Server, arguments: Json) -> Json needs { Native, std.sys.Fs, std.tasks.Tasks } {
+    let name = "main"
+    if arguments.get("scene") is .Some(given) {
+        if given.kind != .Text { return refusal("'scene' must be text") }
+        name = given.text.clone()
+    }
+    let index = server.find_scene(name)
+    if index == NONE { return refusal("the scene name is not valid, or 16 scenes are already open") }
+    let commands = arguments.member("commands")
+    let answer = server.scenes[index].session.run(commands)
+    let content = list1(text_item(answer.encode()))
+    for png in server.scenes[index].session.previews {
+        let data: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(png.len(), .Standard), 0)
+        let _ = std.enc.base64_encode_into(png, .Standard, mut data)
+        let item = object1("type", jtext("image"))
+        item.put("data", jtext(std.Vec.into_str_lossy(move data)))
+        item.put("mimeType", jtext("image/png"))
+        content.push(move item)
+    }
+    let result = object1("content", move content)
+    if !answer.yes("ok", false) { result.put("isError", jbool(true)) }
+    result
+}
+
+priv fn call_help(arguments: Json) -> Json {
+    let content = jlist()
+    if arguments.get("commands") is .Some(names) && names.kind == .List {
+        for name in names.items {
+            match help_one(name.text) {
+                .Some(text) => content.push(text_item(text))
+                .None => { return refusal("there is no such command; the run tool's description lists them all") }
+            }
+        }
+    }
+    if content.items.is_empty() { return refusal("'commands' must be a list of command names") }
+    object1("content", move content)
+}
+
+priv fn server_info() -> Json {
+    let out = object1("name", jtext("g3d"))
+    out.put("version", jtext(VERSION))
+    out
+}
+priv fn version_list() -> Json {
+    let out = jlist()
+    for version in VERSIONS { out.push(jtext(version)) }
+    out
+}
+
+/// What went wrong with a request, in the numbers of JSON-RPC.
+struct RpcError { code: i64, msg: str, data: Json }
+priv fn rpc_error(code: i64, msg: str) -> RpcError { RpcError { code, msg: msg.clone(), data: Json {} } }
+
+priv fn Server.answer(mut server: Server, method: str, params: Json) -> Json needs { Native, std.sys.Fs, std.tasks.Tasks } fails { RpcError } {
+    match method {
+        "initialize" => {
+            // Clients that shake hands speak an older revision by definition.
+            let wanted = params.text_or("protocolVersion", "")
+            let known = false
+            for i in 1..VERSIONS.len() { known = known || VERSIONS[i] == wanted }
+            let out = object1("protocolVersion", jtext(if known { wanted } else { VERSIONS[1] }))
+            out.put("capabilities", object1("tools", jobject()))
+            out.put("serverInfo", server_info())
+            out.put("instructions", jtext(INSTRUCTIONS))
+            out
+        }
+        "server/discover" => {
+            let out = object1("supportedVersions", version_list())
+            out.put("capabilities", object1("tools", jobject()))
+            out.put("instructions", jtext(INSTRUCTIONS))
+            out
+        }
+        "ping" => jobject()
+        "tools/list" => object1("tools", tool_list())
+        "tools/call" => {
+            let arguments = params.member("arguments")
+            match params.text_or("name", "") {
+                "run" => server.call_run(arguments)
+                "help" => call_help(arguments)
+                _ => { fail rpc_error(-32602, "Unknown tool; the tools are run and help") }
+            }
+        }
+        _ => { fail rpc_error(-32601, "Method not found") }
+    }
+}
+
+/// Checks a request, and adds what the newest revision wants in an answer.
+priv fn Server.respond(mut server: Server, message: Json) -> Json needs { Native, std.sys.Fs, std.tasks.Tasks } fails { RpcError } {
+    let params = message.member("params")
+    let version = params.member("_meta").member("io.modelcontextprotocol/protocolVersion")
+    if version.kind != .Null && (version.kind != .Text || version.text != MODERN) {
+        let data = object1("supported", version_list())
+        data.put("requested", move version)
+        fail RpcError { code: -32022, msg: "Unsupported protocol version", data }
+    }
+    let method = message.text_or("method", "")
+    let result = server.answer(method, params)?
+    if version.kind == .Null { return result }
+    result.put("resultType", jtext("complete"))
+    result.put("_meta", object1("io.modelcontextprotocol/serverInfo", server_info()))
+    if method != "tools/call" {
+        result.put("ttlMs", jcount(3600000))
+        result.put("cacheScope", jtext("public"))
+    }
+    result
+}
+
+/// Answers one line, or stays silent when there is nothing to answer.
+pub fn Server.handle(mut server: Server, line: [u8]) -> Option<str> needs { Native, std.sys.Fs, std.tasks.Tasks } {
+    let message = match json_parse(line) {
+        .Some(parsed) => parsed
+        .None => jlist()
+    }
+    let out = object1("jsonrpc", jtext("2.0"))
+    let id = message.member("id")
+    out.put("id", move id)
+    try {
+        if json_parse(line).is_none() { fail rpc_error(-32700, "Parse error") }
+        if message.kind != .Object || message.text_or("method", "").is_empty() { fail rpc_error(-32600, "Invalid request") }
+        // Notifications need no action.
+        if !message.has("id") { return .None }
+        out.put("result", server.respond(message)?)
+    } catch { RpcError { code, msg, data } => {
+        let error = object1("code", jnumber(code.to_f64()))
+        error.put("message", jtext(msg))
+        if data.kind != .Null { error.put("data", data.clone()) }
+        out.put("error", move error)
+    } }
+    .Some(out.encode())
+}
+
+/// Answers until the input ends.
+pub fn mcp_serve(root: str) needs { Native, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let server = Server.new(root)
+    let waiting: Vec<u8> = []
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let count = std.sys.Stdio.read_in(mut chunk)?
+        for c in chunk.view_of() {
+            if c != 10 {
+                waiting.push(c)
+                continue
+            }
+            server.reply(mut waiting)?
+        }
+        if count == 0 { break }
+    }
+    server.reply(mut waiting)?
+}
+
+priv fn Server.reply(mut server: Server, mut line: Vec<u8>) needs { Native, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    while !line.is_empty() && (line[line.len() - 1] == 13 || line[line.len() - 1] == 32) { line.truncate(line.len() - 1) }
+    if line.is_empty() { return }
+    if server.handle(line) is .Some(text) { std.sys.Stdio.write_out("$text\n")? }
+    line.clear()
+}

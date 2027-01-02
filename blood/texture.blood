@@ -1,0 +1,571 @@
+/// Images: reading, generating, resizing and encoding them.
+namespace g3d
+
+pub const MAX_IMAGE_SIZE: u64 = 8192
+
+pub struct Picture {
+    pub name: str
+    pub width: u64
+    pub height: u64
+    /// RGBA, top row first.
+    pub pixels: Vec<u8>
+    /// The PNG or JPEG it was loaded from, or empty.
+    pub file: Vec<u8>
+    pub jpeg: bool
+}
+
+@derive(Copy, Eq)
+pub enum Pattern {
+    /// Stone, plaster, rust, soil.
+    Rough
+    /// Boards with grain along U.
+    Planks
+    Bricks
+    /// Fine scratches along U.
+    Metal
+    Checker
+    Gradient
+    /// Ridges along V, because trunks stand up.
+    Bark
+    /// Grain along U, without joints.
+    Wood
+}
+
+/// A generated surface. Colours are 0xRRGGBB.
+@derive(Copy)
+pub struct Surface {
+    pub pattern: Pattern
+    /// Raised and clean parts.
+    pub color: u32
+    /// Recessed and dirty parts.
+    pub color2: u32
+    pub roughness: f32
+    pub metallic: f32
+    /// 0 is flat, 1 is strong.
+    pub bump: f32
+    /// Cells across V.
+    pub repeat: u64
+    pub seed: u64
+    /// Share covered by rust, moss or flaked paint, 0 to 1.
+    pub patches: f32
+    pub patch_color: u32
+    /// Share of the sheet, when used as a strip.
+    pub height: f32
+}
+
+/// Matching images, all of the same size.
+pub struct PictureSet { pub color: Picture, pub normal: Picture, pub surface: Picture }
+
+/// Empty space kept around a strip, so that shrunken textures do not mix.
+pub const STRIP_PADDING: f32 = 0.0078125
+
+fn starts_with(data: [u8], magic: [u8]) -> bool {
+    if data.len() < magic.len() { return false }
+    for i in 0..magic.len() {
+        if data[i] != magic[i] { return false }
+    }
+    true
+}
+
+/// PNG, JPEG or KTX2.
+pub fn Picture.decode(data: [u8], name: str) -> Picture needs { Native } fails { Fail } {
+    if starts_with(data, [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a]) {
+        let width: u32 = 0
+        let height: u32 = 0
+        if Native.ktx2_decode(data, MAX_IMAGE_SIZE.to_u32(), mut width, mut height) == 0 {
+            fail Fail { msg: "image '$name' is damaged, or not a KTX2 file of the kind that glTF uses" }
+        }
+        let pixels: Vec<u8> = Vec.filled(4 * width.to_u64() * height.to_u64(), 0)
+        Native.ktx2_take(mut pixels)
+        return Picture { name: name.clone(), width: width.to_u64(), height: height.to_u64(), pixels, file: [], jpeg: false }
+    }
+    let jpeg = starts_with(data, [0xff, 0xd8])
+    let png = starts_with(data, [0x89, 0x50, 0x4e, 0x47])
+    if !jpeg && !png { fail Fail { msg: "image '$name' is not a PNG, JPEG or KTX2 file" } }
+    let caps = image.Caps { max_pixels: MAX_IMAGE_SIZE * MAX_IMAGE_SIZE }
+    let decoded = try { image.decode(data, caps)? } catch {
+        image.Error.PixelLimit { w, h } => { fail Fail { msg: "image '$name' is $w x $h; the limit is $MAX_IMAGE_SIZE" } }
+        image.Error.Malformed => { fail Fail { msg: "cannot decode image '$name': it is damaged" } }
+        image.Error.Unsupported => { fail Fail { msg: "cannot decode image '$name': it is of a rare kind; save it again as a normal PNG or JPEG" } }
+    }
+    let width = decoded.w.to_u64()
+    let height = decoded.h.to_u64()
+    if width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE {
+        fail Fail { msg: "image '$name' is $width x $height; the limit is $MAX_IMAGE_SIZE" }
+    }
+    let image.Image { w: _, h: _, pixels } = move decoded
+    Picture { name: name.clone(), width, height, pixels, file: data.to_vec(), jpeg }
+}
+
+/// RGBA in 0-1, blended between the four nearest pixels, repeating.
+pub fn Picture.sample(picture: Picture, uv: Vec2) -> [f32; 4] {
+    let x = (uv.x - uv.x.floor()) * picture.width.to_f32() + 0.5
+    let y = (uv.y - uv.y.floor()) * picture.height.to_f32() + 0.5
+    // One pixel to the right and down of the real place, to stay above 0.
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let fx = x - ix.to_f32()
+    let fy = y - iy.to_f32()
+    let x0 = (ix + picture.width - 1) % picture.width
+    let x1 = ix % picture.width
+    let y0 = (iy + picture.height - 1) % picture.height
+    let y1 = iy % picture.height
+    let a = 4 * (y0 * picture.width + x0)
+    let b = 4 * (y0 * picture.width + x1)
+    let c = 4 * (y1 * picture.width + x0)
+    let d = 4 * (y1 * picture.width + x1)
+    let wa = (1.0 - fx) * (1.0 - fy) / 255.0
+    let wb = fx * (1.0 - fy) / 255.0
+    let wc = (1.0 - fx) * fy / 255.0
+    let wd = fx * fy / 255.0
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let p = picture.pixels.view_of()
+    for k in 0..4u64 {
+        out[k] = wa * p[a + k].to_f32() + wb * p[b + k].to_f32() + wc * p[c + k].to_f32() + wd * p[d + k].to_f32()
+    }
+    out
+}
+
+// ---- Patterns ----
+
+/// Noise that repeats every `period` cells. Positions are never below 0 by more
+/// than a few cells.
+priv fn tiling_noise(x: f32, y: f32, period_x: u64, period_y: u64, seed: u64) -> f32 {
+    let fx = x.floor()
+    let fy = y.floor()
+    let u = x - fx
+    let v = y - fy
+    let ix = wrap(fx, period_x)
+    let iy = wrap(fy, period_y)
+    let ix1 = if ix + 1 == period_x { 0 } else { ix + 1 }
+    let iy1 = if iy + 1 == period_y { 0 } else { iy + 1 }
+    let base = hash(seed.to_u32())
+    let h0 = hash(base ^ ix.to_u32())
+    let h1 = hash(base ^ ix1.to_u32())
+    let a = (hash(h0 ^ (iy.to_u32() + 7919)) >> 8).to_f32() / 16777215.0
+    let b = (hash(h1 ^ (iy.to_u32() + 7919)) >> 8).to_f32() / 16777215.0
+    let c = (hash(h0 ^ (iy1.to_u32() + 7919)) >> 8).to_f32() / 16777215.0
+    let d = (hash(h1 ^ (iy1.to_u32() + 7919)) >> 8).to_f32() / 16777215.0
+    let su = u * u * (3.0 - 2.0 * u)
+    let sv = v * v * (3.0 - 2.0 * v)
+    let top = a + (b - a) * su
+    let bottom = c + (d - c) * su
+    top + (bottom - top) * sv
+}
+
+pub fn layered_noise(u: f32, v: f32, wide: u64, tall: u64, seed: u64) -> f32 {
+    let sum: f32 = 0.0
+    let weight: f32 = 0.5
+    let x = wide
+    let y = tall
+    for i in 0..4u64 {
+        sum += weight * tiling_noise(u * x.to_f32(), v * y.to_f32(), x, y, seed + i)
+        x *= 2
+        y *= 2
+        weight /= 2.0
+    }
+    sum / 0.9375
+}
+
+@derive(Copy)
+struct Spot {
+    /// 0 shows the first colour, 1 the second.
+    dirt: f32
+    /// 0 to 1.
+    height: f32
+    /// Added to the roughness, -1 to 1.
+    gloss: f32
+}
+
+priv fn cells_along(aspect: f32, rows: u64) -> u64 {
+    let wide = (aspect * rows.to_f32() + 0.5).to_u64()
+    if wide < 1 { 1 } else { wide }
+}
+
+priv fn rough_at(s: Surface, u: f32, v: f32, wide: u64) -> Spot {
+    let rows = s.repeat
+    let broad = layered_noise(u, v, wide, rows, s.seed)
+    let fine = layered_noise(u, v, wide * 8, rows * 8, s.seed + 40)
+    let mix = clamp((broad - 0.5) * 1.8 + 0.5, 0.0, 1.0)
+    Spot { dirt: clamp(0.8 * mix + 0.4 * (fine - 0.5), 0.0, 1.0), height: 1.0 - (0.75 * mix + 0.25 * fine), gloss: fine - 0.5 }
+}
+
+priv fn metal_at(s: Surface, u: f32, v: f32, wide: u64) -> Spot {
+    let rows = s.repeat
+    let broad = layered_noise(u, v, wide, rows, s.seed)
+    let fine = layered_noise(u, v, wide * 8, rows * 8, s.seed + 40)
+    let scratches = layered_noise(u, v, wide, rows * 48, s.seed + 80)
+    let stain = clamp((broad - 0.55) * 3.0, 0.0, 1.0)
+    Spot {
+        dirt: clamp(0.7 * stain + 0.25 * scratches, 0.0, 1.0)
+        height: 0.5 + 0.12 * (scratches - 0.5) - 0.15 * stain * fine
+        gloss: 0.8 * stain + 0.6 * (scratches - 0.5)
+    }
+}
+
+priv fn bark_at(s: Surface, u: f32, v: f32, wide: u64) -> Spot {
+    // Noise folded at its middle leaves long cracks that split and join.
+    let rows = s.repeat
+    let broad = layered_noise(u, v, wide, rows, s.seed)
+    let bend = u + 0.35 * (broad - 0.5) / wide.to_f32()
+    let long = 1.0 - (2.0 * layered_noise(bend, v, wide, (rows + 3) / 4, s.seed + 20) - 1.0).abs() * 3.0
+    let short = 1.0 - (2.0 * layered_noise(u, v, wide, rows, s.seed + 60) - 1.0).abs() * 9.0
+    let crack = most(clamp(long, 0.0, 1.0), 0.6 * clamp(short, 0.0, 1.0))
+    let grain = layered_noise(u, v, wide * 8, rows * 2, s.seed + 40)
+    Spot {
+        dirt: clamp(0.85 * crack + 0.5 * (grain - 0.35), 0.0, 1.0)
+        height: clamp((1.0 - crack) * 0.75 + 0.35 * grain, 0.0, 1.0)
+        gloss: 0.5 * crack + 0.4 * (grain - 0.5)
+    }
+}
+
+priv fn wood_at(s: Surface, u: f32, v: f32, wide: u64) -> Spot {
+    // Rings cut lengthwise: wavy bands that never quite line up.
+    let rows = s.repeat
+    let broad = layered_noise(u, v, wide, rows, s.seed)
+    let bend = layered_noise(u, v, (wide + 3) / 4, rows, s.seed + 20)
+    let bands = 0.5 + 0.5 * sin(2.0 * PI * (rows.to_f32() * 2.0 * v + 3.0 * bend))
+    let grain = layered_noise(u, v, wide, rows * 20, s.seed + 60)
+    Spot {
+        dirt: clamp(0.3 * bands + 0.6 * grain - 0.12 + 0.3 * (broad - 0.5), 0.0, 1.0)
+        height: 0.8 + 0.2 * (grain - 0.5) - 0.08 * bands
+        gloss: 0.5 * (grain - 0.5) + 0.2 * bands
+    }
+}
+
+/// Bricks are twice as long as tall; boards run several times their width.
+priv fn rows_at(s: Surface, u: f32, v: f32, wide: u64, aspect: f32, pixel: f32) -> Spot {
+    let bricks = s.pattern == .Bricks
+    let rows = s.repeat
+    let broad = layered_noise(u, v, wide, rows, s.seed)
+    let row = (v * rows.to_f32()).to_u64()
+    let columns = if bricks { (wide + 1) / 2 } else { (wide + 5) / 6 }
+    let shift = if bricks { 0.5 * (row & 1).to_f32() } else { (hash((row + s.seed * 31).to_u32()) & 255).to_f32() / 256.0 }
+    let across = u * columns.to_f32() + shift
+    let column = across.to_u64() % columns
+    let in_row = v * rows.to_f32() - row.to_f32()
+    let in_column = across - across.floor()
+    // Joints are sized by the row height.
+    let cell = 1.0 / rows.to_f32()
+    let joint = least(least(in_row, 1.0 - in_row) * cell, least(in_column, 1.0 - in_column) * aspect / columns.to_f32())
+    let width = most(cell * (if bricks { 0.06 } else { 0.025 }), 1.2 * pixel)
+    let gap = 1.0 - clamp(joint / width - 0.3, 0.0, 1.0)
+    let tone = (hash(hash((row * 131 + column).to_u32()) ^ s.seed.to_u32()) & 255).to_f32() / 255.0
+    let grain = if bricks { layered_noise(u, v, wide * 8, rows * 8, s.seed + 40) } else { layered_noise(u, v, wide, rows * 16, s.seed + row * 7) }
+    Spot {
+        dirt: clamp(most(gap, 0.3 * tone + 0.5 * grain - 0.1 + 0.3 * (broad - 0.5)), 0.0, 1.0)
+        height: (1.0 - gap) * (0.8 + 0.1 * tone + (if bricks { 0.2 } else { 0.14 }) * (grain - 0.5))
+        gloss: 0.5 * gap + 0.5 * (grain - 0.5)
+    }
+}
+
+/// `aspect` is how many times wider than tall the area is.
+priv fn pattern_at(s: Surface, u: f32, v: f32, aspect: f32, pixel: f32) -> Spot {
+    let wide = cells_along(aspect, s.repeat)
+    match s.pattern {
+        .Gradient => Spot { dirt: v, height: 0.5, gloss: 0.0 }
+        .Checker => {
+            let odd = ((u * wide.to_f32()).to_u64() + (v * s.repeat.to_f32()).to_u64()) & 1
+            Spot { dirt: odd.to_f32(), height: 0.5, gloss: 0.0 }
+        }
+        .Rough => rough_at(s, u, v, wide)
+        .Metal => metal_at(s, u, v, wide)
+        .Bark => bark_at(s, u, v, wide)
+        .Wood => wood_at(s, u, v, wide)
+        .Planks | .Bricks => rows_at(s, u, v, wide, aspect, pixel)
+    }
+}
+
+/// An empty, solid image.
+pub fn Picture.blank(name: str, width: u64, height: u64) -> Picture {
+    let pixels: Vec<u8> = Vec.filled(4 * width * height, 0)
+    for p in 0..width * height { pixels[4 * p + 3] = 255 }
+    Picture { name: name.clone(), width, height, pixels, file: [], jpeg: false }
+}
+
+pub fn set_name(name: str, part: str) -> str {
+    let end = if name.len() < NAME_MAX - 11 { name.len() } else { NAME_MAX - 11 }
+    "${name[0..end]}_$part"
+}
+
+/// Where rust, moss or flaked paint sits: more likely where this is higher.
+priv fn patch_noise(s: Surface, u: f32, v: f32, aspect: f32) -> f32 {
+    let wide = cells_along(aspect, 3)
+    0.8 * layered_noise(u, v, wide, 3, s.seed + 120) + 0.2 * layered_noise(u, v, wide * 8, 24, s.seed + 140)
+}
+
+/// The noise level above which the wanted share of the surface lies.
+priv fn patch_level(s: Surface, aspect: f32) -> f32 {
+    if s.patches >= 1.0 { return -1.0 }
+    let all: Vec<f32> = []
+    for i in 0..2304u64 { all.push(patch_noise(s, ((i % 48).to_f32() + 0.5) / 48.0, ((i / 48).to_f32() + 0.5) / 48.0, aspect)) }
+    all.sort_by { a, b => compare(a, b) }
+    let at = ((1.0 - s.patches) * 2304.0).to_u64()
+    all[if at < 2304 { at } else { 2303 }]
+}
+
+/// One row of the sheet: which surface it shows, and how.
+@derive(Copy)
+struct SheetRow { y: u64, surface: Surface, v: f32, aspect: f32, pixel: f32, level: f32 }
+
+@derive(Copy)
+struct Dot { height: f32, color: [u8; 3], surface: [u8; 3] }
+
+priv fn draw_row(row: SheetRow, size: u64) -> Vec<Dot> {
+    let s = row.surface
+    let out: Vec<Dot> = Vec.with_capacity(size)
+    for x in 0..size {
+        let u = (x.to_f32() + 0.5) / size.to_f32()
+        let at = pattern_at(s, u, row.v, row.aspect, row.pixel)
+        let patch: f32 = 0.0
+        let grain: f32 = 0.0
+        if s.patches > 0.0 {
+            patch = clamp((patch_noise(s, u, row.v, row.aspect) - row.level) / 0.03 + 0.5, 0.0, 1.0)
+            grain = layered_noise(u, row.v, (24.0 * row.aspect + 0.5).to_u64(), 24, s.seed + 160)
+            at.height += patch * 0.5 * (grain - 0.4)
+        }
+        let dot = Dot { height: at.height, color: [0, 0, 0], surface: [0, 0, 0] }
+        for i in 0..3u64 {
+            let shift = 16 - 8 * i.to_u32()
+            let a = ((s.color >> shift) & 255).to_f32()
+            let b = ((s.color2 >> shift) & 255).to_f32()
+            let mixed = a + (b - a) * at.dirt
+            let cover = ((s.patch_color >> shift) & 255).to_f32() * (0.65 + 0.6 * grain)
+            dot.color[i] = clamp(mixed + (cover - mixed) * patch + 0.5, 0.0, 255.0).to_u8()
+        }
+        let occlusion = 1.0 - 0.5 * s.bump * clamp(1.0 - 2.0 * at.height, 0.0, 1.0)
+        let roughness = clamp(s.roughness + 0.3 * at.gloss, 0.05, 1.0)
+        roughness += (0.9 - roughness) * patch
+        dot.surface[0] = (255.0 * occlusion + 0.5).to_u8()
+        dot.surface[1] = (255.0 * roughness + 0.5).to_u8()
+        dot.surface[2] = if patch > 0.5 { 0 } else { (255.0 * s.metallic + 0.5).to_u8() }
+        out.push(dot)
+    }
+    out
+}
+
+/// Draws the surfaces below each other as matching colour, normal and
+/// occlusion-roughness-metallic images. One surface fills and tiles the sheet;
+/// several tile along U only.
+pub fn surface_pictures(name: str, surfaces: [Surface], size: u64) -> PictureSet needs { std.tasks.Tasks } {
+    let set = PictureSet {
+        color: Picture.blank(set_name(name, "color"), size, size)
+        normal: Picture.blank(set_name(name, "normal"), size, size)
+        surface: Picture.blank(set_name(name, "surface"), size, size)
+    }
+    let count = surfaces.len()
+    let total: f32 = 0.0
+    for s in surfaces { total += s.height }
+    let current: u64 = 0
+    let measured = NONE
+    let top: f32 = 0.0
+    let level: f32 = 0.0
+    let sides = size.to_f32()
+    let rows: Vec<SheetRow> = []
+    for y in 0..size {
+        let t = (y.to_f32() + 0.5) / sides
+        while current + 1 < count && t >= top + surfaces[current].height / total {
+            top += surfaces[current].height / total
+            current += 1
+        }
+        let s = surfaces[current]
+        let padding = if count > 1 { STRIP_PADDING } else { 0.0 }
+        let inner = s.height / total - 2.0 * padding
+        if s.patches > 0.0 && measured != current {
+            level = patch_level(s, 1.0 / inner)
+            measured = current
+        }
+        rows.push(SheetRow { y, surface: s, v: clamp((t - top - padding) / inner, 0.0, 0.99999), aspect: 1.0 / inner, pixel: 1.0 / (inner * sides), level })
+    }
+    let drawn = std.tasks.par_map(rows) { row => draw_row(row, size) }
+    // Slopes are measured per texture width, so size does not change the look.
+    let strength = sides / 512.0 * 6.0
+    for y in 0..size {
+        let up = if y > 0 { y - 1 } else if count > 1 { 0 } else { size - 1 }
+        let down = if y + 1 < size { y + 1 } else if count > 1 { y } else { 0 }
+        let bump = rows[y].surface.bump
+        for x in 0..size {
+            let p = 4 * (y * size + x)
+            let dot = drawn[y][x]
+            for i in 0..3u64 {
+                set.color.pixels[p + i] = dot.color[i]
+                set.surface.pixels[p + i] = dot.surface[i]
+            }
+            let dx = drawn[y][if x + 1 < size { x + 1 } else { 0 }].height - drawn[y][if x > 0 { x - 1 } else { size - 1 }].height
+            let dy = drawn[down][x].height - drawn[up][x].height
+            // Green points up in glTF, which is towards smaller V.
+            let n = normalize(v3(-dx * strength * bump, dy * strength * bump, 1.0))
+            set.normal.pixels[p] = ((n.x * 0.5 + 0.5) * 255.0 + 0.5).to_u8()
+            set.normal.pixels[p + 1] = ((n.y * 0.5 + 0.5) * 255.0 + 0.5).to_u8()
+            set.normal.pixels[p + 2] = ((n.z * 0.5 + 0.5) * 255.0 + 0.5).to_u8()
+        }
+    }
+    set
+}
+
+// ---- Encoding ----
+
+pub fn png_encode(width: u64, height: u64, move pixels: Vec<u8>) -> Vec<u8> fails { Fail } {
+    let source = image.Image { w: width.to_u32(), h: height.to_u32(), pixels }
+    try { image.png_encode(source)? } catch { _ => { fail Fail { msg: "cannot encode a $width x $height PNG" } } }
+}
+
+/// The nearest power of two, no larger than `limit`.
+priv fn power_of_two(size: u64, limit: u64) -> u64 {
+    let result: u64 = 1
+    while result * 2 <= limit && result * 4 <= size * 3 { result *= 2 }
+    result
+}
+
+/// Averages the source pixels under each new pixel, blending between neighbours
+/// when enlarging.
+priv fn resize(picture: Picture, width: u64, height: u64) -> Vec<u8> {
+    let step_x = picture.width.to_f32() / width.to_f32()
+    let step_y = picture.height.to_f32() / height.to_f32()
+    let taps_x = most(step_x, 1.0).ceil().to_u64() * 2
+    let taps_y = most(step_y, 1.0).ceil().to_u64() * 2
+    let columns: Vec<u64> = []
+    for x in 0..width {
+        for i in 0..taps_x {
+            let at = ((x.to_f32() + (i.to_f32() + 0.5) / taps_x.to_f32()) * step_x).to_u64()
+            columns.push(4 * (if at < picture.width { at } else { picture.width - 1 }))
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(4 * width * height)
+    let source = picture.pixels.view_of()
+    let share = (taps_x * taps_y).to_f32()
+    for y in 0..height {
+        for x in 0..width {
+            let sum: [u32; 4] = [0, 0, 0, 0]
+            for j in 0..taps_y {
+                let at = ((y.to_f32() + (j.to_f32() + 0.5) / taps_y.to_f32()) * step_y).to_u64()
+                let row = 4 * picture.width * (if at < picture.height { at } else { picture.height - 1 })
+                for i in 0..taps_x {
+                    let p = row + columns[x * taps_x + i]
+                    for k in 0..4u64 { sum[k] += source[p + k].to_u32() }
+                }
+            }
+            for k in 0..4u64 { out.push((sum[k].to_f32() / share + 0.5).to_u8()) }
+        }
+    }
+    out
+}
+
+/// Shrinking makes thin leaves fade below the cut-off and vanish. Strengthening
+/// what is left keeps the visible share as it was.
+priv fn keep_coverage(picture: Picture, mut pixels: Vec<u8>) {
+    let all = picture.width * picture.height
+    let count = pixels.len() / 4
+    let before: u64 = 0
+    for i in 0..all {
+        if picture.pixels[4 * i + 3] >= 128 { before += 1 }
+    }
+    if before == all { return }
+    let histogram: Vec<u64> = Vec.filled(256, 0)
+    for i in 0..count { histogram[pixels[4 * i + 3].to_u64()] += 1 }
+    let wanted = (before.to_f64() / all.to_f64() * count.to_f64() + 0.5).to_u64()
+    let seen: u64 = 0
+    let level: u64 = 255
+    while level > 16 && seen + histogram[level] < wanted {
+        seen += histogram[level]
+        level -= 1
+    }
+    let scale = most(128.0 / level.to_f32(), 1.0)
+    for i in 0..count { pixels[4 * i + 3] = least(pixels[4 * i + 3].to_f32() * scale, 255.0).to_u8() }
+}
+
+pub struct Encoded { pub data: Vec<u8>, pub width: u64, pub height: u64 }
+
+/// Both sides become a power of two no larger than `limit`. The original file is
+/// kept when it already qualifies.
+pub fn Picture.encode(picture: Picture, limit: u64) -> Encoded fails { Fail } {
+    let width = power_of_two(picture.width, limit)
+    let height = power_of_two(picture.height, limit)
+    let same = width == picture.width && height == picture.height
+    if same && !picture.file.is_empty() { return Encoded { data: picture.file.clone(), width, height } }
+    let pixels = if same { picture.pixels.clone() } else { resize(picture, width, height) }
+    if !same { keep_coverage(picture, mut pixels) }
+    if !picture.jpeg { return Encoded { data: png_encode(width, height, move pixels)?, width, height } }
+    let name = picture.name.clone()
+    let source = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+    let data = try { image.jpeg_encode(source, 90)? } catch { _ => { fail Fail { msg: "cannot encode image '$name'" } } }
+    Encoded { data, width, height }
+}
+
+pub fn Picture.has_alpha(picture: Picture) -> bool {
+    for i in 0..picture.width * picture.height {
+        if picture.pixels[4 * i + 3] < 255 { return true }
+    }
+    false
+}
+
+/// The same as KTX2 with all smaller versions, which stays compressed on phones.
+/// Normals are kept more exactly.
+pub fn Picture.encode_ktx2(picture: Picture, limit: u64, srgb: bool, normals: bool) -> Encoded needs { Native } fails { Fail } {
+    let width = power_of_two(picture.width, limit)
+    let height = power_of_two(picture.height, limit)
+    // Compressed blocks are 4 pixels wide.
+    width = if width < 4 { 4 } else { width }
+    height = if height < 4 { 4 } else { height }
+    let alpha = picture.has_alpha()
+    let all: Vec<u8> = []
+    let sizes: Vec<u32> = []
+    let w = width
+    let h = height
+    while true {
+        let pixels = resize(picture, w, h)
+        if alpha { keep_coverage(picture, mut pixels) }
+        if normals {
+            for i in 0..w * h {
+                let n = normalize(v3(pixels[4 * i].to_f32() - 127.5, pixels[4 * i + 1].to_f32() - 127.5, pixels[4 * i + 2].to_f32() - 127.5))
+                pixels[4 * i] = (127.5 * n.x + 128.0).to_u8()
+                pixels[4 * i + 1] = (127.5 * n.y + 128.0).to_u8()
+                pixels[4 * i + 2] = (127.5 * n.z + 128.0).to_u8()
+            }
+        }
+        all.push_bytes(pixels)
+        sizes.push(w.to_u32())
+        sizes.push(h.to_u32())
+        if w == 1 && h == 1 { break }
+        w = if w > 1 { w / 2 } else { 1 }
+        h = if h > 1 { h / 2 } else { 1 }
+    }
+    let size = Native.ktx2_encode(all, sizes, if srgb { 1 } else { 0 }, if normals { 1 } else { 0 }, if alpha { 1 } else { 0 }).to_u64()
+    if size == 0 { fail Fail { msg: "cannot compress image '${picture.name}'" } }
+    let data: Vec<u8> = Vec.filled(size, 0)
+    Native.ktx2_take(mut data)
+    Encoded { data, width, height }
+}
+
+test "generated surfaces tile and encode" {
+    let brick = Surface { pattern: .Bricks, color: 0xa05030, color2: 0x807868, roughness: 0.8, metallic: 0.0, bump: 1.0, repeat: 8, seed: 3, patches: 0.2, patch_color: 0x406020, height: 1.0 }
+    provide { std.tasks.PoolTasks, Native } {
+        let set = surface_pictures("wall", [brick], 64)
+        assert set.color.name == "wall_color"
+        let png = set.color.encode(32)?
+        assert png.width == 32
+        let back = Picture.decode(png.data, "back")?
+        assert back.width == 32 && back.pixels.len() == 4096
+        assert back.encode(32)?.data == png.data
+        let small = set.normal.encode_ktx2(64, false, true)?
+        let again = Picture.decode(small.data, "again")?
+        assert again.width == 64
+        let off: u64 = 0
+        for i in 0..again.pixels.len() { 
+            let a = again.pixels[i].to_u64()
+            let b = set.normal.pixels[i].to_u64()
+            off += if a > b { a - b } else { b - a }
+        }
+        assert off / again.pixels.len() < 8
+    }
+}
+
+test "damaged images are refused" {
+    provide { Native } {
+        let samples: Vec<Vec<u8>> = [[1, 2, 3], [0x89, 0x50, 0x4e, 0x47, 0, 0], [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a, 9]]
+        for data in samples {
+            let message = try { let _ = Picture.decode(data, "x")?; "" } catch { Fail { msg } => msg }
+            assert message.contains("image 'x'")
+        }
+    }
+}

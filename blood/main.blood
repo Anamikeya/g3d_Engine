@@ -1,0 +1,74 @@
+/// The command line.
+namespace g3d
+
+const USAGE: str = "g3d $VERSION: a 3D modelling engine for AI agents that make mobile game assets\n\n  g3d run SCRIPT.json [--root DIR]  run a list of commands; '-' reads standard input\n  g3d mcp [--root DIR]              serve MCP over stdin and stdout; files stay in DIR\n  g3d help [COMMAND]                explain the commands\n\nPaths in commands start from DIR, which is the current folder by default.\n"
+
+priv fn read_input() -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut data)? > 0 {}
+    data.view_of().to_vec()
+}
+
+priv fn run_script(path: str, root: str) -> u8 needs { Native, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fail, std.sys.IoError } {
+    let data = if path == "-" { read_input()? } else { read_file(path)? }
+    let script = match json_parse(data) {
+        .Some(parsed) => parsed
+        .None => { fail failure("'$path' is not valid JSON near line ${json_error_line(data)}") }
+    }
+    let session = Session.new(root, false)
+    let answer = session.run(script)
+    std.sys.Stdio.write_out("${answer.pretty()}\n")?
+    if answer.yes("ok", false) { 0 } else { 1 }
+}
+
+/// Returns the exit code.
+priv fn command_line(words: Vec<str>, root: str) -> u8 needs { Native, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fail, std.sys.IoError } {
+    let first = if words.is_empty() { "" } else { words[0].clone() }
+    if first == "run" && words.len() == 2 { return run_script(words[1], root)? }
+    if first == "mcp" && words.len() == 1 {
+        mcp_serve(root)?
+        return 0
+    }
+    if first == "help" && words.len() == 1 {
+        std.sys.Stdio.write_out("$USAGE\nCommands (* marks required parameters):\n${help_all()}")?
+        return 0
+    }
+    if first == "help" && words.len() == 2 {
+        match help_one(words[1]) {
+            .Some(text) => std.sys.Stdio.write_out(text)?
+            .None => { fail failure("there is no command '${words[1]}'; run 'g3d help' for the list") }
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+pub fn main() needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let words: Vec<str> = []
+    let root = "."
+    let usable = true
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--root" && i + 1 < args.len() {
+            i += 1
+            root = args[i].clone()
+        } else {
+            if args[i].starts_with("--") { usable = false }
+            words.push(args[i].clone())
+        }
+        i += 1
+    }
+    if !usable { words.clear() }
+    let code = provide { Native, std.tasks.PoolTasks } {
+        try { command_line(words, root)? } catch {
+            Fail { msg } => {
+                std.sys.Stdio.eprintln("g3d: $msg")
+                2
+            }
+            std.sys.IoError { .. } => 2
+        }
+    }
+    std.os.exit(code)
+}
