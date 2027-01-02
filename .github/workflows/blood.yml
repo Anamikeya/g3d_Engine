@@ -1,0 +1,47 @@
+name: blood
+on: [push, pull_request]
+permissions:
+  contents: read
+env:
+  BLOOD_URL: https://github.com/anomalyco/blood/releases/download/v0.0.30
+jobs:
+  blood:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: blood-0.0.30-linux-x86_64.tar.gz
+            sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+          - os: windows-latest
+            archive: blood-0.0.30-windows-x86_64.zip
+            sha256: cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      # Blood links with the libraries of Visual Studio.
+      - if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          echo LIB=%LIB%>> "%GITHUB_ENV%"
+          echo INCLUDE=%INCLUDE%>> "%GITHUB_ENV%"
+      - name: Install Blood
+        run: |
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -sSfLO "$BLOOD_URL/${{ matrix.archive }}"
+          echo "${{ matrix.sha256 }}  ${{ matrix.archive }}" | sha256sum -c
+          case "${{ matrix.archive }}" in *.zip) unzip -q *.zip ;; *) tar -xzf *.tar.gz ;; esac
+          bin="$(dirname "$(find . -name blood -o -name blood.exe | grep '/bin/' | head -1)")"
+          cd "$bin" && (cygpath -w "$PWD" 2>/dev/null || pwd) >> "$GITHUB_PATH"
+      - run: blood --version
+      - run: mkdir build && blood build -o build/g3d${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: blood test
+      - run: build/g3d run examples/treasure.json --root build
+      - run: build/g3d run examples/tree.json --root build

@@ -32,7 +32,7 @@ pub fn file_of(path: str) -> str {
 pub fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { Fail } {
     try {
         let folder = folder_of(path)
-        if folder.len() > 1 { std.sys.Fs.make_dir_all(folder[0..folder.len() - 1])? }
+        if folder.len() > 1 { std.sys.Fs.make_dir_all(folder[0..folder.len() - 1].clone())? }
         let file = std.sys.Fs.open(path, .Truncate)?
         defer std.sys.Fs.close_quiet(move file)
         std.sys.Fs.write_all(file, data)?

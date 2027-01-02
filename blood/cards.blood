@@ -302,8 +302,11 @@ pub fn scatter_cards(scene: Scene, pictures: Pictures, on: Mesh, o: Scatter) -> 
             ids.push(out.vertex(add(spot.p, add(mul(right, x), mul(spot.up, y)))))
         }
         for _ in 0..(if spot.card == .Flat { 1u64 } else { 2 }) {
-            let f = out.face(ids, Face { material: o.material, card: spot.card, patch: i + 1, selected: true })
+            let f = out.face(ids, Face { material: o.material })
             if f != NONE {
+                out.faces[f].card = spot.card
+                out.faces[f].patch = i + 1
+                out.faces[f].selected = true
                 let first = out.faces[f].first
                 for k in 0..out.faces[f].count { out.corners[first + k].uv = uv[k] }
             }
@@ -460,8 +463,10 @@ pub fn lay_decal(on: Mesh, o: Decal) -> Mesh fails { Fail } {
                 }
                 ids.push(if id == NONE { out.vertex(p) } else { id })
             }
-            let face = out.face(ids, Face { material: o.material, card: .Flat, selected: true })
+            let face = out.face(ids, Face { material: o.material })
             if face == NONE { continue }
+            out.faces[face].card = .Flat
+            out.faces[face].selected = true
             let first = out.faces[face].first
             for i in first..first + out.faces[face].count {
                 let k: u64 = 0

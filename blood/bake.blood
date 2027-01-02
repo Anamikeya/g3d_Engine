@@ -799,8 +799,9 @@ pub fn far_picture(mut scene: Scene, mut pictures: Pictures, model: Model, name:
             p.y += (if k >= 2 { 0.5 } else { -0.5 }) * side.height
             ids.push(quads.vertex(p))
         }
-        let f = quads.face(ids, Face { card: .Flat, material: scene.materials.len() })
+        let f = quads.face(ids, Face { material: scene.materials.len() })
         if f == NONE { continue }
+        quads.faces[f].card = .Flat
         for k in 0..4u64 {
             quads.corners[quads.faces[f].first + k].uv = v2(u0 + (if k == 1 || k == 2 { span } else { 0.0 }), v0 + (if k >= 2 { 0.0 } else { span }))
         }

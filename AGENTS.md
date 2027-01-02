@@ -206,6 +206,9 @@ the rest ETC1S. The mip levels are made here, with alpha coverage kept and norma
 made unit length again. Encoding uses one thread, so the same script gives the same file.
 Sizes before compression come from writing the plain file without saving it.
 
+`blood/` holds the same engine written in Blood, and [docs/BLOOD.md](docs/BLOOD.md) explains it. This file is about the C version,
+which is the reference.
+
 ## Known limits
 
 - `boolean` refuses results that are not closed, such as shapes that touch only
