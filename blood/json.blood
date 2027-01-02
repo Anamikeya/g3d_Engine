@@ -46,6 +46,11 @@ pub fn Json.get(j: Json, key: str) -> Option<view Json> from { j } {
     let i = j.find(key)
     if i == NONE { .None } else { .Some(j.items[i]) }
 }
+/// A copy of a member, or null.
+pub fn Json.member(j: Json, key: str) -> Json {
+    let i = j.find(key)
+    if i == NONE { Json {} } else { j.items[i].clone() }
+}
 pub fn Json.number_or(j: Json, key: str, other: f64) -> f64 {
     let i = j.find(key)
     if i == NONE || j.items[i].kind != .Number { other } else { j.items[i].number }
@@ -91,6 +96,31 @@ pub fn Json.encode(j: Json) -> str {
     out
 }
 
+priv fn Json.write_lines(j: Json, mut out: str, margin: str) {
+    // Short lists of plain values, like points, stay on one line.
+    let flat = true
+    for item in j.items { flat = flat && item.kind != .List && item.kind != .Object }
+    if j.items.is_empty() || (j.kind == .List && flat) {
+        j.write(mut out)
+        return
+    }
+    let inner = "$margin  "
+    out.push(if j.kind == .Object { "{\n" } else { "[\n" })
+    for i in 0..j.items.len() {
+        out.push(inner)
+        if j.kind == .Object { out.push("${std.json.encode(j.keys[i])}: ") }
+        j.items[i].write_lines(mut out, inner)
+        out.push(if i + 1 < j.items.len() { ",\n" } else { "\n" })
+    }
+    out.push("$margin${if j.kind == .Object { "}" } else { "]" }}")
+}
+/// The same over several lines, for people.
+pub fn Json.pretty(j: Json) -> str {
+    let out = ""
+    j.write_lines(mut out, "")
+    out
+}
+
 priv fn from_value(v: std.json.Value) -> Json {
     match v {
         std.json.Value.Null => Json {}
@@ -111,6 +141,18 @@ priv fn from_value(v: std.json.Value) -> Json {
 }
 pub fn json_parse(text: [u8]) -> Option<Json> {
     try { .Some(from_value(std.json.Value.parse_bytes(text)?)) } catch { _ => .None }
+}
+/// The line where text stops being JSON.
+pub fn json_error_line(text: [u8]) -> u64 {
+    let at = try {
+        let _ = std.json.Value.parse_bytes(text)?
+        0
+    } catch { std.json.Bad { at, .. } => at }
+    let line: u64 = 1
+    for i in 0..at {
+        if i < text.len() && text[i] == 10 { line += 1 }
+    }
+    line
 }
 
 /// A number with so many significant digits, like 1.35, 0.0125 or 240.

@@ -2,11 +2,18 @@
 /// finding objects and choosing faces.
 namespace g3d
 
+/// A scene and how many commands made it.
+pub struct Snapshot { pub scene: Scene, pub log_size: u64 }
+
 pub struct Session {
     pub scene: Scene
     pub pictures: Pictures
     /// Earlier scenes for `undo`, oldest first.
-    pub history: Vec<Scene>
+    pub history: Vec<Snapshot>
+    /// The list of commands that made this scene.
+    pub log: Json
+    /// PNG files drawn by the last list of commands.
+    pub previews: Vec<Vec<u8>>
     /// Folder that file names are relative to, or empty.
     pub root: str
     /// Files outside `root` are refused.
@@ -14,7 +21,7 @@ pub struct Session {
 }
 
 pub fn Session.new(root: str, confined: bool) -> Session {
-    Session { scene: Scene.new(), pictures: Pictures.new(), history: [], root: root.clone(), confined }
+    Session { scene: Scene.new(), pictures: Pictures.new(), history: [], log: jlist(), previews: [], root: root.clone(), confined }
 }
 
 pub fn failure(msg: str) -> Fail { Fail { msg: msg.clone() } }

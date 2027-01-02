@@ -1,0 +1,724 @@
+/// The list of commands with their parameters, running lists of commands, and
+/// help.
+namespace g3d
+
+/// Scenes kept for `undo`.
+const HISTORY_LIMIT: u64 = 20
+
+@derive(Copy, Eq)
+enum ParamKind { Number, Whole, Flag, Text, Pick, Color, Vector, Names, Any }
+
+struct Param {
+    name: str
+    kind: ParamKind
+    required: bool
+    min: f64
+    max: f64
+    /// For Pick, like "x|y|z".
+    choices: str
+    help: str
+}
+
+struct Command {
+    name: str
+    /// Kept in the script, and undone by `undo`.
+    changes: bool
+    /// Must be the only one in its list.
+    alone: bool
+    help: str
+    parameters: Vec<Param>
+}
+
+priv fn param(name: str, kind: ParamKind, help: str) -> Param {
+    Param { name: name.clone(), kind, required: false, min: 0.0, max: 0.0, choices: "", help: help.clone() }
+}
+priv fn number(name: str, min: f64, max: f64, help: str) -> Param { Param { min, max, ..param(name, .Number, help) } }
+priv fn whole(name: str, min: f64, max: f64, help: str) -> Param { Param { min, max, ..param(name, .Whole, help) } }
+priv fn pick(name: str, choices: str, help: str) -> Param { Param { choices: choices.clone(), ..param(name, .Pick, help) } }
+priv fn Param.must(p: Param) -> Param { Param { required: true, ..p.clone() } }
+
+priv fn object_param() -> Param { param("object", .Text, "Name of the object.").must() }
+priv fn objects_param() -> Param { param("object", .Names, "A name or a list of names. Default: all objects.") }
+priv fn select_param() -> Param { param("select", .Any, "$SELECT_HELP Default: all.") }
+priv fn select_needed() -> Param { param("select", .Any, SELECT_HELP).must() }
+
+// ---- The table ----
+
+priv fn look_list() -> Vec<Param> {
+    [
+        pick("pattern", PATTERNS, "rough suits stone, plaster, rust and soil. planks has rows of boards with dark joints and their ends; wood is the same grain without joints, for single beams and slats. Both run along U, bark along V. metal is lightly scratched.").must()
+        number("patches", 0.0, 1.0, "Share of the surface covered by rust, moss or bare spots. 0.2 is weathered, 0.6 is neglected. Default 0.")
+        param("patch_color", .Color, "Default rust; try #4d5a2b for moss.")
+        param("color", .Color, "Main color, like #a8743f.")
+        param("color2", .Color, "Color of joints, dirt and grain.")
+        number("roughness", 0.0, 1.0, "0 is a mirror, 1 is chalk. Default 0.75, metal 0.45.")
+        number("metallic", 0.0, 1.0, "0 or 1. Default 0, metal 1.")
+        number("bump", 0.0, 2.0, "Depth of the relief. Default 0.5.")
+        whole("repeat", 1.0, 64.0, "Rows of boards or bricks, or size of the detail: more is finer.")
+        whole("seed", 0.0, 1000000.0, "Changes the random detail.")
+    ]
+}
+
+priv fn add_list() -> Vec<Param> {
+    [
+        param("name", .Text, "A new name.").must()
+        pick("shape", SHAPES, "lathe spins 'points' around Y. tube follows 'points'. prism gives 'depth' to an outline. mesh takes 'points' and 'faces'.").must()
+        param("at", .Vector, "Where the shape's centre goes; an offset for lathe, tube, prism and mesh. Default [0,0,0].")
+        param("rotate", .Vector, "Degrees around X, then Y, then Z, before moving to 'at'.")
+        param("size", .Vector, "box and plane: width, height, depth. Default 1. A plane faces up.")
+        number("radius", 1e-4, 1e4, "Round shapes. Default 0.5; tube 0.1.")
+        number("top", 0.0, 1e4, "cylinder and cone: radius at the top.")
+        number("height", 1e-4, 1e4, "cylinder and cone. Default 1.")
+        number("thickness", 1e-4, 1e4, "torus: radius of the ring itself.")
+        number("depth", 1e-4, 1e4, "prism: thickness along Z. Default 0.1.")
+        whole("segments", 3.0, 256.0, "Sides around round shapes. Default 16; tube 8. Small props need 8 to 12.")
+        whole("sides", 3.0, 64.0, "torus: sides of the ring. Default 8.")
+        whole("detail", 0.0, 5.0, "icosphere: 0 has 20 triangles, each step has 4 times more. Default 2.")
+        param("points", .Any, "lathe: [radius, y] list, bottom to top. prism: [x, y] outline. tube and mesh: [x, y, z] list.")
+        param("loop", .Flag, "lathe: join the last point to the first, for hoops and rims. Default false closes the ends with discs.")
+        param("radii", .Any, "tube: one radius per point, instead of 'radius'.")
+        param("faces", .Any, "mesh: lists of point numbers, counter-clockwise from outside.")
+    ]
+}
+
+priv fn transform_list() -> Vec<Param> {
+    [
+        object_param()
+        select_param()
+        param("move", .Vector, "Metres.")
+        param("rotate", .Vector, "Degrees around X, then Y, then Z.")
+        param("scale", .Any, "A number or [x, y, z].")
+        param("pivot", .Vector, "Point that stays fixed. Default: centre of what is moved.")
+    ]
+}
+
+priv fn extrude_list() -> Vec<Param> {
+    [
+        object_param()
+        select_needed()
+        number("distance", -1e4, 1e4, "Metres outwards; negative goes inwards.").must()
+        param("direction", .Vector, "Default: the way the faces point.")
+        number("scale", 0.001, 100.0, "Size of the new end. Default 1.")
+    ]
+}
+
+priv fn inset_list() -> Vec<Param> {
+    [
+        object_param()
+        select_needed()
+        number("amount", 1e-5, 1e4, "Width of the border.").must()
+        number("depth", -1e4, 1e4, "Moves the inner face out, or in when negative, which slopes the border. For straight walls, extrude 'last' afterwards instead.")
+    ]
+}
+
+priv fn bevel_list() -> Vec<Param> {
+    [
+        object_param()
+        select_param()
+        number("amount", 1e-5, 1e4, "How far the cut starts from the edge.").must()
+        number("angle", 1.0, 179.0, "Only cuts edges sharper than this. Default 30.")
+    ]
+}
+
+priv fn subdivide_list() -> Vec<Param> {
+    [
+        object_param()
+        whole("levels", 1.0, 4.0, "Each level has 4 times more faces. Default 1.")
+        param("smooth", .Flag, "Rounds the shape (Catmull-Clark). Default true.")
+    ]
+}
+
+priv fn delete_faces_list() -> Vec<Param> {
+    [
+        object_param()
+        select_needed()
+    ]
+}
+
+priv fn mirror_list() -> Vec<Param> {
+    [
+        object_param()
+        pick("axis", "x|y|z", "Direction to mirror in. Default x.")
+        number("offset", -1e4, 1e4, "Position of the mirror. Default 0.")
+    ]
+}
+
+priv fn array_list() -> Vec<Param> {
+    [
+        object_param()
+        whole("count", 2.0, 1000.0, "Total, with the original.").must()
+        param("move", .Vector, "Added for each copy.")
+        param("rotate", .Vector, "Added for each copy. For a ring of 6 use [0, 60, 0].")
+        param("pivot", .Vector, "Centre of the rotation. Default [0,0,0].")
+    ]
+}
+
+priv fn deform_list() -> Vec<Param> {
+    [
+        object_param()
+        pick("type", "taper|twist|roughen", "").must()
+        pick("axis", "x|y|z", "taper and twist. Default y.")
+        number("factor", 0.001, 100.0, "taper: size at the far end.")
+        number("angle", -3600.0, 3600.0, "twist: degrees at the far end.")
+        number("amount", 0.0, 1e4, "roughen: how far the surface moves.")
+        number("size", 1e-3, 1e4, "roughen: size of the lumps. Default 0.25.")
+        whole("seed", 0.0, 1000000.0, "roughen. Default 1.")
+    ]
+}
+
+priv fn shade_list() -> Vec<Param> {
+    [
+        objects_param()
+        number("angle", 0.0, 180.0, "Edges sharper than this look hard. 0 is faceted, 180 is fully smooth.").must()
+    ]
+}
+
+priv fn object_list() -> Vec<Param> {
+    [
+        object_param()
+    ]
+}
+
+priv fn duplicate_list() -> Vec<Param> {
+    [
+        object_param()
+        param("name", .Text, "A new name.").must()
+        param("move", .Vector, "Metres.")
+    ]
+}
+
+priv fn join_list() -> Vec<Param> {
+    [
+        objects_param()
+        param("name", .Text, "Default: the first object's name.")
+    ]
+}
+
+priv fn delete_list() -> Vec<Param> {
+    [
+        param("object", .Names, "A name or a list of names.").must()
+    ]
+}
+
+priv fn material_list() -> Vec<Param> {
+    [
+        param("name", .Text, "New or existing; only the values given are changed.").must()
+        param("color", .Color, "Like #a8743f. #rrggbbaa is see-through.")
+        number("metallic", 0.0, 1.0, "0 or 1. Default 0.")
+        number("roughness", 0.0, 1.0, "0 is a mirror, 1 is chalk. Default 0.8.")
+        param("emissive", .Color, "Glow.")
+        param("color_map", .Text, "PNG or JPEG file.")
+        param("normal_map", .Text, "Tangent space, green up.")
+        param("surface_map", .Text, "Roughness in green, metallic in blue. Set both values to 1 to use it fully.")
+        param("occlusion_map", .Text, "Red channel.")
+        param("emissive_map", .Text, "")
+        pick("alpha", "opaque|cutout|blend", "Prefer cutout for leaves; blend is slow on phones.")
+        param("double_sided", .Flag, "")
+    ]
+}
+
+priv fn surface_list() -> Vec<Param> {
+    let list: Vec<Param> = [
+        param("name", .Text, "Name of the material.").must()
+    ]
+    for p in look_list() { list.push(p.clone()) }
+    list.push(whole("size", 64.0, 2048.0, "Pixels; a power of two. Default 512."))
+    list
+}
+
+priv fn trim_sheet_list() -> Vec<Param> {
+    [
+        param("name", .Text, "Name of the material.").must()
+        param("strips", .Any, "List of 2 to 16 objects, top to bottom. Each has name, height (share of the sheet) and the parameters of 'surface' except size.").must()
+        whole("size", 64.0, 2048.0, "Pixels; a power of two. Default 1024.")
+        number("covers", 0.01, 100.0, "Metres of surface the whole sheet stands for at its finest. Faces lower than their strip show part of it. Default 1.")
+    ]
+}
+
+priv fn joint_list() -> Vec<Param> {
+    [
+        param("name", .Text, "").must()
+        param("parent", .Text, "")
+        param("at", .Vector, "").must()
+        param("tail", .Vector, "")
+        param("mirror", .Flag, "")
+        param("bone", .Flag, "")
+    ]
+}
+
+priv fn skeleton_list() -> Vec<Param> {
+    [
+        param("joints", .Any, "List of objects, parents first. Each has name, at ([x, y, z] in the rest pose, inside the shape) and parent (a joint's name; leave it out only for the first). Optional: tail ([x, y, z], where the last bone of a chain ends, such as the fingertips), mirror (true also makes the other side: name it with _l or _r at the end), bone (false moves no surface by itself, for a root on the ground). A name that exists moves that joint.").must()
+    ]
+}
+
+priv fn attach_list() -> Vec<Param> {
+    [
+        objects_param()
+        param("root", .Text, "First joint of the skeleton. Needed only when there are several.")
+        number("softness", 0.05, 1.0, "How wide it bends around joints. Default 0.5; 0.1 suits robots and armour.")
+        param("weights", .Any, "Set by hand: a joint, for parts that do not bend such as a helmet, or up to 4 like {\"neck\": 0.3, \"head\": 0.7}. Default: worked out from the distance to the bones.")
+        param("select", .Any, "$SELECT_HELP Only these faces get 'weights', or go back to automatic without it. Default: all.")
+    ]
+}
+
+priv fn key_list() -> Vec<Param> {
+    [
+        number("time", 0.0, CLIP_SECONDS.to_f64(), "").must()
+        param("pose", .Any, "")
+        param("move", .Any, "")
+        param("scale", .Any, "")
+    ]
+}
+
+priv fn animate_list() -> Vec<Param> {
+    [
+        param("name", .Text, "Name of the clip, for the game. An existing clip is replaced.").must()
+        pick("motion", MOTIONS, "Ready-made. idle, walk and run suit a body with two legs that faces +Z, and move on the spot: the result says how fast the game should move it. bob floats up and down, spin turns on the spot. open and close turn one joint, such as a lid.")
+        param("keys", .Any, "Your own: a list like {\"time\": 0.5, \"pose\": {\"arm_l\": [0, 0, -40]}, \"move\": {\"hips\": [0, -0.05, 0]}, \"scale\": {\"head\": 1.1}}. time is in seconds. pose is in degrees as in 'render', and may pass 180. move is in metres from the rest pose. Name in each key only the joints that have one there. With 'motion', these joints follow the keys instead.")
+        number("length", 0.05, CLIP_SECONDS.to_f64(), "Seconds. Default: the time of the last key, or what suits the motion; longer legs step more slowly.")
+        param("loop", .Flag, "Repeats: the last key blends into the first. Default true for idle, walk, run, bob and spin.")
+        pick("blend", "smooth|linear", "How keys run into each other. Default smooth.")
+        number("stride", 1e-3, 1e3, "walk, run: metres covered in one cycle of two steps. Default from the length of the legs.")
+        param("joints", .Any, "idle, walk, run: which joints are which, if their names are unusual: {\"leg_l\": \"your joint\"}. Known are hips, spine, chest, neck, head, and arm, elbow, hand, leg, knee, foot with _l or _r.")
+        param("joint", .Text, "bob, spin, open, close: the joint that moves. Default the first.")
+        pick("axis", "x|y|z", "bob, spin, open, close: Default y, or x for open and close.")
+        number("angle", -36000.0, 36000.0, "open, close: degrees from the rest pose, which is shut; default 90. A lid hinged at the back opens with a negative angle around x. spin: default 360.")
+        number("amount", 0.0, 1e3, "bob: metres up and down. Default 5% of the size.")
+        param("root", .Text, "First joint of the skeleton. Needed only when there are several.")
+    ]
+}
+
+priv fn strip_list() -> Vec<Param> {
+    let list: Vec<Param> = [
+        param("name", .Text, "").must()
+        number("height", 0.01, 100.0, "")
+    ]
+    for p in look_list() { list.push(p.clone()) }
+    list
+}
+
+priv fn assign_list() -> Vec<Param> {
+    [
+        objects_param()
+        select_param()
+        param("material", .Text, "Name of the material.").must()
+        param("strip", .Text, "Trim sheets: fits each face's height to this strip, repeating along its length. Neighbouring faces continue it.")
+        pick("along", "x|y|z|around", "Trim sheets: the way the strip runs. around is level, in a ring about the object's upright middle: for bricks on round walls and wells. Default: each face's longest edge, which is upright on many round shapes.")
+    ]
+}
+
+priv fn boolean_list() -> Vec<Param> {
+    [
+        param("object", .Text, "The object that is changed. It must be closed.").must()
+        pick("type", "subtract|union|intersect", "subtract cuts the others out. union joins them and removes what is hidden inside. intersect keeps only what they share.").must()
+        param("with", .Names, "The other objects, which are used up. For union you can leave it out, to join the object's own overlapping pieces.")
+        param("keep", .Flag, "Leave the other objects in the scene. Default false.")
+    ]
+}
+
+priv fn cutout_list() -> Vec<Param> {
+    [
+        param("name", .Text, "Name of the material.").must()
+        pick("pattern", CUTOUTS, "leaves, needles and grass hold 4 different twigs or tufts for 'scatter'. The rest are for 'decal': stain runs down from the top, stripes and arrow are worn paint.").must()
+        pick("with", PLANTS, "A second kind of plant in the same image, which saves a draw call. Pick one with 'plant' in 'scatter'.")
+        param("with_color", .Color, "Main color of the second plant.")
+        param("with_color2", .Color, "Mixed in from leaf to leaf.")
+        param("color", .Color, "Main color.")
+        param("color2", .Color, "Mixed in from leaf to leaf, or the other stripes.")
+        number("roughness", 0.0, 1.0, "Default 0.75 for plants, else 0.85.")
+        number("wear", 0.0, 1.0, "stripes and arrow: how much paint has come off. Default 0.4.")
+        whole("size", 64.0, 2048.0, "Pixels; a power of two. Default 512 for plants, else 256.")
+        whole("seed", 0.0, 1000000.0, "Changes the drawing.")
+    ]
+}
+
+priv fn scatter_list() -> Vec<Param> {
+    [
+        param("name", .Text, "Name of the new object that holds the cards.").must()
+        param("object", .Text, "The shape they go on.").must()
+        select_param()
+        param("material", .Text, "From 'cutout', or any with a see-through color image.").must()
+        pick("place", "crown|stand|lie|branch", "crown fills the shape with leaves and then removes it: use a rough ball. stand is for grass, upright on the surface. lie is for ivy and fallen leaves, flat against it. branch is for pines: twigs reach from the upright middle to the shape, drooping, and the shape is removed: use one tall cone a little wider than the tree, needles, and about 250 cards. Default crown.")
+        whole("count", 1.0, 5000.0, "Number of cards; each costs 4 to 8 triangles, or half that with lie. 40 to 90 make a tree for a phone.").must()
+        number("size", 1e-3, 1e3, "Metres across a whole twig or tuft. Large cards look fuller for less: about 0.6 times the crown's width.").must()
+        number("vary", 0.0, 0.9, "How much sizes differ. Default 0.3.")
+        pick("plant", PLANTS, "Which plant to use of a 'cutout' made with 'with'. Default: both mixed.")
+        whole("cells", 1.0, 8.0, "Drawings along each side of the image. Known for 'cutout'; else 1.")
+        param("keep", .Flag, "Keep the shape. Default true, but false for crown and branch.")
+        whole("seed", 0.0, 1000000.0, "Changes the arrangement.")
+    ]
+}
+
+priv fn decal_list() -> Vec<Param> {
+    [
+        param("name", .Text, "Name of the new object.").must()
+        param("object", .Text, "The object it is laid on. Do this after shaping it: the decal does not follow later edits.").must()
+        param("material", .Text, "From 'cutout', or any other.").must()
+        param("strip", .Text, "Use this strip of a trim sheet, which saves a draw call.")
+        param("at", .Vector, "Its centre, on or near the surface.").must()
+        param("size", .Any, "[width, height] in metres.").must()
+        number("rotate", -360.0, 360.0, "Degrees counter-clockwise, seen from the front.")
+        param("direction", .Vector, "The way it faces. Default: like the nearest face.")
+        number("depth", 1e-4, 1e4, "How far the surface may lie in front of or behind 'at'. Default half the size.")
+        number("offset", 1e-5, 1.0, "Height above the surface, so that they do not flicker. Default 0.003 metres.")
+    ]
+}
+
+priv fn shadow_list() -> Vec<Param> {
+    [
+        number("strength", 0.0, 1.0, "0 turns them off. Default 0.7.")
+        number("reach", 1e-3, 100.0, "How far apart surfaces can be and still darken each other, in metres. Default 0.3.")
+    ]
+}
+
+priv fn bake_list() -> Vec<Param> {
+    [
+        param("object", .Text, "The object that gets the textures. Join its pieces first.").must()
+        param("name", .Text, "Name of the new material. It replaces every material of the object.").must()
+        param("from", .Names, "Detailed objects in the same place, whose shape and materials are copied. Default: the object itself, which combines its materials into one.")
+        whole("size", 64.0, 2048.0, "Pixels; a power of two. Default 1024.")
+        number("distance", 1e-5, 100.0, "How far the detailed surface may lie from the object, in metres. Default 3% of its size.")
+        number("shadow", 0.0, 1.0, "Strength of soft shadows in corners. Default 0.8.")
+        number("reach", 1e-4, 100.0, "Reach of soft shadows and dirt, in metres. Default 20% of the size.")
+        number("wear", 0.0, 1.0, "Rubs outer edges down to wear_color. 0.3 is used, 0.8 is battered. Default 0.")
+        number("edge", 1e-5, 100.0, "Width of the worn edges, in metres. Keep it below the thickness of thin pieces. Default 1.2% of the size.")
+        param("wear_color", .Color, "Bare material under paint or varnish. Default: a paler or shinier version of each material.")
+        number("wear_metallic", 0.0, 1.0, "With wear_color. 1 for painted metal. Default 0.")
+        number("wear_roughness", 0.0, 1.0, "With wear_color. Default 0.6.")
+        number("dirt", 0.0, 1.0, "Collects dirt in corners. Default 0.")
+        param("dirt_color", .Color, "")
+        whole("samples", 4.0, 256.0, "Rays per pixel. Fewer is faster and grainier. Default 32.")
+        whole("seed", 0.0, 1000000.0, "Changes the pattern of wear and dirt.")
+    ]
+}
+
+priv fn uv_list() -> Vec<Param> {
+    [
+        object_param()
+        pick("method", "smart|box|planar|cylinder", "smart never overlaps and is the default for new objects. box tiles and suits 'surface' materials. cylinder wraps around Y.").must()
+        number("scale", 1e-3, 1e4, "box: metres covered by one tile. Default 1.")
+        pick("axis", "x|y|z", "planar: direction to project along. Default y.")
+    ]
+}
+
+priv fn inspect_list() -> Vec<Param> {
+    [
+        objects_param()
+        param("faces", .Flag, "Also list faces with id, center, normal and area.")
+    ]
+}
+
+priv fn render_list() -> Vec<Param> {
+    [
+        param("file", .Text, "PNG to save. Not needed over MCP, which returns the image.")
+        param("view", .Any, "A name or a list for several in one image: $VIEWS. Default iso.")
+        number("azimuth", -360.0, 360.0, "Own camera angle, instead of 'view'. 0 is the front, 90 the right.")
+        number("elevation", -90.0, 90.0, "Own camera height angle.")
+        number("zoom", 0.1, 20.0, "Default 1 fits everything.")
+        param("target", .Vector, "Point in the middle of the image, to zoom in on a detail. Default: the middle of everything.")
+        whole("size", 64.0, 2048.0, "Pixels per view. Default 512.")
+        pick("mode", "shaded|wireframe|uv|normals|density|weights", "weights colors the surface by the joint that moves it. wireframe shows polygon edges, with selected faces in orange. uv shows a checker: squares should look square and even. density colours texture pixels per metre: blue below 256, green near 512, red above 1024.")
+        objects_param()
+        whole("lod", 0.0, MAX_LODS.to_f64(), "Draw this distance version. Default 0, the nearest.")
+        param("pose", .Any, "Bend it to test a skeleton: {\"elbow_l\": [0, 0, 60], ...}, in degrees around X, then Y, then Z. Children follow.")
+        param("clip", .Text, "Draw moments of this clip, in one image. 'pose' then changes some of its joints.")
+        param("time", .Any, "Seconds into the clip: a number, or a list of up to 16. Default: 8 spread over the clip.")
+        param("joints", .Flag, "Draw the skeleton in orange on top.")
+        param("impostor", .Flag, "Draw the flat pictures that stand in for the model far away.")
+        param("collision", .Flag, "Outline one hull around the objects in green. To see other shapes, render the objects named in 'collision_from'.")
+    ]
+}
+
+priv fn export_list() -> Vec<Param> {
+    [
+        param("file", .Text, "Ends in .glb.").must()
+        objects_param()
+        param("name", .Text, "Name inside the file. Default: the file name.")
+        param("textures", .Text, "Folder beside the file for textures shared between assets. Default: inside the file.")
+        whole("lods", 0.0, MAX_LODS.to_f64(), "Distance versions, each with half the triangles. Default 2.")
+        pick("layout", "one_file|godot|separate", "one_file holds everything, with only the nearest version in its main scene. godot is for Godot 4: the collision becomes a physics body, and Godot makes its own distance versions, so none are written. separate writes them as extra files ending in _LOD1.glb and _collision.glb, for any other engine. Default one_file.")
+        pick("compress", "none|meshes|textures|all", "For games that load files while they run. textures writes KTX2 images, which stay compressed in the memory of a phone. meshes packs the shape to about a third. The engine must know KHR_texture_basisu for the one and EXT_meshopt_compression for the other; Godot 4 reads only textures. Default none.")
+        param("clips", .Names, "Clips to write. Default: all. With layout godot, repeating clips are marked so that Godot loops them.")
+        param("impostor", .Flag, "Add a last version of 8 triangles: two crossed pictures of the asset. For trees and buildings that are seen from afar. Default false.")
+        whole("impostor_size", 64.0, 2048.0, "Pixels of its image, which holds 4 sides; a power of two. Default 512.")
+        pick("collision", "none|hull|box|per_object", "Default hull. per_object suits shapes with gaps, like a table.")
+        param("collision_from", .Names, "Objects that the collision follows. They need not be in the export: simple boxes keep a doorway open, and leaving out a door lets it move. Default: the exported objects.")
+        whole("max_triangles", 4.0, 500000.0, "Default 5000. Above it the model is simplified.")
+        whole("max_texture", 16.0, 4096.0, "Pixels. Default 1024. Larger textures are scaled down.")
+        pick("pivot", "keep|base|center", "Where the asset's origin goes. base is the middle of the bottom. Default keep.")
+    ]
+}
+
+priv fn import_list() -> Vec<Param> {
+    [
+        param("file", .Text, "A .glb or .gltf file.").must()
+    ]
+}
+
+priv fn save_script_list() -> Vec<Param> {
+    [
+        param("file", .Text, "A .json file.").must()
+    ]
+}
+
+fn command_table() -> Vec<Command> {
+    [
+        Command { name: "add", changes: true, alone: false, help: "Add an object.", parameters: add_list() }
+        Command { name: "transform", changes: true, alone: false, help: "Scale, rotate and move an object or some of its faces.", parameters: transform_list() }
+        Command { name: "extrude", changes: true, alone: false, help: "Pull faces out, with walls behind them.", parameters: extrude_list() }
+        Command { name: "inset", changes: true, alone: false, help: "Put a smaller face inside each face, for panels and frames.", parameters: inset_list() }
+        Command { name: "bevel", changes: true, alone: false, help: "Cut sharp edges, so that they catch light. Needs a closed shape, so do it before delete_faces.", parameters: bevel_list() }
+        Command { name: "subdivide", changes: true, alone: false, help: "Split every face in smaller ones.", parameters: subdivide_list() }
+        Command { name: "delete_faces", changes: true, alone: false, help: "Remove faces, such as ones that are never seen.", parameters: delete_faces_list() }
+        Command { name: "mirror", changes: true, alone: false, help: "Add a mirrored half, joined where it touches the mirror.", parameters: mirror_list() }
+        Command { name: "array", changes: true, alone: false, help: "Repeat an object in a row or ring.", parameters: array_list() }
+        Command { name: "deform", changes: true, alone: false, help: "Bend the whole shape. Needs enough faces: subdivide first with smooth false.", parameters: deform_list() }
+        Command { name: "shade", changes: true, alone: false, help: "Choose which edges look hard. New objects use 30.", parameters: shade_list() }
+        Command { name: "flip", changes: true, alone: false, help: "Turn an object's faces the other way.", parameters: object_list() }
+        Command { name: "duplicate", changes: true, alone: false, help: "Copy an object.", parameters: duplicate_list() }
+        Command { name: "join", changes: true, alone: false, help: "Combine objects into one. It keeps the 'shade' angle and the 'uv' method of the first.", parameters: join_list() }
+        Command { name: "delete", changes: true, alone: false, help: "Remove objects.", parameters: delete_list() }
+        Command { name: "material", changes: true, alone: false, help: "Make or change a plain material, or one from image files.", parameters: material_list() }
+        Command { name: "surface", changes: true, alone: false, help: "Make a tiling material with matching color, normal and roughness images.", parameters: surface_list() }
+        Command { name: "trim_sheet", changes: true, alone: false, help: "Make one material from several surfaces, for a whole kit of assets to share.", parameters: trim_sheet_list() }
+        Command { name: "assign", changes: true, alone: false, help: "Give faces a material.", parameters: assign_list() }
+        Command { name: "cutout", changes: true, alone: false, help: "Make a see-through material: plants, cracks, stains and markings.", parameters: cutout_list() }
+        Command { name: "scatter", changes: true, alone: false, help: "Spread leaves or grass over a shape, as flat cards lit as one soft mass.", parameters: scatter_list() }
+        Command { name: "decal", changes: true, alone: false, help: "Lay a sign, stain or crack over a surface, following its shape.", parameters: decal_list() }
+        Command { name: "skeleton", changes: true, alone: false, help: "Make joints, so that a game can move the asset.", parameters: skeleton_list() }
+        Command { name: "attach", changes: true, alone: false, help: "Let a skeleton move objects. Do this after shaping. Check it with render, using pose and mode weights.", parameters: attach_list() }
+        Command { name: "animate", changes: true, alone: false, help: "Make a clip that moves the joints of a skeleton. Look at it with render and 'clip'.", parameters: animate_list() }
+        Command { name: "boolean", changes: true, alone: false, help: "Cut windows and holes, or fuse shapes. Let cutters stick out of the surface. The new faces are selected, for 'assign' or 'bevel' with 'last'.", parameters: boolean_list() }
+        Command { name: "shadow", changes: true, alone: false, help: "Soft shadows in corners, stored in the vertices of every object. Costs no texture, so it suits trim sheets. Long faces need a few extra vertices, or the dark of a corner spreads along them.", parameters: shadow_list() }
+        Command { name: "bake", changes: true, alone: false, help: "Turn detail, shadows, wear and dirt into one set of textures. Do this last: later edits that add faces break it.", parameters: bake_list() }
+        Command { name: "uv", changes: true, alone: false, help: "Choose how textures wrap. Remembered and redone after later edits.", parameters: uv_list() }
+        Command { name: "inspect", changes: false, alone: false, help: "Measure objects and list problems.", parameters: inspect_list() }
+        Command { name: "render", changes: false, alone: false, help: "Draw a preview image.", parameters: render_list() }
+        Command { name: "export", changes: false, alone: false, help: "Write a game-ready GLB with LODs and collision, and report it against mobile limits.", parameters: export_list() }
+        Command { name: "import", changes: true, alone: false, help: "Add the models of a glTF file.", parameters: import_list() }
+        Command { name: "save_script", changes: false, alone: false, help: "Save the commands that made this scene, to run or change later.", parameters: save_script_list() }
+        Command { name: "undo", changes: false, alone: true, help: "Go back to before the last list of commands that changed the scene. Send it alone in a list.", parameters: [] }
+        Command { name: "clear", changes: true, alone: false, help: "Start again with an empty scene.", parameters: [] }
+    ]
+}
+
+priv fn run_command(mut s: Session, op: str, c: Json, mut result: Json) needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Fail } {
+    match op {
+        "add" => run_add(mut s, c, mut result)?
+        "transform" => run_transform(mut s, c, mut result)?
+        "extrude" => run_extrude(mut s, c, mut result)?
+        "inset" => run_inset(mut s, c, mut result)?
+        "bevel" => run_bevel(mut s, c, mut result)?
+        "subdivide" => run_subdivide(mut s, c, mut result)?
+        "delete_faces" => run_delete_faces(mut s, c, mut result)?
+        "mirror" => run_mirror(mut s, c, mut result)?
+        "array" => run_array(mut s, c, mut result)?
+        "deform" => run_deform(mut s, c, mut result)?
+        "shade" => run_shade(mut s, c, mut result)?
+        "flip" => run_flip(mut s, c, mut result)?
+        "duplicate" => run_duplicate(mut s, c, mut result)?
+        "join" => run_join(mut s, c, mut result)?
+        "delete" => run_delete(mut s, c, mut result)?
+        "material" => run_material(mut s, c, mut result)?
+        "surface" => run_surface(mut s, c, mut result)?
+        "trim_sheet" => run_trim_sheet(mut s, c, mut result)?
+        "assign" => run_assign(mut s, c, mut result)?
+        "cutout" => run_cutout(mut s, c, mut result)?
+        "scatter" => run_scatter(mut s, c, mut result)?
+        "decal" => run_decal(mut s, c, mut result)?
+        "skeleton" => run_skeleton(mut s, c, mut result)?
+        "attach" => run_attach(mut s, c, mut result)?
+        "animate" => run_animate(mut s, c, mut result)?
+        "boolean" => run_boolean(mut s, c, mut result)?
+        "shadow" => run_shadow(mut s, c, mut result)
+        "bake" => run_bake(mut s, c, mut result)?
+        "uv" => run_uv(mut s, c, mut result)?
+        "inspect" => run_inspect(mut s, c, mut result)?
+        "render" => run_render(mut s, c, mut result)?
+        "export" => run_export(mut s, c, mut result)?
+        "import" => run_import(mut s, c, mut result)?
+        "save_script" => run_save_script(mut s, c, mut result)?
+        "undo" => run_undo(mut s, mut result)?
+        "clear" => run_clear(mut s)
+        _ => { fail failure("there is no command '$op'") }
+    }
+}
+
+// ---- Checking parameters ----
+
+priv fn comma_list(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push(names[i])
+    }
+    out
+}
+
+priv fn Param.problem(p: Param, value: Json) -> str {
+    match p.kind {
+        .Number | .Whole => {
+            if value.kind != .Number || (p.kind == .Whole && value.number != value.number.floor()) {
+                return "must be a ${if p.kind == .Whole { "whole " } else { "" }}number"
+            }
+            if value.number >= p.min && value.number <= p.max { "" } else { "is ${digits(value.number, 6)} but must be from ${digits(p.min, 6)} to ${digits(p.max, 6)}" }
+        }
+        .Flag => if value.kind == .Bool { "" } else { "must be true or false" }
+        .Text => if value.kind == .Text { "" } else { "must be text" }
+        .Pick => if value.kind == .Text && choice(p.choices, value.text) != NONE { "" } else { "must be one of: ${p.choices}" }
+        .Color => if value.kind == .Text && parse_color(value.text).is_some() { "" } else { "must be a color like \"#a8743f\"" }
+        .Vector => if value.as_vec3().is_some() { "" } else { "must be [x, y, z]" }
+        .Names => {
+            if value.kind == .Text { return "" }
+            if value.kind != .List || value.items.is_empty() { return "must be a name or a list of names" }
+            for item in value.items {
+                if item.kind != .Text { return "must list names" }
+            }
+            ""
+        }
+        .Any => ""
+    }
+}
+
+priv fn check_parameters(op: str, list: Vec<Param>, c: Json, where_: str) fails { Fail } {
+    for i in 0..c.keys.len() {
+        let known = false
+        for p in list {
+            if p.name != c.keys[i] { continue }
+            known = true
+            let problem = p.problem(c.items[i])
+            if !problem.is_empty() { fail failure("$where_'${p.name}' $problem") }
+        }
+        if known { continue }
+        let names: Vec<str> = []
+        for p in list { names.push(p.name.clone()) }
+        fail failure("$where_'$op' has no parameter '${c.keys[i]}'; it accepts: ${if names.is_empty() { "none" } else { comma_list(names) }}")
+    }
+    for p in list {
+        if p.required && !c.has(p.name) {
+            fail failure("$where_'$op' needs '${p.name}'${if p.choices.is_empty() { "" } else { ", one of: " }}${p.choices}")
+        }
+    }
+}
+
+/// Items in the lists that some commands take are checked like commands.
+fn check_item(kind: str, item: Json, where_: str) fails { Fail } {
+    let list = match kind { "strip" => strip_list(), "joint" => joint_list(), _ => key_list() }
+    check_parameters(kind, list, item, where_)?
+}
+
+// ---- Running ----
+
+priv fn Session.run_one(mut s: Session, table: Vec<Command>, c: Json, total: u64, mut results: Json) -> bool needs { Native, std.sys.Fs, std.tasks.Tasks } fails { Fail } {
+    let op = c.text_or("op", "")
+    if c.kind != .Object || !c.has("op") || c.items[c.find("op")].kind != .Text {
+        fail failure("each command must be an object with \"op\", such as {\"op\": \"add\", ...}")
+    }
+    let names: Vec<str> = []
+    for command in table {
+        names.push(command.name.clone())
+        if command.name != op { continue }
+        if command.alone && total > 1 { fail failure("'$op' must be the only command in the list") }
+        let rest = jobject()
+        for i in 0..c.keys.len() {
+            if c.keys[i] != "op" { rest.put(c.keys[i], c.items[i].clone()) }
+        }
+        check_parameters(op, command.parameters, rest, "")?
+        let result = jobject()
+        result.put("op", jtext(op))
+        run_command(mut s, op, rest, mut result)?
+        results.push(move result)
+        if command.changes { s.log.push(c.clone()) }
+        return command.changes
+    }
+    fail failure("there is no command '$op'; the commands are: ${comma_list(names)}")
+}
+
+/// Runs a list of commands. If one fails, none of them apply.
+pub fn Session.run(mut s: Session, list: Json) -> Json needs { Native, std.sys.Fs, std.tasks.Tasks } {
+    s.previews.clear()
+    let table = command_table()
+    let before = Snapshot { scene: s.scene.clone(), log_size: s.log.items.len() }
+    let pictures = s.pictures.all.len()
+    let results = jlist()
+    let answer = jobject()
+    let changed = false
+    let index: u64 = 0
+    let problem = try {
+        if list.kind != .List || list.items.is_empty() { fail failure("expected a list of commands") }
+        for c in list.items {
+            if s.run_one(table, c, list.items.len(), mut results)? { changed = true }
+            index += 1
+        }
+        ""
+    } catch { Fail { msg } => msg }
+    if problem.is_empty() {
+        answer.put("ok", jbool(true))
+        answer.put("results", move results)
+        if changed {
+            if s.history.len() == HISTORY_LIMIT { let _ = s.history.try_remove(0) }
+            s.history.push(move before)
+        }
+        return answer
+    }
+    s.previews.clear()
+    answer.put("ok", jbool(false))
+    if list.kind == .List && index < list.items.len() {
+        answer.put("failed_command", jcount(index))
+        if list.items[index].get("op") is .Some(op) && op.kind == .Text { answer.put("op", jtext(op.text)) }
+    }
+    answer.put("error", jtext(problem))
+    answer.put("scene", jtext("unchanged: no command in this list took effect"))
+    let Snapshot { scene, log_size } = move before
+    s.scene = move scene
+    s.log.items.truncate(log_size)
+    s.pictures.all.truncate(pictures)
+    answer
+}
+
+// ---- Help ----
+
+/// One line for each command. An asterisk marks what is required.
+pub fn help_all() -> str {
+    let out = ""
+    for command in command_table() {
+        let names: Vec<str> = []
+        for p in command.parameters { names.push("${p.name}${if p.required { "*" } else { "" }}") }
+        out.push("${command.name}(${comma_list(names)}) ${command.help}\n")
+    }
+    out
+}
+
+/// Every parameter of one command, or nothing if there is no such command.
+pub fn help_one(name: str) -> Option<str> {
+    for command in command_table() {
+        if command.name != name { continue }
+        let out = "${command.name}: ${command.help}\n"
+        for p in command.parameters {
+            let kind = match p.kind {
+                .Number => "number"
+                .Whole => "whole number"
+                .Flag => "true/false"
+                .Text => "text"
+                .Color => "color"
+                .Vector => "[x, y, z]"
+                .Names => "name(s)"
+                .Pick | .Any => p.choices.clone()
+            }
+            out.push("  ${p.name}")
+            if !kind.is_empty() { out.push(" ($kind)") }
+            if p.required { out.push(" required") }
+            if !p.help.is_empty() { out.push(": ${p.help}") }
+            out.push("\n")
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn command_names() -> Json {
+    let out = jlist()
+    for command in command_table() { out.push(jtext(command.name)) }
+    out
+}

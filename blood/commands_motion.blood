@@ -1,0 +1,385 @@
+/// Commands for skeletons and animation.
+namespace g3d
+
+fn Scene.need_joint(scene: Scene, name: str) -> u64 fails { Fail } {
+    let joint = scene.find_joint(name)
+    if joint != NONE { return joint }
+    let names: Vec<str> = []
+    for j in scene.joints { names.push(j.name.clone()) }
+    fail failure("there is no joint '$name'; ${if names.is_empty() { "make it with 'skeleton'" } else { "the joints are: ${some_names(names)}" }}")
+}
+
+/// A joint of one skeleton.
+priv fn Scene.need_joint_under(scene: Scene, name: str, root: u64) -> u64 fails { Fail } {
+    let joint = scene.need_joint(name)?
+    if !scene.is_under(joint, root) { fail failure("joint '$name' belongs to another skeleton") }
+    joint
+}
+
+/// The same name for the other side of the body, or nothing.
+priv fn twin_name(name: str) -> str {
+    if name.len() < 3 { return "" }
+    let stem = name.floor_char_boundary(name.len() - 1)
+    if name.ends_with("_l") { "${name[0..stem]}r" } else if name.ends_with("_r") { "${name[0..stem]}l" } else { "" }
+}
+
+/// Adds a joint, or moves the one with this name.
+priv fn Scene.put_joint(mut scene: Scene, name: str, parent: str, at: Vec3, tail: Option<Vec3>, bone: bool) fails { Fail } {
+    let above = NONE
+    if !parent.is_empty() {
+        above = scene.find_joint(parent)
+        if above == NONE { fail failure("joint '$name' has the parent '$parent', which does not exist; list parents first") }
+    }
+    let known = scene.find_joint(name)
+    if known == NONE {
+        check_name(name)?
+        let _ = scene.add_joint(Joint { name: name.clone(), parent: above, at, tail, bone })?
+        return
+    }
+    let was = scene.joints[known].parent
+    if above != NONE && above != was { fail failure("joint '$name' already has another parent, which cannot be changed") }
+    scene.joints[known] = Joint { name: name.clone(), parent: was, at, tail, bone }
+}
+
+fn run_skeleton(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let joints = c.items[c.find("joints")].clone()
+    if joints.kind != .List || joints.items.is_empty() { fail failure("'joints' must be a list of joints") }
+    for i in 0..joints.items.len() {
+        let item: view Json = joints.items[i]
+        if item.kind != .Object { fail failure("joint $i: every joint must be an object") }
+        check_item("joint", item, "joint $i: ")?
+        let name = item.text_or("name", "")
+        let parent = item.text_or("parent", "")
+        if item.has("parent") && parent.is_empty() { fail failure("joint $i: 'parent' is empty; leave it out for the first joint") }
+        let at = item.vec("at", zero3())
+        let tail = item.vec("tail", at)
+        let bone = item.yes("bone", true)
+        s.scene.put_joint(name, parent, at, if item.has("tail") { .Some(tail) } else { .None }, bone)?
+        if !item.yes("mirror", false) { continue }
+        let twin = twin_name(name)
+        if twin.is_empty() { fail failure("joint $i: 'mirror' needs a name that ends in _l or _r") }
+        at.x = -at.x
+        tail.x = -tail.x
+        let other = twin_name(parent)
+        if !other.is_empty() && s.scene.find_joint(other) != NONE { parent = other }
+        s.scene.put_joint(twin, parent, at, if item.has("tail") { .Some(tail) } else { .None }, bone)?
+    }
+    result.put("joints", jcount(s.scene.joints.len()))
+}
+
+@derive(Copy)
+struct Share { joint: u64, amount: f64 }
+
+/// Reads "head" or {"neck": 0.3, "head": 0.7}.
+priv fn read_shares(scene: Scene, weights: Json, root: u64) -> Skin fails { Fail } {
+    let list = weights.clone()
+    if weights.kind == .Text {
+        list = jobject()
+        list.put(weights.text, jnumber(1.0))
+    }
+    if list.kind != .Object { fail failure("'weights' must be a joint, or an object like {\"neck\": 0.3, \"head\": 0.7}") }
+    let shares: Vec<Share> = []
+    let total: f64 = 0.0
+    for i in 0..list.items.len() {
+        let joint = scene.need_joint_under(list.keys[i], root)?
+        let amount = list.items[i].number
+        if list.items[i].kind != .Number || !(amount > 0.0 && amount <= 1000.0) { fail failure("the weight of '${list.keys[i]}' must be a number above 0") }
+        if shares.len() == 4 { fail failure("'weights' can name at most 4 joints") }
+        shares.push(Share { joint, amount })
+        let at = shares.len() - 1
+        while at > 0 && shares[at - 1].amount < shares[at].amount {
+            shares.swap(at - 1, at)
+            at -= 1
+        }
+        total += amount
+    }
+    if shares.is_empty() { fail failure("'weights' names no joint") }
+    let out = no_skin()
+    let left: u64 = 255
+    for n in 0..shares.len() {
+        let k = shares.len() - 1 - n
+        let share = if k > 0 { (255.0 * shares[k].amount / total + 0.25).to_u64() } else { left }
+        out.weight[k] = share.to_u8()
+        out.joint[k] = if share > 0 { shares[k].joint.to_u8() } else { 0 }
+        left -= share
+    }
+    out
+}
+
+/// The skeleton a command is about: the only one, or the one named in 'root'.
+priv fn Scene.need_root(scene: Scene, c: Json) -> u64 fails { Fail } {
+    if scene.joints.is_empty() { fail failure("there are no joints yet; make them with 'skeleton'") }
+    if c.has("root") {
+        let root = scene.need_joint(c.text_or("root", ""))?
+        if scene.joints[root].parent != NONE { fail failure("'${scene.joints[root].name}' is not the first joint of a skeleton; it has a parent") }
+        return root
+    }
+    let root = NONE
+    let roots: u64 = 0
+    for j in 0..scene.joints.len() {
+        if scene.joints[j].parent != NONE { continue }
+        root = j
+        roots += 1
+    }
+    if roots > 1 { fail failure("there are $roots skeletons; name the first joint of one in 'root'") }
+    root
+}
+
+fn run_attach(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let root = s.scene.need_root(c)?
+    let shares = match c.get("weights") {
+        .Some(weights) => read_shares(s.scene, weights, root)?
+        .None => no_skin()
+    }
+    let used = s.scene.need_objects(c, "object")?
+    let moves: Vec<u64> = Vec.filled(s.scene.joints.len(), 0)
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        // Weights from another skeleton mean nothing here.
+        if s.scene.objects[i].root != root {
+            for skin in mut s.scene.objects[i].mesh.skin { skin = no_skin() }
+        }
+        s.scene.objects[i].root = root
+        s.scene.objects[i].softness = c.num("softness", s.scene.objects[i].softness)
+        if c.has("weights") || c.has("select") {
+            let last = s.scene.objects[i].mesh.selection()
+            let _ = s.scene.select(i, c)?
+            s.scene.objects[i].mesh.need_skin()
+            for f in 0..s.scene.objects[i].mesh.faces.len() {
+                let face = s.scene.objects[i].mesh.faces[f]
+                if !face.selected { continue }
+                for k in face.first..face.first + face.count {
+                    let v = s.scene.objects[i].mesh.corners[k].vertex
+                    s.scene.objects[i].mesh.skin[v] = shares
+                }
+            }
+            s.scene.objects[i].mesh.put_selection(last)
+        }
+        for skin in skin_object(s.scene, s.scene.objects[i]) { moves[skin.joint[0].to_u64()] += 1 }
+    }
+    // How many vertices follow each joint most, which shows mistakes early.
+    let list = jobject()
+    for j in 0..moves.len() {
+        if moves[j] > 0 { list.put(s.scene.joints[j].name, jcount(moves[j])) }
+    }
+    result.put("vertices", move list)
+}
+
+// ---- Animation ----
+
+const MOTIONS: str = "idle|walk|run|bob|spin|open|close"
+const BOB: u64 = 3
+const SPIN: u64 = 4
+const OPEN: u64 = 5
+const CHANNEL_NAMES: [str; 3] = ["pose", "move", "scale"]
+
+/// Largest side of what a skeleton moves, to judge distances by.
+priv fn Scene.skeleton_size(scene: Scene, root: u64) -> f32 {
+    let bounds = no_bounds()
+    for j in 0..scene.joints.len() {
+        if scene.is_under(j, root) { bounds.add(scene.joints[j].at) }
+    }
+    for o in scene.objects {
+        if o.root == root && !o.mesh.verts.is_empty() { bounds.join(o.mesh.bounds()) }
+    }
+    let size = bounds.size()
+    most(most(size.x, size.y), most(size.z, 1e-4))
+}
+
+/// The points that one joint passes, as a line for each of x, y and z.
+struct Lines { x: Vec<Vec2>, y: Vec<Vec2>, z: Vec<Vec2> }
+
+priv fn Lines.add(mut lines: Lines, time: f32, v: Vec3) {
+    lines.x.push(v2(time, v.x))
+    lines.y.push(v2(time, v.y))
+    lines.z.push(v2(time, v.z))
+}
+
+priv fn read_lines(keys: Json, joint: str, channel: u64) -> Lines fails { Fail } {
+    let lines = Lines { x: [], y: [], z: [] }
+    for key in keys.items {
+        let i = key.find(CHANNEL_NAMES[channel])
+        if i == NONE { continue }
+        let at = key.items[i].find(joint)
+        if at == NONE { continue }
+        let item: view Json = key.items[i].items[at]
+        let time = key.num("time", 0.0)
+        let value = if channel == 2 && item.kind == .Number && item.number.abs() < 1e6 {
+            let same = item.number.to_f32()
+            Option.Some(v3(same, same, same))
+        } else { item.as_vec3() }
+        match value {
+            .Some(v) => {
+                if channel == 2 && !(v.x > 0.0 && v.y > 0.0 && v.z > 0.0) { fail failure("the scale of '$joint' must be above 0; use 0.001 to make it vanish") }
+                lines.add(time, v)
+            }
+            .None => {
+                let unit = if channel == 0 { " in degrees" } else if channel == 1 { " in metres" } else { " or one number" }
+                fail failure("at ${plain(time)} seconds, the ${CHANNEL_NAMES[channel]} of '$joint' must be [x, y, z]$unit")
+            }
+        }
+    }
+    lines
+}
+
+priv fn line_at(points: Vec<Vec2>, linear: bool, repeats: bool, time: f32) -> f32 {
+    let count = points.len()
+    if !linear || count < 2 { return curve(points, repeats, time) }
+    let k: u64 = 0
+    while k + 2 < count && points[k + 1].x < time { k += 1 }
+    points[k].y + (points[k + 1].y - points[k].y) * clamp((time - points[k].x) / (points[k + 1].x - points[k].x), 0.0, 1.0)
+}
+
+/// The fastest turn between two points, in degrees per second.
+priv fn fastest(points: Vec<Vec2>) -> f32 {
+    let speed: f32 = 0.0
+    for k in 1..points.len() { speed = most(speed, (points[k].y - points[k - 1].y).abs() / (points[k].x - points[k - 1].x)) }
+    speed
+}
+
+/// What one joint does in a list of keys, turned into frames.
+priv fn Clip.add_channel(mut clip: Clip, scene: Scene, keys: Json, joint: u64, channel: u64, linear: bool) fails { Fail } {
+    let lines = read_lines(keys, scene.joints[joint].name, channel)?
+    let count = lines.x.len()
+    let first = lines.x[0].x
+    // A loop goes on from the last key to the first one.
+    if clip.loops && count > 1 && lines.x[count - 1].x < first + clip.length * 0.9999 {
+        lines.add(first + clip.length, v3(lines.x[0].y, lines.y[0].y, lines.z[0].y))
+        count += 1
+    }
+    // Frames that also hit every key.
+    let stops: Vec<f32> = [0.0]
+    for p in lines.x {
+        if p.x > stops[stops.len() - 1] + 1e-5 && p.x < clip.length - 1e-5 { stops.push(p.x) }
+    }
+    stops.push(clip.length)
+    let kind = match channel { 0 => Channel.Turn, 1 => Channel.Move, _ => Channel.Scale }
+    clip.drop_track(joint, kind)
+    let speed = if kind == .Turn { most(fastest(lines.x), most(fastest(lines.y), fastest(lines.z))) } else { 0.0 }
+    for s in 0..stops.len() - 1 {
+        let span = stops[s + 1] - stops[s]
+        let steps = least(most(span * FRAMES_PER_SECOND, speed * span / 45.0), 4000.0).ceil().to_u64()
+        if count == 1 || steps < 1 { steps = 1 }
+        // The next piece starts with the end of this one.
+        let end = if s + 2 < stops.len() { steps } else { steps + 1 }
+        for i in 0..end {
+            let time = if i == steps { stops[s + 1] } else { stops[s] + span * i.to_f32() / steps.to_f32() }
+            let at = if clip.loops && time < first { time + clip.length } else { time }
+            let v = v3(line_at(lines.x, linear, clip.loops, at), line_at(lines.y, linear, clip.loops, at), line_at(lines.z, linear, clip.loops, at))
+            if kind == .Turn { clip.turn(joint, time, quat_from_degrees(v)) } else { clip.key(joint, kind, time, [v.x, v.y, v.z, 0.0]) }
+        }
+    }
+}
+
+priv fn Clip.add_keys(mut clip: Clip, scene: Scene, keys: Json, root: u64, linear: bool) fails { Fail } {
+    let used: Vec<bool> = Vec.filled(3 * scene.joints.len(), false)
+    let last: f32 = -1.0
+    for i in 0..keys.items.len() {
+        let key: view Json = keys.items[i]
+        if key.kind != .Object { fail failure("key $i: every key must be an object") }
+        check_item("key", key, "key $i: ")?
+        let time = key.num("time", 0.0)
+        if time <= last + 1e-4 { fail failure("key $i: keys must be in order of 'time'") }
+        if time > clip.length * 1.0001 { fail failure("key $i: 'time' is after the end, which is at ${plain(clip.length)} seconds") }
+        last = time
+        for channel in 0..3u64 {
+            let at = key.find(CHANNEL_NAMES[channel])
+            if at == NONE { continue }
+            if key.items[at].kind != .Object { fail failure("key $i: '${CHANNEL_NAMES[channel]}' must be an object like {\"knee_l\": [40, 0, 0]}") }
+            for name in key.items[at].keys { used[3 * scene.need_joint_under(name, root)? + channel] = true }
+        }
+    }
+    if !used.contains(true) { fail failure("the keys move no joint; give each a 'pose', 'move' or 'scale'") }
+    for i in 0..used.len() {
+        if used[i] { clip.add_channel(scene, keys, i / 3, i % 3, linear)? }
+    }
+}
+
+priv fn make_body_motion(scene: Scene, c: Json, motion: u64, root: u64, wanted: f32, name: str, mut result: Json) -> Clip fails { Fail } {
+    let roles = scene.find_roles(root)
+    if c.get("joints") is .Some(list) {
+        let usable = list.kind == .Object
+        for i in 0..list.keys.len() {
+            let role: u64 = 0
+            while role < ROLE_COUNT && role_name(role) != list.keys[i] { role += 1 }
+            if role == ROLE_COUNT || list.items[i].kind != .Text {
+                usable = false
+                break
+            }
+            roles[role] = scene.need_joint_under(list.items[i].text, root)?
+        }
+        if !usable {
+            fail failure("'joints' must be like {\"leg_l\": \"your joint\"}, with these on the left: hips, spine, chest, neck, head, and arm, elbow, hand, leg, knee, foot ending in _l or _r")
+        }
+    }
+    let gait = match motion { 0 => Gait.Idle, 1 => Gait.Walk, _ => Gait.Run }
+    let MadeGait { clip, stride } = scene.make_gait(root, roles, gait, wanted, c.num("stride", 0.0), name)?
+    // So that the game can move it without the feet sliding.
+    if motion > 0 { result.put_number("metres_per_second", (stride / clip.length).to_f64()) }
+    clip
+}
+
+priv fn make_motion(scene: Scene, c: Json, motion: u64, root: u64, wanted: f32, name: str, mut result: Json) -> Clip fails { Fail } {
+    if motion < BOB { return make_body_motion(scene, c, motion, root, wanted, name, mut result)? }
+    let hinge = motion >= OPEN
+    if hinge && !c.has("joint") { fail failure("'open' and 'close' need the 'joint' that turns, placed at the hinge") }
+    let joint = if c.has("joint") { scene.need_joint_under(c.text_or("joint", ""), root)? } else { root }
+    let along = unit_axis(c.axis(if hinge { "x" } else { "y" }))
+    let angle = c.num("angle", if motion == SPIN { 360.0 } else { 90.0 })
+    let amount = c.num("amount", 0.05 * scene.skeleton_size(root))
+    let clip = Clip { name: name.clone(), length: if wanted > 0.0 { wanted } else if hinge { 0.8 } else { 2.0 }, loops: !hinge, tracks: [] }
+    let frames = most(clip.length * FRAMES_PER_SECOND, if motion == SPIN { angle.abs() / 45.0 } else { 8.0 }).ceil().to_u64()
+    for i in 0..=frames {
+        let t = i.to_f32() / frames.to_f32()
+        let ease = t * t * (3.0 - 2.0 * t)
+        let time = t * clip.length
+        if motion == BOB { clip.move_to(joint, time, mul(along, amount * sin(2.0 * PI * t))) } else {
+            let share = if motion == SPIN { t } else if motion == OPEN { ease } else { 1.0 - ease }
+            clip.turn(joint, time, quat_from_degrees(mul(along, angle * share)))
+        }
+    }
+    clip
+}
+
+struct Only { name: str, motions: str, text: str }
+
+fn run_animate(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    // Which motions take a parameter.
+    let only = [
+        Only { name: "stride", motions: "walk|run", text: "walk and run" }
+        Only { name: "joints", motions: "idle|walk|run", text: "idle, walk and run" }
+        Only { name: "joint", motions: "bob|spin|open|close", text: "bob, spin, open and close" }
+        Only { name: "axis", motions: "bob|spin|open|close", text: "bob, spin, open and close" }
+        Only { name: "angle", motions: "spin|open|close", text: "spin, open and close" }
+        Only { name: "amount", motions: "bob", text: "bob" }
+    ]
+    let root = s.scene.need_root(c)?
+    let name = c.text_or("name", "")
+    check_name(name)?
+    let motion = choice(MOTIONS, c.text_or("motion", "-"))
+    let keys = if c.has("keys") { c.items[c.find("keys")].clone() } else { jlist() }
+    if motion == NONE && !c.has("keys") { fail failure("give a ready-made 'motion', or your own 'keys', or both") }
+    if c.has("keys") && (keys.kind != .List || keys.items.is_empty() || keys.items.len() > 1000) {
+        fail failure("'keys' must be a list of 1 to 1000 keys, like {\"time\": 0.5, \"pose\": {\"knee_l\": [40, 0, 0]}}")
+    }
+    for o in only {
+        if c.has(o.name) && choice(o.motions, c.text_or("motion", "-")) == NONE { fail failure("'${o.name}' is only for the motions ${o.text}") }
+    }
+    let wanted = c.num("length", 0.0)
+    let clip = if motion == NONE {
+        Clip { name: name.clone(), length: wanted, loops: false, tracks: [] }
+    } else { make_motion(s.scene, c, motion, root, wanted, name, mut result)? }
+    clip.loops = c.yes("loop", clip.loops)
+    if clip.length <= 0.0 {
+        clip.length = keys.items[keys.items.len() - 1].num("time", 0.0)
+        if clip.length <= 0.001 { fail failure("give the 'length' of the clip in seconds, or a key with a later 'time'") }
+    }
+    if c.has("keys") { clip.add_keys(s.scene, keys, root, c.text_or("blend", "smooth") == "linear")? }
+    result.put_number("seconds", clip.length.to_f64())
+    result.put("loop", jbool(clip.loops))
+    let jump = if clip.loops { clip.jump(s.scene) } else { 0.0 }
+    if jump > 0.01 * s.scene.skeleton_size(root) {
+        result.warn("the loop jumps by ${short(jump)} metres from its end to its start; make the last key like the first, or leave it out")
+    }
+    s.scene.put_clip(move clip)
+}

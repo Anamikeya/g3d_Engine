@@ -117,7 +117,7 @@ fn run_add(mut s: Session, c: Json, mut result: Json) fails { Fail } {
 // ---- Edits ----
 
 /// After vertices moved. Images that came with a model stay where they are.
-priv fn Mesh.moved(mut mesh: Mesh) {
+fn Mesh.moved(mut mesh: Mesh) {
     if mesh.uv_method != .Imported { mesh.uv_valid = false }
 }
 
@@ -262,7 +262,7 @@ fn run_duplicate(mut s: Session, c: Json, mut result: Json) fails { Fail } {
 }
 
 /// Removes the flagged objects. Returns where `keep` is afterwards.
-priv fn Scene.remove_objects(mut scene: Scene, used: Vec<bool>, keep: u64) -> u64 {
+fn Scene.remove_objects(mut scene: Scene, used: Vec<bool>, keep: u64) -> u64 {
     let at = keep
     for n in 0..used.len() {
         let i = used.len() - 1 - n
