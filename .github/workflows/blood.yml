@@ -6,6 +6,7 @@ env:
   BLOOD_URL: https://github.com/anomalyco/blood/releases/download/v0.0.30
 jobs:
   blood:
+    name: blood (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -37,7 +38,7 @@ jobs:
           cd "$RUNNER_TEMP/blood"
           curl -sSfLO "$BLOOD_URL/${{ matrix.archive }}"
           echo "${{ matrix.sha256 }}  ${{ matrix.archive }}" | sha256sum -c
-          case "${{ matrix.archive }}" in *.zip) unzip -q *.zip ;; *) tar -xzf *.tar.gz ;; esac
+          case "${{ matrix.archive }}" in *.zip) 7z x -bd *.zip > /dev/null ;; *) tar -xzf *.tar.gz ;; esac
           bin="$(dirname "$(find . -name blood -o -name blood.exe | grep '/bin/' | head -1)")"
           cd "$bin" && (cygpath -w "$PWD" 2>/dev/null || pwd) >> "$GITHUB_PATH"
       - run: blood --version
