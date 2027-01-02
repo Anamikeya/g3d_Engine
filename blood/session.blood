@@ -1,0 +1,313 @@
+/// What an agent works in, and what every command needs: reading parameters,
+/// finding objects and choosing faces.
+namespace g3d
+
+pub struct Session {
+    pub scene: Scene
+    pub pictures: Pictures
+    /// Earlier scenes for `undo`, oldest first.
+    pub history: Vec<Scene>
+    /// Folder that file names are relative to, or empty.
+    pub root: str
+    /// Files outside `root` are refused.
+    pub confined: bool
+}
+
+pub fn Session.new(root: str, confined: bool) -> Session {
+    Session { scene: Scene.new(), pictures: Pictures.new(), history: [], root: root.clone(), confined }
+}
+
+pub fn failure(msg: str) -> Fail { Fail { msg: msg.clone() } }
+
+// ---- Reading parameters. The table has already checked their types. ----
+
+fn Json.num(c: Json, key: str, other: f32) -> f32 { c.number_or(key, other.to_f64()).to_f32() }
+fn Json.int(c: Json, key: str, other: u64) -> u64 { c.number_or(key, other.to_f64()).to_u64() }
+fn Json.yes(c: Json, key: str, other: bool) -> bool {
+    let i = c.find(key)
+    if i == NONE { other } else { c.items[i].flag }
+}
+
+/// So many numbers, none of them absurd.
+fn Json.numbers(item: Json, count: u64) -> Option<Vec<f32>> {
+    if item.kind != .List || item.items.len() != count { return .None }
+    let out: Vec<f32> = []
+    for value in item.items {
+        if value.kind != .Number || !(value.number.abs() <= 1e6) { return .None }
+        out.push(value.number.to_f32())
+    }
+    .Some(out)
+}
+fn Json.as_vec3(item: Json) -> Option<Vec3> {
+    match item.numbers(3) {
+        .Some(v) => .Some(v3(v[0], v[1], v[2]))
+        .None => .None
+    }
+}
+fn Json.vec(c: Json, key: str, other: Vec3) -> Vec3 {
+    let i = c.find(key)
+    if i == NONE { other } else { c.items[i].as_vec3() ?? other }
+}
+
+/// "#rrggbb" or "#rrggbbaa".
+fn parse_color(text: str) -> Option<[f32; 4]> {
+    if (text.len() != 7 && text.len() != 9) || text.byte(0) != 35 { return .None }
+    let out: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    for i in 0..(text.len() - 1) / 2 {
+        let high = hex_digit(text.byte(1 + 2 * i))
+        let low = hex_digit(text.byte(2 + 2 * i))
+        if high == NONE || low == NONE { return .None }
+        out[i] = (16 * high + low).to_f32() / 255.0
+    }
+    .Some(out)
+}
+
+/// 0xRRGGBB.
+fn Json.color_code(c: Json, key: str, other: str) -> u32 {
+    let text = c.text_or(key, other)
+    let out: u32 = 0
+    for i in 1..text.len() { out = (out << 4) | hex_digit(text.byte(i)).to_u32() }
+    out
+}
+
+fn Json.axis(c: Json, other: str) -> u64 { c.text_or("axis", other).byte(0).to_u64() - 120 }
+fn unit_axis(axis: u64) -> Vec3 { with_axis(zero3(), axis, 1.0) }
+
+/// Position of a word in a list like "a|b|c", or NONE.
+fn choice(choices: str, value: str) -> u64 {
+    let i: u64 = 0
+    for c in choices.split("|") {
+        if c == value { return i }
+        i += 1
+    }
+    NONE
+}
+
+// ---- Results ----
+
+fn rounded(value: f64) -> Json { jnumber((value * 10000.0 + 0.5).floor() / 10000.0) }
+fn Json.put_number(mut result: Json, key: str, value: f64) { result.put(key, rounded(value)) }
+fn rounded_vec(v: Vec3) -> Json {
+    let out = jlist()
+    for a in [v.x, v.y, v.z] { out.push(rounded(a.to_f64())) }
+    out
+}
+
+fn Json.warn(mut result: Json, text: str) {
+    let i = result.find("warnings")
+    if i == NONE {
+        i = result.items.len()
+        result.put("warnings", jlist())
+    }
+    result.items[i].push(jtext(text))
+}
+
+fn percent(share: f32) -> str { "${(100.0 * share).round().to_i64()}" }
+
+@derive(Copy)
+struct SolidCheck { flat: u64, open_edges: u64, bad_edges: u64, degenerate_faces: u64, pieces: u64, volume: f64 }
+
+/// Leaves and decals are flat on purpose, so only the rest is checked.
+fn check_solid(mesh: Mesh) -> SolidCheck {
+    let flat: u64 = 0
+    let check = if mesh.has_cards() {
+        let solid = mesh.clone()
+        flat = solid.take_cards(1.0).faces.len()
+        solid.check()
+    } else { mesh.check() }
+    SolidCheck { flat, open_edges: check.open_edges, bad_edges: check.bad_edges, degenerate_faces: check.degenerate_faces, pieces: check.pieces, volume: check.volume }
+}
+
+fn Json.put_object(mut result: Json, object: Object) {
+    result.put("object", jtext(object.name))
+    result.put("faces", jcount(object.mesh.faces.len()))
+    result.put("triangles", jcount(object.mesh.triangles()))
+    if object.mesh.faces.is_empty() { return }
+    let bounds = object.mesh.bounds()
+    result.put("min", rounded_vec(bounds.min))
+    result.put("max", rounded_vec(bounds.max))
+    let check = check_solid(object.mesh)
+    if check.flat > 0 { result.put("flat_faces", jcount(check.flat)) }
+    if check.open_edges > 0 { result.put("open_edges", jcount(check.open_edges)) }
+    if check.bad_edges > 0 { result.put("bad_edges", jcount(check.bad_edges)) }
+}
+
+// ---- Finding things ----
+
+fn Session.resolve(s: Session, path: str) -> str fails { Fail } {
+    if path.is_empty() { fail failure("the file name is empty") }
+    if s.confined && !path_is_inside(path) { fail failure("'$path' is outside the project folder; use a relative path without '..'") }
+    let absolute = path.starts_with("/") || path.starts_with("\\") || (path.len() > 1 && path.byte(1) == 58)
+    if absolute || s.root.is_empty() { path.clone() } else { "${s.root}/$path" }
+}
+
+/// Names until the list gets long.
+fn some_names(names: Vec<str>) -> str {
+    let out = ""
+    for name in names {
+        if out.len() > 200 { break }
+        if !out.is_empty() { out.push(", ") }
+        out.push(name)
+    }
+    out
+}
+
+fn Scene.need_object(scene: Scene, name: str) -> u64 fails { Fail } {
+    let index = scene.find_object(name)
+    if index != NONE { return index }
+    let names: Vec<str> = []
+    for o in scene.objects { names.push(o.name.clone()) }
+    fail failure("there is no object '$name'; the scene has: ${if names.is_empty() { "nothing yet" } else { some_names(names) }}")
+}
+/// The object that `object` names.
+fn Scene.target(scene: Scene, c: Json) -> u64 fails { Fail } { scene.need_object(c.text_or("object", ""))? }
+
+/// Flags for the objects that `key` names; all when it is absent.
+fn Scene.need_objects(scene: Scene, c: Json, key: str) -> Vec<bool> fails { Fail } {
+    let i = c.find(key)
+    let out: Vec<bool> = Vec.filled(scene.objects.len(), i == NONE)
+    if i != NONE && c.items[i].kind == .Text { out[scene.need_object(c.items[i].text)?] = true } else if i != NONE {
+        for name in c.items[i].items { out[scene.need_object(name.text)?] = true }
+    }
+    if out.is_empty() { fail failure("the scene is empty; use 'add' first") }
+    out
+}
+
+fn check_name(name: str) fails { Fail } {
+    if name.is_empty() || name.len() >= NAME_MAX - 11 { fail failure("a name needs 1 to ${NAME_MAX - 12} characters") }
+}
+fn check_new_name(name: str, taken: bool) fails { Fail } {
+    check_name(name)?
+    if taken { fail failure("the name '$name' is already used") }
+}
+
+// ---- Selecting faces ----
+
+const SIDES: str = "right|left|top|bottom|front|back"
+const SELECT_HELP: str = "Which faces. A word: all, last (made by the last edit), rest (all others), top, bottom, left, right, front, back, sides. Or an object whose conditions must all hold: direction [x,y,z] or a side, angle (degrees from it, default 45), furthest (a side: only faces at that end), min and max [x,y,z] (region holding the face centre), material, faces [ids from inspect]."
+
+fn side_direction(name: str) -> Option<Vec3> {
+    let side = choice(SIDES, name)
+    if side == NONE { .None } else { .Some(mul(unit_axis(side / 2), if side % 2 == 1 { -1.0 } else { 1.0 })) }
+}
+
+priv fn Mesh.keep_direction(mut mesh: Mesh, direction: Vec3, angle: f32) {
+    let limit = cos(radians(angle)) - 1e-4
+    let toward = normalize(direction)
+    for f in 0..mesh.faces.len() {
+        if dot(mesh.normal(f), toward) < limit { mesh.faces[f].selected = false }
+    }
+}
+
+priv fn Mesh.keep_furthest(mut mesh: Mesh, side: str) fails { Fail } {
+    let direction = match side_direction(side) {
+        .Some(found) => found
+        .None => { fail failure("'furthest' must be one of: $SIDES") }
+    }
+    let limit = -HUGE
+    let tolerance = 1e-3 * length(mesh.bounds().size())
+    for f in 0..mesh.faces.len() {
+        if mesh.faces[f].selected { limit = most(limit, dot(mesh.center(f), direction)) }
+    }
+    for f in 0..mesh.faces.len() {
+        if dot(mesh.center(f), direction) < limit - tolerance { mesh.faces[f].selected = false }
+    }
+}
+
+priv fn Mesh.select_word(mut mesh: Mesh, word: str) fails { Fail } {
+    if word == "last" { return }
+    if word == "rest" {
+        for f in mut mesh.faces { f.selected = !f.selected }
+        return
+    }
+    for f in mut mesh.faces { f.selected = true }
+    if side_direction(word) is .Some(direction) { mesh.keep_direction(direction, 45.0) } else if word == "sides" {
+        for f in 0..mesh.faces.len() { mesh.faces[f].selected = mesh.normal(f).y.abs() < 0.7 }
+    } else if word != "all" { fail failure("'select' cannot be '$word'; use all, last, rest, sides, $SIDES, or an object") }
+}
+
+priv fn Mesh.select_ids(mut mesh: Mesh, ids: Json) fails { Fail } {
+    if ids.kind != .List { fail failure("'faces' must be a list of face ids") }
+    for f in mut mesh.faces { f.selected = false }
+    for id in ids.items {
+        if id.kind != .Number || id.number < 0.0 || id.number >= mesh.faces.len().to_f64() {
+            fail failure("face ids go from 0 to ${mesh.faces.len().to_i64() - 1}; get them from inspect with faces: true")
+        }
+        mesh.faces[id.number.to_u64()].selected = true
+    }
+}
+
+priv fn select_filter(scene: Scene, mut mesh: Mesh, filter: Json) fails { Fail } {
+    if filter.get("faces") is .Some(ids) { mesh.select_ids(ids)? }
+    let angle: f32 = 45.0
+    if filter.get("angle") is .Some(item) {
+        if item.kind != .Number || item.number <= 0.0 || item.number > 180.0 { fail failure("'angle' must be a number of degrees up to 180") }
+        angle = item.number.to_f32()
+    }
+    if filter.get("direction") is .Some(item) {
+        let direction = if item.kind == .Text { side_direction(item.text) } else { item.as_vec3() }
+        match direction {
+            .Some(d) => mesh.keep_direction(d, angle)
+            .None => { fail failure("'direction' must be [x, y, z] or one of: $SIDES") }
+        }
+    }
+    for end in ["min", "max"] {
+        let i = filter.find(end)
+        if i == NONE { continue }
+        let limit = match filter.items[i].as_vec3() {
+            .Some(found) => found
+            .None => { fail failure("'min' and 'max' must be [x, y, z]") }
+        }
+        for f in 0..mesh.faces.len() {
+            let d = mul(sub(mesh.center(f), limit), if end == "max" { -1.0 } else { 1.0 })
+            if d.x < -1e-5 || d.y < -1e-5 || d.z < -1e-5 { mesh.faces[f].selected = false }
+        }
+    }
+    if filter.has("material") {
+        let material = scene.find_material(filter.text_or("material", ""))
+        if material == NONE { fail failure("'material' in select must name an existing material") }
+        for f in mut mesh.faces {
+            if f.material != material { f.selected = false }
+        }
+    }
+    if filter.has("furthest") { mesh.keep_furthest(filter.text_or("furthest", ""))? }
+}
+
+/// Sets the `selected` flags. Returns the number of faces, which is never 0.
+fn Scene.select(mut scene: Scene, object: u64, c: Json) -> u64 fails { Fail } {
+    let known = "direction|angle|furthest|min|max|material|faces"
+    let i = c.find("select")
+    let filter = i != NONE && c.items[i].kind == .Object
+    if i != NONE && !filter && c.items[i].kind != .Text { fail failure("'select' must be a word or an object; see help for this command") }
+    // Taken out for a moment, because the conditions look at the rest of the
+    // scene.
+    let mesh = std.mem.replace(mut scene.objects[object].mesh, Mesh.new())
+    let problem = try {
+        mesh.select_word(if i != NONE && !filter { c.items[i].text.clone() } else { "all" })?
+        if filter {
+            for key in c.items[i].keys {
+                if choice(known, key) == NONE { fail failure("'select' has no condition '$key'; it accepts: $known") }
+            }
+            select_filter(scene, mut mesh, c.items[i])?
+        }
+        ""
+    } catch { Fail { msg } => msg }
+    let count: u64 = 0
+    for f in mesh.faces {
+        if f.selected { count += 1 }
+    }
+    scene.objects[object].mesh = move mesh
+    if !problem.is_empty() { fail Fail { msg: problem } }
+    if count == 0 { fail failure("no face of '${scene.objects[object].name}' matches 'select'") }
+    count
+}
+
+/// Painting is not an edit, so it puts "last" back as it was.
+fn Mesh.selection(mesh: Mesh) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for f in mesh.faces { out.push(f.selected) }
+    out
+}
+fn Mesh.put_selection(mut mesh: Mesh, was: Vec<bool>) {
+    for f in 0..mesh.faces.len() { mesh.faces[f].selected = was[f] }
+}

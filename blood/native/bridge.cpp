@@ -28,6 +28,52 @@ API size_t g3dn_simplify(uint32_t *out, size_t, const uint32_t *indices, size_t 
                                           per_vertex ? weights : nullptr, per_vertex, lock, target, max_error, options, reached);
 }
 
+// ---- Compressed meshes ----
+
+API size_t g3dn_vertex_bound(size_t count, size_t stride) { return meshopt_encodeVertexBufferBound(count, stride); }
+API size_t g3dn_index_bound(size_t count, size_t vertices) { return meshopt_encodeIndexBufferBound(count, vertices); }
+
+// Version 0, because the glTF extension demands it.
+API size_t g3dn_encode_vertices(uint8_t *out, size_t room, const uint8_t *data, size_t size, size_t stride)
+{
+    return meshopt_encodeVertexBufferLevel(out, room, data, size / stride, stride, 2, 0);
+}
+
+API size_t g3dn_encode_indices(uint8_t *out, size_t room, const uint32_t *indices, size_t count)
+{
+    return meshopt_encodeIndexBuffer(out, room, indices, count);
+}
+
+// Directions of 4 numbers to 4 bytes, and pairs of numbers to 8 bytes.
+API void g3dn_filter_directions(uint8_t *out, size_t, const float *data, size_t count)
+{
+    meshopt_encodeFilterOct(out, count / 4, 4, 8, data);
+}
+API void g3dn_filter_pairs(uint8_t *out, size_t, const float *data, size_t count)
+{
+    meshopt_encodeFilterExp(out, count / 2, 8, 17, data, meshopt_EncodeExpSeparate);
+}
+
+// `mode`: 0 vertices, 1 triangles, 2 other indices. `filter`: 0 none,
+// 1 directions, 2 turns, 3 numbers. Sizes must have been checked. Returns 0 if
+// the data is damaged.
+API uint32_t g3dn_unpack(uint8_t *out, size_t room, const uint8_t *data, size_t size, size_t stride, uint32_t mode, uint32_t filter)
+{
+    size_t count = room / stride;
+    int failed = mode == 0   ? meshopt_decodeVertexBuffer(out, count, stride, data, size)
+                 : mode == 1 ? meshopt_decodeIndexBuffer(out, count, stride, data, size)
+                             : meshopt_decodeIndexSequence(out, count, stride, data, size);
+    if (failed)
+        return 0;
+    if (filter == 1)
+        meshopt_decodeFilterOct(out, count, stride);
+    else if (filter == 2)
+        meshopt_decodeFilterQuat(out, count, stride);
+    else if (filter == 3)
+        meshopt_decodeFilterExp(out, count, stride);
+    return 1;
+}
+
 // ---- Tangents ----
 
 // Every corner has its own 8 numbers: position, normal and UV.

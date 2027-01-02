@@ -1,0 +1,40 @@
+/// Reading and writing whole files, with messages for people.
+namespace g3d
+
+priv fn reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory"
+        .Denied | .NotPermitted => "Permission denied"
+        .IsDir => "Is a directory"
+        .NotDir | .Exists => "a file is where a folder should be"
+        _ => "the disk may be full"
+    }
+}
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => { fail Fail { msg: "cannot open '$path': ${reason(kind)}" } } }
+}
+
+/// The part of a path up to and with the last slash.
+pub fn folder_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == 47 || path.byte(i) == 92 { end = i + 1 }
+    }
+    path[0..end].clone()
+}
+pub fn file_of(path: str) -> str {
+    let at = folder_of(path).len()
+    path[at..path.len()].clone()
+}
+
+/// Makes the folders on the way to it.
+pub fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { Fail } {
+    try {
+        let folder = folder_of(path)
+        if folder.len() > 1 { std.sys.Fs.make_dir_all(folder[0..folder.len() - 1])? }
+        let file = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, data)?
+    } catch { std.sys.IoError { kind, .. } => { fail Fail { msg: "cannot write '$path': ${reason(kind)}" } } }
+}

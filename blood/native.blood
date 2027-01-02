@@ -8,6 +8,13 @@ pub extern service Native {
         mut out: [u32], indices: [u32], positions: [f32], extra: [f32], weights: [f32], per_vertex: std.ffi.CSize, lock: [u8],
         target: std.ffi.CSize, max_error: f32, options: u32, mut reached: f32
     ) -> std.ffi.CSize = "g3dn_simplify"
+    fn vertex_bound(count: std.ffi.CSize, stride: std.ffi.CSize) -> std.ffi.CSize = "g3dn_vertex_bound"
+    fn index_bound(count: std.ffi.CSize, vertices: std.ffi.CSize) -> std.ffi.CSize = "g3dn_index_bound"
+    fn encode_vertices(mut out: [u8], data: [u8], stride: std.ffi.CSize) -> std.ffi.CSize = "g3dn_encode_vertices"
+    fn encode_indices(mut out: [u8], indices: [u32]) -> std.ffi.CSize = "g3dn_encode_indices"
+    fn filter_directions(mut out: [u8], data: [f32]) -> () = "g3dn_filter_directions"
+    fn filter_pairs(mut out: [u8], data: [f32]) -> () = "g3dn_filter_pairs"
+    fn unpack(mut out: [u8], data: [u8], stride: std.ffi.CSize, mode: u32, filter: u32) -> u32 = "g3dn_unpack"
     fn tangents(corners: [f32], mut out: [f32]) -> () = "g3dn_tangents"
     fn ktx2_encode(pixels: [u8], sizes: [u32], srgb: u32, fine: u32, alpha: u32) -> std.ffi.CSize = "g3dn_ktx2_encode"
     fn ktx2_decode(data: [u8], limit: u32, mut width: u32, mut height: u32) -> u32 = "g3dn_ktx2_decode"

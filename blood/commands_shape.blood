@@ -1,0 +1,393 @@
+/// Commands that make and change shapes.
+namespace g3d
+
+const SHAPES: str = "box|plane|cylinder|cone|sphere|icosphere|torus|lathe|tube|prism|mesh"
+
+priv fn read_points(c: Json, key: str, minimum: u64, width: u64) -> Vec<Vec<f32>> fails { Fail } {
+    let i = c.find(key)
+    if i == NONE || c.items[i].kind != .List || c.items[i].items.len() < minimum || c.items[i].items.len() > 100000 {
+        fail failure("'$key' must be a list of at least $minimum points")
+    }
+    let out: Vec<Vec<f32>> = []
+    for item in c.items[i].items {
+        match item.numbers(width) {
+            .Some(point) => out.push(point)
+            .None => { fail failure("point ${out.len()} of '$key' must be a list of $width numbers") }
+        }
+    }
+    out
+}
+priv fn read_points2(c: Json, minimum: u64) -> Vec<Vec2> fails { Fail } {
+    let out: Vec<Vec2> = []
+    for p in read_points(c, "points", minimum, 2)? { out.push(v2(p[0], p[1])) }
+    out
+}
+priv fn read_points3(c: Json, minimum: u64) -> Vec<Vec3> fails { Fail } {
+    let out: Vec<Vec3> = []
+    for p in read_points(c, "points", minimum, 3)? { out.push(v3(p[0], p[1], p[2])) }
+    out
+}
+
+priv fn make_tube(c: Json) -> Mesh fails { Fail } {
+    let path = read_points3(c, 2)?
+    let count = path.len()
+    let radii: Vec<f32> = Vec.filled(count, c.num("radius", 0.1))
+    if c.get("radii") is .Some(list) {
+        match list.numbers(count) {
+            .Some(found) => { radii = found }
+            .None => { fail failure("'radii' needs one number per point ($count)") }
+        }
+    }
+    for i in 0..count {
+        if radii[i] < 0.0 { fail failure("radius $i is negative") }
+    }
+    shape_tube(path, radii, c.int("segments", 8))?
+}
+
+priv fn make_custom(c: Json) -> Mesh fails { Fail } {
+    let mesh = Mesh.new()
+    let points = read_points3(c, 3)?
+    for p in points { let _ = mesh.vertex(p) }
+    let faces = match c.get("faces") {
+        .Some(list) => list.items.clone()
+        .None => []
+    }
+    for index in 0..faces.len() {
+        let corners: Vec<u64> = []
+        for id in faces[index].items {
+            if corners.len() == 64 || id.kind != .Number || id.number < 0.0 || id.number >= points.len().to_f64() {
+                fail failure("face $index must list up to 64 point numbers from 0 to ${points.len() - 1}")
+            }
+            corners.push(id.number.to_u64())
+        }
+        if mesh.face(corners, Face {}) == NONE { fail failure("face $index needs at least 3 different points") }
+    }
+    if faces.is_empty() { fail failure("shape 'mesh' needs 'faces': lists of point numbers, counter-clockwise from outside") }
+    mesh
+}
+
+priv fn make_sphere(radius: f32, segments: u64) -> Mesh fails { Fail } {
+    let rings = if segments / 2 < 3 { 3 } else { segments / 2 }
+    let profile: Vec<Vec2> = []
+    for i in 0..=rings {
+        let a = PI * i.to_f32() / rings.to_f32()
+        profile.push(v2(if i > 0 && i < rings { radius * sin(a) } else { 0.0 }, -radius * cos(a)))
+    }
+    shape_lathe(profile, segments, false)?
+}
+
+priv fn make_shape(c: Json) -> Mesh fails { Fail } {
+    let shape = c.text_or("shape", "box")
+    let segments = c.int("segments", 16)
+    let radius = c.num("radius", 0.5)
+    let height = c.num("height", 1.0)
+    let size = c.vec("size", v3(1.0, 1.0, 1.0))
+    if size.x <= 0.0 || size.y <= 0.0 || size.z <= 0.0 { fail failure("'size' must be above 0 on every axis") }
+    match shape {
+        "box" => shape_box(size)
+        "plane" => shape_plane(size.x, size.z)
+        "cylinder" => shape_lathe([v2(radius, -height / 2.0), v2(c.num("top", radius), height / 2.0)], segments, false)?
+        "cone" => shape_lathe([v2(radius, -height / 2.0), v2(c.num("top", 0.0), height / 2.0)], segments, false)?
+        "sphere" => make_sphere(radius, segments)?
+        "icosphere" => shape_icosphere(radius, c.int("detail", 2))
+        "torus" => {
+            let thickness = c.num("thickness", radius / 4.0)
+            if thickness >= radius { fail failure("'thickness' (${plain(thickness)}) must be smaller than 'radius' (${plain(radius)})") }
+            shape_torus(radius, thickness, segments, c.int("sides", 8))
+        }
+        "lathe" => shape_lathe(read_points2(c, 2)?, segments, c.yes("loop", false))?
+        "tube" => make_tube(c)?
+        "prism" => shape_prism(read_points2(c, 3)?, c.num("depth", 0.1))?
+        _ => make_custom(c)?
+    }
+}
+
+fn run_add(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let name = c.text_or("name", "")
+    check_new_name(name, s.scene.find_object(name) != NONE)?
+    let mesh = make_shape(c)?
+    let at = c.vec("at", zero3())
+    let turn = c.vec("rotate", zero3())
+    for p in mut mesh.verts { p = add(rotate(p, turn), at) }
+    for f in mut mesh.faces { f.selected = true }
+    let object = s.scene.add_object(name, move mesh)
+    result.put_object(s.scene.objects[object])
+}
+
+// ---- Edits ----
+
+/// After vertices moved. Images that came with a model stay where they are.
+priv fn Mesh.moved(mut mesh: Mesh) {
+    if mesh.uv_method != .Imported { mesh.uv_valid = false }
+}
+
+fn run_transform(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    let _ = s.scene.select(object, c)?
+    let mesh = std.mem.replace(mut s.scene.objects[object].mesh, Mesh.new())
+    let used: Vec<bool> = Vec.filled(mesh.verts.len(), false)
+    let bounds = no_bounds()
+    for f in mesh.faces {
+        if !f.selected { continue }
+        for k in f.first..f.first + f.count {
+            used[mesh.corners[k].vertex] = true
+            bounds.add(mesh.at(k))
+        }
+    }
+    let pivot = c.vec("pivot", bounds.center())
+    let by = c.vec("move", zero3())
+    let turn = c.vec("rotate", zero3())
+    let scale = v3(1.0, 1.0, 1.0)
+    if c.get("scale") is .Some(item) {
+        if item.kind == .Number { scale = mul(scale, item.number.to_f32()) } else {
+            match item.as_vec3() {
+                .Some(found) => { scale = found }
+                .None => { fail failure("'scale' must be a number or [x, y, z]") }
+            }
+        }
+    }
+    if scale.x * scale.y * scale.z == 0.0 { fail failure("'scale' cannot be 0") }
+    for v in 0..mesh.verts.len() {
+        if used[v] { mesh.verts[v] = add(add(rotate(times3(sub(mesh.verts[v], pivot), scale), turn), pivot), by) }
+    }
+    if scale.x * scale.y * scale.z < 0.0 && !c.has("select") { mesh.flip() }
+    mesh.moved()
+    s.scene.objects[object].mesh = move mesh
+    result.put_object(s.scene.objects[object])
+}
+
+fn run_extrude(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    let _ = s.scene.select(object, c)?
+    let direction: Option<Vec3> = if c.has("direction") { .Some(c.vec("direction", zero3())) } else { .None }
+    if direction is .Some(d) && length(d) < 1e-6 { fail failure("'direction' cannot be zero") }
+    let _ = s.scene.objects[object].mesh.extrude(c.num("distance", 0.0), direction, c.num("scale", 1.0))
+    result.put_object(s.scene.objects[object])
+}
+
+fn run_inset(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    let _ = s.scene.select(object, c)?
+    s.scene.objects[object].mesh.inset(c.num("amount", 0.0), c.num("depth", 0.0))?
+    result.put_object(s.scene.objects[object])
+}
+
+fn run_bevel(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    let _ = s.scene.select(object, c)?
+    let amount = c.num("amount", 0.0)
+    let used = s.scene.objects[object].mesh.bevel(amount, c.num("angle", 30.0))?
+    result.put_object(s.scene.objects[object])
+    if used != amount { result.warn("a bevel of ${plain(amount)} does not fit, so ${digits(used.to_f64(), 4)} was used") }
+}
+
+fn run_subdivide(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    for _ in 0..c.int("levels", 1) { s.scene.objects[object].mesh.subdivide(c.yes("smooth", true))? }
+    result.put_object(s.scene.objects[object])
+}
+
+fn run_delete_faces(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    let count = s.scene.select(object, c)?
+    if count == s.scene.objects[object].mesh.faces.len() { fail failure("this would delete every face; use 'delete' to remove the object") }
+    s.scene.objects[object].mesh.delete_selected()
+    result.put_object(s.scene.objects[object])
+}
+
+fn run_mirror(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    s.scene.objects[object].mesh.mirror(c.axis("x"), c.num("offset", 0.0))
+    result.put_object(s.scene.objects[object])
+}
+
+fn run_array(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    let count = c.int("count", 2)
+    if s.scene.objects[object].mesh.faces.len() > MAX_FACES / count { fail failure("the result would have more than $MAX_FACES faces") }
+    let by = c.vec("move", zero3())
+    let turn = c.vec("rotate", zero3())
+    let pivot = c.vec("pivot", zero3())
+    if length(by) + length(turn) == 0.0 { fail failure("give 'move' or 'rotate', or the copies would all be in the same place") }
+    let copy = s.scene.objects[object].mesh.clone()
+    for _ in 1..count {
+        for p in mut copy.verts { p = add(add(rotate(sub(p, pivot), turn), pivot), by) }
+        s.scene.objects[object].mesh.append(copy)
+    }
+    s.scene.objects[object].mesh.moved()
+    result.put_object(s.scene.objects[object])
+}
+
+fn run_deform(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    let kind = c.text_or("type", "")
+    let needed = match kind { "taper" => "factor", "twist" => "angle", _ => "amount" }
+    if !c.has(needed) { fail failure("deform type '$kind' needs '$needed'") }
+    match kind {
+        "taper" => s.scene.objects[object].mesh.taper(c.axis("y"), c.num("factor", 1.0))
+        "twist" => s.scene.objects[object].mesh.twist(c.axis("y"), c.num("angle", 0.0))
+        _ => s.scene.objects[object].mesh.roughen(c.num("amount", 0.0), c.num("size", 0.25), c.int("seed", 1).to_i64())
+    }
+    result.put_object(s.scene.objects[object])
+}
+
+fn run_shade(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let used = s.scene.need_objects(c, "object")?
+    let angle = c.num("angle", 30.0)
+    for i in 0..used.len() {
+        if used[i] { s.scene.objects[i].mesh.smooth_angle = angle }
+    }
+    result.put_number("angle", angle.to_f64())
+}
+
+fn run_flip(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    s.scene.objects[object].mesh.flip()
+    s.scene.objects[object].mesh.moved()
+    result.put_object(s.scene.objects[object])
+}
+
+fn run_duplicate(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    let name = c.text_or("name", "")
+    check_new_name(name, s.scene.find_object(name) != NONE)?
+    let mesh = s.scene.objects[object].mesh.clone()
+    let by = c.vec("move", zero3())
+    for p in mut mesh.verts { p = add(p, by) }
+    mesh.moved()
+    let copy = s.scene.add_object(name, move mesh)
+    s.scene.objects[copy].root = s.scene.objects[object].root
+    s.scene.objects[copy].softness = s.scene.objects[object].softness
+    result.put_object(s.scene.objects[copy])
+}
+
+/// Removes the flagged objects. Returns where `keep` is afterwards.
+priv fn Scene.remove_objects(mut scene: Scene, used: Vec<bool>, keep: u64) -> u64 {
+    let at = keep
+    for n in 0..used.len() {
+        let i = used.len() - 1 - n
+        if !used[i] { continue }
+        let _ = scene.objects.try_remove(i)
+        if keep != NONE && i < keep { at -= 1 }
+    }
+    at
+}
+
+fn run_join(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let used = s.scene.need_objects(c, "object")?
+    let into = NONE
+    let count: u64 = 0
+    let root = NONE
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        count += 1
+        if into == NONE { into = i }
+        let own = s.scene.objects[i].root
+        if own == NONE { continue }
+        if root != NONE && root != own { fail failure("these objects are attached to different skeletons") }
+        root = own
+    }
+    if count < 2 { fail failure("join needs at least two different objects") }
+    let angle = s.scene.objects[into].mesh.smooth_angle
+    let mixed = false
+    for i in into..used.len() { mixed = mixed || (used[i] && s.scene.objects[i].mesh.smooth_angle > angle + 10.0) }
+    if mixed { result.warn("the first object's 'shade' angle of ${plain(angle)} now holds for all, so rounded parts can look faceted; change it with 'shade'") }
+    for n in 0..used.len() - into - 1 {
+        let i = used.len() - 1 - n
+        if !used[i] { continue }
+        let other = s.scene.objects[i].mesh.clone()
+        s.scene.objects[into].mesh.append(other)
+        let _ = s.scene.objects.try_remove(i)
+    }
+    s.scene.objects[into].root = root
+    s.scene.objects[into].mesh.moved()
+    let name = c.text_or("name", s.scene.objects[into].name)
+    let taken = s.scene.find_object(name)
+    if c.has("name") { check_new_name(name, taken != NONE && taken != into)? }
+    s.scene.objects[into].name = name
+    result.put_object(s.scene.objects[into])
+}
+
+fn run_boolean(mut s: Session, c: Json, mut result: Json) needs { std.tasks.Tasks } fails { Fail } {
+    let object = s.scene.target(c)?
+    let kind = match c.text_or("type", "subtract") { "union" => BooleanType.Union, "intersect" => BooleanType.Intersect, _ => BooleanType.Subtract }
+    let other: Option<Mesh> = .None
+    let used: Vec<bool> = []
+    if c.has("with") {
+        used = s.scene.need_objects(c, "with")?
+        if used[object] { fail failure("'with' cannot include the object itself") }
+        // Bare cutters are common; their walls look like most of the object
+        // does.
+        let like = Face {}
+        let largest: f32 = -1.0
+        for f in 0..s.scene.objects[object].mesh.faces.len() {
+            let area = length(s.scene.objects[object].mesh.area_normal(f))
+            if area > largest {
+                largest = area
+                like = s.scene.objects[object].mesh.faces[f]
+            }
+        }
+        let all = Mesh.new()
+        for i in 0..used.len() {
+            if used[i] { all.append(s.scene.objects[i].mesh) }
+        }
+        for f in mut all.faces {
+            if f.material != NONE { continue }
+            f.material = like.material
+            f.strip = like.strip
+        }
+        other = .Some(all)
+    } else if kind != .Union { fail failure("name the other objects in 'with'") }
+    s.scene.objects[object].mesh.combine(other, kind)?
+    if !used.is_empty() && !c.yes("keep", false) { object = s.scene.remove_objects(used, object) }
+    result.put_object(s.scene.objects[object])
+    result.put_number("volume", s.scene.objects[object].mesh.volume())
+}
+
+fn run_delete(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let used = s.scene.need_objects(c, "object")?
+    let before = s.scene.objects.len()
+    let _ = s.scene.remove_objects(used, NONE)
+    result.put("deleted", jcount(before - s.scene.objects.len()))
+}
+
+/// Average texture pixels per metre, over the faces that have a colour or normal
+/// image. 0 when there are none.
+fn Scene.density(scene: Scene, pictures: Pictures, mesh: Mesh) -> f64 {
+    let surface: f64 = 0.0
+    let texture: f64 = 0.0
+    for f in 0..mesh.faces.len() {
+        let size = scene.material_size(pictures, mesh.faces[f].material).to_f64()
+        if size == 0.0 { continue }
+        let first = mesh.faces[f].first
+        let area: f64 = 0.0
+        let o = mesh.corners[first].uv
+        for i in 1..mesh.faces[f].count - 1 {
+            let a = mesh.corners[first + i].uv
+            let b = mesh.corners[first + i + 1].uv
+            area += ((a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)).to_f64()
+        }
+        texture += area.abs() / 2.0 * size * size
+        surface += length(mesh.area_normal(f)).to_f64() / 2.0
+    }
+    if surface > 0.0 { ((texture / surface).sqrt() + 0.5).floor() } else { 0.0 }
+}
+
+fn run_uv(mut s: Session, c: Json, mut result: Json) fails { Fail } {
+    let object = s.scene.target(c)?
+    let strips = s.scene.strips.clone()
+    let scale = c.num("scale", 1.0)
+    let mesh = std.mem.replace(mut s.scene.objects[object].mesh, Mesh.new())
+    mesh.uv_method = match c.text_or("method", "smart") { "box" => UvMethod.Box, "planar" => UvMethod.Planar, "cylinder" => UvMethod.Cylinder, _ => UvMethod.Smart }
+    mesh.uv_scale = scale
+    mesh.uv_axis = c.axis("y")
+    mesh.uv_valid = false
+    mesh.update_uv(strips)
+    let bounds = no_bounds()
+    for corner in mesh.corners { bounds.add(v3(corner.uv.x, corner.uv.y, 0.0)) }
+    s.scene.objects[object].mesh = move mesh
+    result.put("object", jtext(s.scene.objects[object].name))
+    let range = jlist()
+    for v in [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y] { range.push(rounded(v.to_f64())) }
+    result.put("uv_range", move range)
+}

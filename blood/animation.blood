@@ -7,7 +7,7 @@ pub const CLIP_SECONDS: f32 = 120.0
 
 // ---- Tracks ----
 
-priv fn Clip.find_track(clip: Clip, joint: u64, channel: Channel) -> u64 {
+fn Clip.find_track(clip: Clip, joint: u64, channel: Channel) -> u64 {
     for t in 0..clip.tracks.len() {
         if clip.tracks[t].joint == joint && clip.tracks[t].channel == channel { return t }
     }
