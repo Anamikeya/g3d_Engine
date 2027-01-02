@@ -1,0 +1,152 @@
+/// JSON values that are easy to build and change, and short numbers.
+namespace g3d
+
+@derive(Copy, Eq)
+pub enum JsonKind { Null, Bool, Number, Text, List, Object }
+
+/// `keys` belongs to objects only, and has one name per item.
+pub struct Json {
+    pub kind: JsonKind = .Null
+    pub flag: bool = false
+    pub number: f64 = 0.0
+    pub text: str = ""
+    pub keys: Vec<str> = []
+    pub items: Vec<Json> = []
+}
+
+pub fn jobject() -> Json { Json { kind: .Object } }
+pub fn jlist() -> Json { Json { kind: .List } }
+pub fn jtext(s: str) -> Json { Json { kind: .Text, text: s.clone() } }
+pub fn jnumber(n: f64) -> Json { Json { kind: .Number, number: n } }
+pub fn jcount(n: u64) -> Json { jnumber(n.to_f64()) }
+pub fn jbool(b: bool) -> Json { Json { kind: .Bool, flag: b } }
+pub fn jfloats(values: [f32]) -> Json {
+    let out = jlist()
+    for v in values { out.push(jnumber(v.to_f64())) }
+    out
+}
+pub fn jvec(v: Vec3) -> Json { jfloats([v.x, v.y, v.z]) }
+
+/// Adds a member at the end.
+pub fn Json.put(mut j: Json, key: str, move value: Json) {
+    j.keys.push(key.clone())
+    j.items.push(move value)
+}
+pub fn Json.push(mut j: Json, move value: Json) { j.items.push(move value) }
+
+/// The place of a member, or NONE.
+pub fn Json.find(j: Json, key: str) -> u64 {
+    for i in 0..j.keys.len() {
+        if j.keys[i] == key { return i }
+    }
+    NONE
+}
+pub fn Json.has(j: Json, key: str) -> bool { j.find(key) != NONE }
+pub fn Json.get(j: Json, key: str) -> Option<view Json> from { j } {
+    let i = j.find(key)
+    if i == NONE { .None } else { .Some(j.items[i]) }
+}
+pub fn Json.number_or(j: Json, key: str, other: f64) -> f64 {
+    let i = j.find(key)
+    if i == NONE || j.items[i].kind != .Number { other } else { j.items[i].number }
+}
+pub fn Json.text_or(j: Json, key: str, other: str) -> str {
+    let i = j.find(key)
+    if i == NONE || j.items[i].kind != .Text { other.clone() } else { j.items[i].text.clone() }
+}
+
+priv fn write_number(mut out: str, n: f64) {
+    if !(n.abs() <= 1.7976931348623157e308) { out.push("null") } else if n == n.floor() && n.abs() < 1e15 { out.push("${n.to_i64()}") } else { out.push("$n") }
+}
+
+priv fn Json.write(j: Json, mut out: str) {
+    match j.kind {
+        .Null => out.push("null")
+        .Bool => out.push(if j.flag { "true" } else { "false" })
+        .Number => write_number(mut out, j.number)
+        .Text => out.push(std.json.encode(j.text))
+        .List => {
+            out.push("[")
+            for i in 0..j.items.len() {
+                if i > 0 { out.push(",") }
+                j.items[i].write(mut out)
+            }
+            out.push("]")
+        }
+        .Object => {
+            out.push("{")
+            for i in 0..j.items.len() {
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(j.keys[i]))
+                out.push(":")
+                j.items[i].write(mut out)
+            }
+            out.push("}")
+        }
+    }
+}
+pub fn Json.encode(j: Json) -> str {
+    let out = ""
+    j.write(mut out)
+    out
+}
+
+priv fn from_value(v: std.json.Value) -> Json {
+    match v {
+        std.json.Value.Null => Json {}
+        std.json.Value.Bool { value } => jbool(value)
+        std.json.Value.Number { .. } => jnumber(v.as_f64() ?? 0.0)
+        std.json.Value.Str { value } => jtext(value)
+        std.json.Value.List { items } => {
+            let out = jlist()
+            for i in 0..items.len() { out.push(from_value(items[i])) }
+            out
+        }
+        std.json.Value.Object { keys, values } => {
+            let out = jobject()
+            for i in 0..keys.len() { out.put(keys[i], from_value(values[i])) }
+            out
+        }
+    }
+}
+pub fn json_parse(text: [u8]) -> Option<Json> {
+    try { .Some(from_value(std.json.Value.parse_bytes(text)?)) } catch { _ => .None }
+}
+
+/// A number with so many significant digits, like 1.35, 0.0125 or 240.
+pub fn digits(value: f64, count: u64) -> str {
+    if value == 0.0 { return "0" }
+    if !(value.abs() < 1e15) { return "$value" }
+    let size = value.abs()
+    let decimals: i64 = count.to_i64() - 1 - size.log10().floor().to_i64()
+    if decimals <= 0 { return "${value.round().to_i64()}" }
+    let scale: u64 = 1
+    for _ in 0..(if decimals > 17 { 17 } else { decimals }) { scale *= 10 }
+    let all = (size * scale.to_f64()).round().to_u64()
+    let whole = all / scale
+    let rest = all % scale
+    let sign = if value < 0.0 { "-" } else { "" }
+    if rest == 0 { return "$sign$whole" }
+    // Leading zeros of the fraction, and no zeros at its end.
+    let fraction = "${scale + rest}"
+    let end = fraction.len()
+    while end > 1 && fraction.byte(end - 1) == 48 { end -= 1 }
+    "$sign$whole.${fraction[1..end]}"
+}
+
+/// The same for messages that repeat what someone asked for.
+pub fn plain(value: f32) -> str { digits(value.to_f64(), 6) }
+
+/// Three significant digits.
+pub fn short(value: f32) -> str { digits(value.to_f64(), 3) }
+
+test "building JSON and short numbers" {
+    let o = jobject()
+    o.put("a", jfloats([0.5, 2.0]))
+    o.put("b", jtext("x\"y"))
+    assert o.encode() == "{\"a\":[0.5,2],\"b\":\"x\\\"y\"}"
+    let back = json_parse(std.bytes.of_str(o.encode())) ?? jlist()
+    assert back.encode() == o.encode() && back.text_or("b", "") == "x\"y" && !back.has("c")
+    assert json_parse(std.bytes.of_str("{\"a\":")).is_none()
+    assert digits(0.0125, 3) == "0.0125" && digits(123456.0, 3) == "123456" && digits(-1.50001, 3) == "-1.5" && digits(0.05, 4) == "0.05"
+}

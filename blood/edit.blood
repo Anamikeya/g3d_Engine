@@ -108,7 +108,7 @@ pub fn Mesh.inset(mut mesh: Mesh, amount: f32, depth: f32) fails { Fail } {
             let j = (i + 1) % count
             let before = sub(mesh.at(first + j), mesh.at(first + i))
             if dot(before, sub(mesh.verts[base + j], mesh.verts[base + i])) <= 0.0 {
-                fail Fail { msg: "an inset of $amount is too large for face $f (its edge is ${length(before)} long); use a smaller amount, or leave out narrow faces made by 'bevel' with 'select' {\"direction\": \"top\", \"angle\": 10}" }
+                fail Fail { msg: "an inset of ${plain(amount)} is too large for face $f (its edge is ${plain(length(before))} long); use a smaller amount, or leave out narrow faces made by 'bevel' with 'select' {\"direction\": \"top\", \"angle\": 10}" }
             }
         }
         for i in 0..count {
@@ -243,7 +243,7 @@ pub fn Mesh.bevel(mut mesh: Mesh, wanted: f32, angle: f32) -> f32 fails { Fail }
         }
     }
     if !closed { fail Fail { msg: "bevel needs a closed mesh, and this one has open or badly joined edges" } }
-    if !cut { fail Fail { msg: "no selected edge is sharper than $angle degrees; use a smaller angle" } }
+    if !cut { fail Fail { msg: "no selected edge is sharper than ${plain(angle)} degrees; use a smaller angle" } }
 
     for _ in 0..40u64 {
         let plan = plan_bevel(mesh, edges, sharp, amount)

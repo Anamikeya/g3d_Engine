@@ -1,0 +1,1342 @@
+/// Cutting and joining closed meshes.
+///
+/// Both meshes are split where they meet, every piece is judged by whether it
+/// lies inside the other mesh, and the pieces that stay are put together again
+/// as large flat faces.
+///
+/// Rounding is what makes this hard. Two rules keep the meshes in agreement:
+/// meeting points are found from the simplest case to the hardest (corner on
+/// corner, corner on edge, edge on edge, then faces), and a harder case is only
+/// looked at when no simpler one has already joined the two parts. Each point is
+/// stored once, and all faces around it refer to it by number.
+namespace g3d
+
+@derive(Copy)
+struct Vec3d { x: f64, y: f64, z: f64 }
+
+fn wide(a: Vec3) -> Vec3d { Vec3d { x: a.x.to_f64(), y: a.y.to_f64(), z: a.z.to_f64() } }
+fn Vec3d.add(a: Vec3d, b: Vec3d) -> Vec3d { Vec3d { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+fn Vec3d.sub(a: Vec3d, b: Vec3d) -> Vec3d { Vec3d { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+fn Vec3d.mul(a: Vec3d, s: f64) -> Vec3d { Vec3d { x: a.x * s, y: a.y * s, z: a.z * s } }
+fn Vec3d.dot(a: Vec3d, b: Vec3d) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn Vec3d.cross(a: Vec3d, b: Vec3d) -> Vec3d {
+    Vec3d { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+fn Vec3d.length(a: Vec3d) -> f64 { a.dot(a).sqrt() }
+fn Vec3d.unit(a: Vec3d) -> Vec3d {
+    let long = a.length()
+    if long > 0.0 { a.mul(1.0 / long) } else { a }
+}
+fn Vec3d.axis(a: Vec3d, axis: u64) -> f64 { if axis == 0 { a.x } else if axis == 1 { a.y } else { a.z } }
+
+// ---- Small collections ----
+
+priv fn has(list: Vec<u64>, item: u64) -> bool {
+    for i in list {
+        if i == item { return true }
+    }
+    false
+}
+priv fn add_new(mut list: Vec<u64>, item: u64) {
+    if !has(list, item) { list.push(item) }
+}
+
+/// Remembers a number for a pair of numbers.
+struct PairMap { map: std.Map<u64, u64> }
+
+priv fn PairMap.new() -> PairMap { PairMap { map: std.Map.new() } }
+priv fn PairMap.get(m: PairMap, a: u64, b: u64) -> u64 { m.map.get_cloned((a << 32) | b) ?? NONE }
+priv fn PairMap.set(mut m: PairMap, a: u64, b: u64, value: u64) { m.map.insert((a << 32) | b, value) }
+priv fn PairMap.mark(mut m: PairMap, a: u64, b: u64) { if a < b { m.set(a, b, 1) } else { m.set(b, a, 1) } }
+priv fn PairMap.marked(m: PairMap, a: u64, b: u64) -> bool { (if a < b { m.get(a, b) } else { m.get(b, a) }) != NONE }
+
+// ---- The two meshes as triangles ----
+
+/// The points lie between the ends.
+struct CutEdge { a: u64, b: u64, points: Vec<u64> }
+
+struct CutTriangle {
+    v: [u64; 3]
+    /// e[i] joins v[i] and v[i + 1].
+    e: [u64; 3]
+    /// Counted over both meshes.
+    face: u64
+    normal: Vec3d
+    /// Inside the triangle, not on its edges.
+    points: Vec<u64>
+    /// Cuts across the triangle.
+    lines: PairMap
+    min: Vec3d
+    max: Vec3d
+}
+
+@derive(Copy)
+struct CutSide { first_vertex: u64, first_triangle: u64, end_triangle: u64, first_face: u64 }
+
+struct Cutting {
+    sides: [CutSide; 2]
+    points: Vec<Vec3d>
+    /// Corner of either mesh to point.
+    alias: Vec<u64>
+    edges: Vec<CutEdge>
+    triangles: Vec<CutTriangle>
+    /// Triangles of both meshes whose boxes meet.
+    pairs: Vec<(u64, u64)>
+    /// Edges where the surfaces meet, so sides may change across them.
+    walls: PairMap
+    tolerance: f64
+}
+
+priv fn Cutting.point(mut w: Cutting, p: Vec3d) -> u64 {
+    w.points.push(p)
+    w.points.len() - 1
+}
+
+priv fn Cutting.load(mut w: Cutting, index: u64, mesh: Mesh, first_face: u64) {
+    let first_vertex = w.alias.len()
+    let known = PairMap.new()
+    let side = CutSide { first_vertex, first_triangle: w.triangles.len(), end_triangle: 0, first_face }
+    for p in mesh.verts { w.alias.push(w.point(wide(p))) }
+    for f in 0..mesh.faces.len() {
+        let corners = mesh.triangulate(f)
+        for t in 0..corners.len() / 3 {
+            let v: [u64; 3] = [0, 0, 0]
+            let e: [u64; 3] = [0, 0, 0]
+            for i in 0..3u64 { v[i] = first_vertex + mesh.corners[mesh.faces[f].first + corners[3 * t + i]].vertex }
+            for i in 0..3u64 {
+                let a = v[i]
+                let b = v[(i + 1) % 3]
+                let low = if a < b { a } else { b }
+                let high = if a < b { b } else { a }
+                e[i] = known.get(low, high)
+                if e[i] == NONE {
+                    e[i] = w.edges.len()
+                    known.set(low, high, e[i])
+                    w.edges.push(CutEdge { a: low, b: high, points: [] })
+                }
+            }
+            let nowhere = Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+            let item = CutTriangle { v, e, face: first_face + f, normal: nowhere, points: [], lines: PairMap.new(), min: nowhere, max: nowhere }
+            w.measure(mut item)
+            w.triangles.push(move item)
+        }
+    }
+    side.end_triangle = w.triangles.len()
+    w.sides[index] = side
+}
+
+priv fn Cutting.measure(w: Cutting, mut t: CutTriangle) {
+    let a = w.points[t.v[0]]
+    let b = w.points[t.v[1]]
+    let c = w.points[t.v[2]]
+    let room = 2.0 * w.tolerance
+    t.normal = b.sub(a).cross(c.sub(a)).unit()
+    t.min = Vec3d {
+        x: std.f64.min(a.x, std.f64.min(b.x, c.x)) - room, y: std.f64.min(a.y, std.f64.min(b.y, c.y)) - room
+        z: std.f64.min(a.z, std.f64.min(b.z, c.z)) - room
+    }
+    t.max = Vec3d {
+        x: std.f64.max(a.x, std.f64.max(b.x, c.x)) + room, y: std.f64.max(a.y, std.f64.max(b.y, c.y)) + room
+        z: std.f64.max(a.z, std.f64.max(b.z, c.z)) + room
+    }
+}
+
+@derive(Copy)
+struct Along { at: f64, index: u64 }
+
+priv fn by_place(a: Along, b: Along) -> std.Ordering {
+    if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { a.index.cmp(b.index) }
+}
+
+priv fn Cutting.find_pairs(mut w: Cutting) {
+    let start = w.sides[1].first_triangle
+    let order: Vec<Along> = []
+    let widest: f64 = 0.0
+    for i in start..w.triangles.len() {
+        order.push(Along { at: w.triangles[i].min.x, index: i })
+        widest = std.f64.max(widest, w.triangles[i].max.x - w.triangles[i].min.x)
+    }
+    order.sort_by { a, b => by_place(a, b) }
+    for i in 0..start {
+        let low: u64 = 0
+        let high = order.len()
+        while low < high {
+            let middle = low + (high - low) / 2
+            if order[middle].at < w.triangles[i].min.x - widest { low = middle + 1 } else { high = middle }
+        }
+        while low < order.len() && order[low].at <= w.triangles[i].max.x {
+            let t: view CutTriangle = w.triangles[i]
+            let u: view CutTriangle = w.triangles[order[low].index]
+            let meet = t.min.x <= u.max.x && u.min.x <= t.max.x && t.min.y <= u.max.y && u.min.y <= t.max.y && t.min.z <= u.max.z && u.min.z <= t.max.z
+            if meet { w.pairs.push((i, order[low].index)) }
+            low += 1
+        }
+    }
+}
+
+// ---- Finding the points where the meshes meet ----
+
+priv fn CutEdge.holds(e: CutEdge, p: u64) -> bool { e.a == p || e.b == p || has(e.points, p) }
+
+priv fn Cutting.on_triangle(w: Cutting, t: u64, p: u64) -> bool {
+    for e in w.triangles[t].e {
+        if w.edges[e].holds(p) { return true }
+    }
+    has(w.triangles[t].points, p)
+}
+
+priv fn Cutting.edges_joined(w: Cutting, e: u64, f: u64) -> bool {
+    if w.edges[f].holds(w.edges[e].a) || w.edges[f].holds(w.edges[e].b) { return true }
+    for p in w.edges[e].points {
+        if w.edges[f].holds(p) { return true }
+    }
+    false
+}
+
+priv fn Cutting.edge_joined(w: Cutting, e: u64, t: u64) -> bool {
+    if w.on_triangle(t, w.edges[e].a) || w.on_triangle(t, w.edges[e].b) { return true }
+    for p in w.edges[e].points {
+        if w.on_triangle(t, p) { return true }
+    }
+    false
+}
+
+priv fn Cutting.corner_on_edge(mut w: Cutting, p: u64, e: u64) {
+    if w.edges[e].holds(p) { return }
+    let a = w.points[w.edges[e].a]
+    let d = w.points[w.edges[e].b].sub(a)
+    let to = w.points[p].sub(a)
+    let long = d.length()
+    let along = if long > 0.0 { to.dot(d) / long } else { 0.0 }
+    if along > 0.0 && along < long && to.sub(d.mul(along / long)).length() < w.tolerance { w.edges[e].points.push(p) }
+}
+
+priv fn Cutting.edge_on_edge(mut w: Cutting, e: u64, f: u64) {
+    if w.edges_joined(e, f) { return }
+    let p = w.points[w.edges[e].a]
+    let q = w.points[w.edges[f].a]
+    let d = w.points[w.edges[e].b].sub(p)
+    let g = w.points[w.edges[f].b].sub(q)
+    let n = d.cross(g)
+    let r = q.sub(p)
+    let nn = n.dot(n)
+    // Parallel: their ends have been looked at.
+    if nn < 1e-12 * d.dot(d) * g.dot(g) { return }
+    let s = r.cross(g).dot(n) / nn
+    let t = r.cross(d).dot(n) / nn
+    if s <= 0.0 || s >= 1.0 || t <= 0.0 || t >= 1.0 || r.dot(n).abs() >= w.tolerance * nn.sqrt() { return }
+    let point = w.point(p.add(d.mul(s)).add(q.add(g.mul(t))).mul(0.5))
+    w.edges[e].points.push(point)
+    w.edges[f].points.push(point)
+}
+
+/// On which side the line p-q passes an edge of a triangle. Always worked out in
+/// the same direction, so that both triangles beside the edge get the same
+/// answer.
+priv fn Cutting.passes(w: Cutting, p: Vec3d, q: Vec3d, t: u64, i: u64) -> f64 {
+    let e = w.triangles[t].e[i]
+    let a = w.points[w.edges[e].a].sub(p)
+    let b = w.points[w.edges[e].b].sub(p)
+    let volume = a.cross(b).dot(q.sub(p))
+    if w.edges[e].a == w.triangles[t].v[i] { volume } else { -volume }
+}
+
+priv fn Cutting.corner_on_face(mut w: Cutting, p: u64, t: u64) {
+    let at = w.points[p]
+    let normal = w.triangles[t].normal
+    if at.sub(w.points[w.triangles[t].v[0]]).dot(normal).abs() >= w.tolerance || w.on_triangle(t, p) { return }
+    for i in 0..3u64 {
+        if w.passes(at, at.add(normal), t, i) <= 0.0 { return }
+    }
+    w.triangles[t].points.push(p)
+}
+
+priv fn Cutting.edge_through_face(mut w: Cutting, e: u64, t: u64) {
+    let p = w.points[w.edges[e].a]
+    let q = w.points[w.edges[e].b]
+    let base = w.points[w.triangles[t].v[0]]
+    let from = p.sub(base).dot(w.triangles[t].normal)
+    let to = q.sub(base).dot(w.triangles[t].normal)
+    if (from > 0.0) == (to > 0.0) || from == to || w.edge_joined(e, t) { return }
+    let left = false
+    let right = false
+    for i in 0..3u64 {
+        let side = w.passes(p, q, t, i)
+        left = left || side > 0.0
+        right = right || side < 0.0
+    }
+    if left && right { return }
+    let point = w.point(p.add(q.sub(p).mul(from / (from - to))))
+    w.edges[e].points.push(point)
+    w.triangles[t].points.push(point)
+}
+
+/// Joins corners of the second mesh to corners of the first in the same place.
+priv fn Cutting.weld(mut w: Cutting) {
+    for pair in w.pairs {
+        for a in w.triangles[pair.0].v {
+            for b in w.triangles[pair.1].v {
+                if w.alias[b] == b && w.points[a].sub(w.points[b]).length() < w.tolerance { w.alias[b] = a }
+            }
+        }
+    }
+    for i in 0..w.edges.len() {
+        w.edges[i].a = w.alias[w.edges[i].a]
+        w.edges[i].b = w.alias[w.edges[i].b]
+    }
+    for i in 0..w.triangles.len() {
+        for k in 0..3u64 { w.triangles[i].v[k] = w.alias[w.triangles[i].v[k]] }
+    }
+}
+
+priv fn Cutting.find_points(mut w: Cutting) {
+    w.weld()
+    for step in 0..4u64 {
+        for i in 0..w.pairs.len() {
+            let pair = w.pairs[i]
+            for swap in 0..2u64 {
+                let t = if swap == 0 { pair.0 } else { pair.1 }
+                let u = if swap == 0 { pair.1 } else { pair.0 }
+                let corners = w.triangles[t].v
+                let own = w.triangles[t].e
+                let others = w.triangles[u].e
+                for j in 0..3u64 {
+                    match step {
+                        0 => {
+                            for e in others { w.corner_on_edge(corners[j], e) }
+                        }
+                        1 => {
+                            if swap == 0 {
+                                for e in others { w.edge_on_edge(own[j], e) }
+                            }
+                        }
+                        2 => w.corner_on_face(corners[j], u)
+                        _ => w.edge_through_face(own[j], u)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Drawing the cuts on each triangle ----
+
+/// The numbers of all points on an edge, from one given end to the other.
+priv fn Cutting.edge_chain(w: Cutting, e: u64, from: u64) -> Vec<u64> {
+    let edge: view CutEdge = w.edges[e]
+    let to = if edge.a == from { edge.b } else { edge.a }
+    let base = w.points[from]
+    let d = w.points[to].sub(base)
+    let order: Vec<Along> = []
+    for p in edge.points { order.push(Along { at: w.points[p].sub(base).dot(d), index: p }) }
+    order.sort_by { a, b => by_place(a, b) }
+    let chain: Vec<u64> = [from]
+    for o in order { chain.push(o.index) }
+    chain.push(to)
+    chain
+}
+
+/// Marks the line through a set of points as a cut on a triangle.
+priv fn Cutting.draw_line(mut w: Cutting, t: u64, points: Vec<u64>) {
+    if points.len() < 2 { return }
+    // If all are on one edge, there is nothing to cut, but the surfaces do meet
+    // there.
+    for e in w.triangles[t].e {
+        let all = true
+        for p in points { all = all && w.edges[e].holds(p) }
+        if !all { continue }
+        let chain = w.edge_chain(e, w.edges[e].a)
+        let first = NONE
+        let last: u64 = 0
+        for j in 0..chain.len() {
+            if has(points, chain[j]) {
+                if first == NONE { first = j }
+                last = j
+            }
+        }
+        if first == NONE { return }
+        for j in first..last { w.walls.mark(chain[j], chain[j + 1]) }
+        return
+    }
+    let base = w.points[points[0]]
+    let d = Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+    for i in 0..points.len() {
+        for j in 0..i {
+            let apart = w.points[points[i]].sub(w.points[points[j]])
+            if apart.dot(apart) > d.dot(d) { d = apart }
+        }
+    }
+    let order: Vec<Along> = []
+    for p in points { order.push(Along { at: w.points[p].sub(base).dot(d), index: p }) }
+    order.sort_by { a, b => by_place(a, b) }
+    for i in 0..order.len() - 1 {
+        w.triangles[t].lines.mark(order[i].index, order[i + 1].index)
+        w.walls.mark(order[i].index, order[i + 1].index)
+    }
+}
+
+priv fn Cutting.shared_points(w: Cutting, t: u64, u: u64) -> Vec<u64> {
+    let shared: Vec<u64> = []
+    for e in w.triangles[t].e {
+        if w.on_triangle(u, w.edges[e].a) { add_new(mut shared, w.edges[e].a) }
+        if w.on_triangle(u, w.edges[e].b) { add_new(mut shared, w.edges[e].b) }
+        for p in w.edges[e].points {
+            if w.on_triangle(u, p) { add_new(mut shared, p) }
+        }
+    }
+    for p in w.triangles[t].points {
+        if w.on_triangle(u, p) { add_new(mut shared, p) }
+    }
+    shared
+}
+
+priv fn Cutting.in_line(w: Cutting, points: Vec<u64>) -> bool {
+    let base = w.points[points[0]]
+    let d = Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+    for p in points {
+        let to = w.points[p].sub(base)
+        if to.dot(to) > d.dot(d) { d = to }
+    }
+    d = d.unit()
+    for p in points {
+        if w.points[p].sub(base).cross(d).length() > 8.0 * w.tolerance { return false }
+    }
+    true
+}
+
+priv fn Cutting.lies_flat(w: Cutting, t: u64, u: u64) -> bool {
+    for p in w.triangles[u].v {
+        if w.points[p].sub(w.points[w.triangles[t].v[0]]).dot(w.triangles[t].normal).abs() > 2.0 * w.tolerance { return false }
+    }
+    true
+}
+
+priv fn Cutting.draw_cuts(mut w: Cutting) {
+    for i in 0..w.pairs.len() {
+        let t = w.pairs[i].0
+        let u = w.pairs[i].1
+        let shared = w.shared_points(t, u)
+        if shared.len() < 2 { continue }
+        if !w.lies_flat(t, u) && !w.lies_flat(u, t) && w.in_line(shared) {
+            w.draw_line(t, shared)
+            w.draw_line(u, shared)
+            continue
+        }
+        // Both lie in one plane, so each outline cuts the other.
+        for k in 0..6u64 {
+            let e = if k < 3 { w.triangles[t].e[k] } else { w.triangles[u].e[k - 3] }
+            let part: Vec<u64> = []
+            for p in shared {
+                if w.edges[e].holds(p) { part.push(p) }
+            }
+            w.draw_line(if k < 3 { u } else { t }, part)
+        }
+    }
+}
+
+// ---- Turning outlines into polygons ----
+
+@derive(Copy)
+struct CutStep { from: u64, to: u64 }
+
+/// A flat drawing seen from the front.
+@derive(Copy)
+struct Flat { axis: u64, turned: bool }
+
+priv fn flat_for(normal: Vec3d) -> Flat {
+    let x = normal.x.abs()
+    let y = normal.y.abs()
+    let z = normal.z.abs()
+    let axis: u64 = if x > y && x > z { 0 } else if y > z { 1 } else { 2 }
+    Flat { axis, turned: normal.axis(axis) < 0.0 }
+}
+
+priv fn Cutting.flatten(w: Cutting, s: Flat, point: u64) -> Point2 {
+    let p = w.points[point]
+    let x = p.axis((s.axis + 1) % 3)
+    Point2 { x: if s.turned { -x } else { x }, y: p.axis((s.axis + 2) % 3) }
+}
+
+priv fn turn3(a: Point2, b: Point2, c: Point2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+priv fn Cutting.loop_area(w: Cutting, s: Flat, points: Vec<u64>) -> f64 {
+    let area: f64 = 0.0
+    let base = w.flatten(s, points[0])
+    for i in 1..points.len() - 1 { area += turn3(base, w.flatten(s, points[i]), w.flatten(s, points[i + 1])) }
+    area / 2.0
+}
+
+priv fn Cutting.loop_contains(w: Cutting, s: Flat, points: Vec<u64>, p: Point2) -> bool {
+    let inside = false
+    let b = w.flatten(s, points[points.len() - 1])
+    for i in points {
+        let a = w.flatten(s, i)
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = !inside }
+        b = a
+    }
+    inside
+}
+
+priv fn Cutting.crosses_loop(w: Cutting, s: Flat, points: Vec<u64>, a: u64, b: u64) -> bool {
+    let p = w.flatten(s, a)
+    let q = w.flatten(s, b)
+    for i in 0..points.len() {
+        let c = points[i]
+        let d = points[if i + 1 < points.len() { i + 1 } else { 0 }]
+        if a == c || a == d || b == c || b == d { continue }
+        let r = w.flatten(s, c)
+        let t = w.flatten(s, d)
+        let r_side = turn3(p, q, r)
+        let t_side = turn3(p, q, t)
+        let p_side = turn3(r, t, p)
+        let q_side = turn3(r, t, q)
+        let apart = (r_side > 0.0 && t_side > 0.0) || (r_side < 0.0 && t_side < 0.0) || (p_side > 0.0 && q_side > 0.0) || (p_side < 0.0 && q_side < 0.0)
+        if !apart { return true }
+    }
+    false
+}
+
+/// Runs the outline into a hole and back along the shortest free line.
+priv fn Cutting.open_hole(w: Cutting, s: Flat, outline: Vec<u64>, loops: Vec<Vec<u64>>, owner: Vec<u64>, hole: u64) -> Option<Vec<u64>> {
+    let h: view Vec<u64> = loops[hole]
+    let n = outline.len()
+    let best = std.f64.MAX
+    let from = NONE
+    let into: u64 = 0
+    for i in 0..n {
+        for j in 0..h.len() {
+            let apart = w.points[outline[i]].sub(w.points[h[j]])
+            let long = apart.dot(apart)
+            if long >= best || w.crosses_loop(s, outline, outline[i], h[j]) { continue }
+            // Where the outline passes a point twice, only one passage faces the
+            // hole.
+            let at = w.flatten(s, outline[i])
+            let to = w.flatten(s, h[j])
+            let before = w.flatten(s, outline[(i + n - 1) % n])
+            let after = w.flatten(s, outline[(i + 1) % n])
+            let left_in = turn3(before, at, to) > 0.0
+            let left_out = turn3(at, after, to) > 0.0
+            if turn3(before, at, after) > 0.0 {
+                if !(left_in && left_out) { continue }
+            } else if !(left_in || left_out) { continue }
+            let free_line = true
+            for k in 0..owner.len() {
+                if owner[k] == owner[hole] && w.crosses_loop(s, loops[k], outline[i], h[j]) {
+                    free_line = false
+                    break
+                }
+            }
+            if !free_line { continue }
+            best = long
+            from = i
+            into = j
+        }
+    }
+    if from == NONE { return .None }
+    let joined: Vec<u64> = []
+    for i in 0..=from { joined.push(outline[i]) }
+    for j in 0..=h.len() { joined.push(h[(into + j) % h.len()]) }
+    for i in from..n { joined.push(outline[i]) }
+    .Some(joined)
+}
+
+@derive(Copy)
+struct Spoke { from: u64, to: u64, angle: f64, used: bool }
+
+priv fn first_spoke(spokes: Vec<Spoke>, from: u64) -> u64 {
+    let low: u64 = 0
+    let high = spokes.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if spokes[middle].from < from { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The line to follow after `at`. Turns as sharply left as possible: the first
+/// line clockwise from the one we came along.
+priv fn Cutting.next_spoke(w: Cutting, s: Flat, spokes: Vec<Spoke>, at: u64) -> u64 {
+    let here = spokes[at].to
+    let came = spokes[at].from
+    let first = first_spoke(spokes, here)
+    let a = w.flatten(s, here)
+    let b = w.flatten(s, came)
+    let back = std.f64.atan2(b.y - a.y, b.x - a.x)
+    let next = NONE
+    let last = first
+    while last < spokes.len() && spokes[last].from == here {
+        if spokes[last].to != came && spokes[last].angle <= back { next = last }
+        last += 1
+    }
+    if next == NONE {
+        for k in first..last {
+            if spokes[k].to != came { next = k }
+        }
+    }
+    if next == NONE && first < last { first } else { next }
+}
+
+/// Finds the areas to the left of a set of directed lines, one outline each.
+/// Holes are joined to their outline. Fails if a line leads nowhere.
+priv fn Cutting.trace(w: Cutting, s: Flat, steps: Vec<CutStep>) -> Option<Vec<Vec<u64>>> {
+    let spokes: Vec<Spoke> = []
+    for step in steps {
+        let a = w.flatten(s, step.from)
+        let b = w.flatten(s, step.to)
+        spokes.push(Spoke { from: step.from, to: step.to, angle: std.f64.atan2(b.y - a.y, b.x - a.x), used: false })
+    }
+    spokes.sort_by { a, b =>
+        if a.from != b.from { a.from.cmp(b.from) } else if a.angle < b.angle { .Less } else if a.angle > b.angle { .Greater } else { a.to.cmp(b.to) }
+    }
+    let loops: Vec<Vec<u64>> = []
+    let area: Vec<f64> = []
+    for i in 0..spokes.len() {
+        if spokes[i].used { continue }
+        let points: Vec<u64> = []
+        let at = i
+        while !spokes[at].used {
+            spokes[at].used = true
+            points.push(spokes[at].from)
+            at = w.next_spoke(s, spokes, at)
+            if at == NONE { return .None }
+        }
+        if at != i { return .None }
+        area.push(w.loop_area(s, points))
+        loops.push(points)
+    }
+    let small = w.tolerance * w.tolerance
+    let owner: Vec<u64> = Vec.filled(loops.len(), NONE)
+    for i in 0..loops.len() {
+        if area[i] >= 0.0 || -area[i] < small { continue }
+        for k in 0..loops.len() {
+            if area[k] <= small || (owner[i] != NONE && area[k] >= area[owner[i]]) { continue }
+            let probe = NONE
+            for p in loops[i] {
+                if !has(loops[k], p) {
+                    probe = p
+                    break
+                }
+            }
+            if probe != NONE && w.loop_contains(s, loops[k], w.flatten(s, probe)) { owner[i] = k }
+        }
+        if owner[i] == NONE { return .None }
+    }
+    let out: Vec<Vec<u64>> = []
+    for i in 0..loops.len() {
+        if area[i] <= small { continue }
+        let outline = loops[i].clone()
+        for k in 0..loops.len() {
+            if owner[k] != i { continue }
+            match w.open_hole(s, outline, loops, owner, k) {
+                .Some(joined) => { outline = joined }
+                .None => { return .None }
+            }
+        }
+        out.push(outline)
+    }
+    .Some(out)
+}
+
+/// Triangles as point numbers, three per triangle.
+priv fn Cutting.outline_triangles(w: Cutting, s: Flat, outline: Vec<u64>) -> Vec<u64> {
+    let flat: Vec<Point2> = []
+    for p in outline { flat.push(w.flatten(s, p)) }
+    let out: Vec<u64> = []
+    for c in triangulate_outline(flat) { out.push(outline[c]) }
+    out
+}
+
+// ---- Splitting, judging and putting together ----
+
+@derive(Copy)
+struct Shard { v: [u64; 3], triangle: u64, root: u64, group: u64, keep: bool }
+
+priv fn shard_root(mut shards: Vec<Shard>, start: u64) -> u64 {
+    let i = start
+    while shards[i].root != i {
+        shards[i].root = shards[shards[i].root].root
+        i = shards[i].root
+    }
+    i
+}
+
+/// Lines that end inside the triangle cut nothing off.
+priv fn drop_loose_ends(mut inner: Vec<CutStep>, border: Vec<CutStep>) {
+    let again = true
+    while again {
+        again = false
+        let i: u64 = 0
+        while i < inner.len() {
+            let loose = false
+            for p in [inner[i].from, inner[i].to] {
+                let uses: u64 = 0
+                for l in inner {
+                    if l.from == p { uses += 1 }
+                    if l.to == p { uses += 1 }
+                }
+                let held = false
+                for l in border { held = held || l.from == p || l.to == p }
+                loose = loose || (uses < 2 && !held)
+            }
+            if loose {
+                let _ = inner.try_remove(i)
+                again = true
+            } else { i += 1 }
+        }
+    }
+}
+
+priv fn Cutting.split_triangle(w: Cutting, index: u64) -> Option<Vec<u64>> {
+    let t: view CutTriangle = w.triangles[index]
+    let border: Vec<CutStep> = []
+    let outside = PairMap.new()
+    for i in 0..3u64 {
+        let chain = w.edge_chain(t.e[i], t.v[i])
+        for j in 0..chain.len() - 1 {
+            border.push(CutStep { from: chain[j], to: chain[j + 1] })
+            outside.mark(chain[j], chain[j + 1])
+        }
+    }
+    let inner: Vec<CutStep> = []
+    for key in t.lines.map.keys_view() {
+        let a = key >> 32
+        let b = key & 0xffffffff
+        if !outside.marked(a, b) { inner.push(CutStep { from: a, to: b }) }
+    }
+    drop_loose_ends(mut inner, border)
+    if border.len() == 3 && inner.is_empty() { return .Some([t.v[0], t.v[1], t.v[2]]) }
+    for l in inner {
+        border.push(l)
+        border.push(CutStep { from: l.to, to: l.from })
+    }
+    let s = flat_for(t.normal)
+    let out: Vec<u64> = []
+    match w.trace(s, border) {
+        .Some(outlines) => {
+            for outline in outlines { out.append_copy(w.outline_triangles(s, outline)) }
+        }
+        .None => { return .None }
+    }
+    .Some(out)
+}
+
+/// How often a mesh wraps around a point: 1 inside (-1 if turned over), 0
+/// outside. Unlike shooting a ray, this has no unlucky directions.
+priv fn Cutting.winding(w: Cutting, side: u64, p: Vec3d) -> f64 {
+    let sum: f64 = 0.0
+    for i in w.sides[side].first_triangle..w.sides[side].end_triangle {
+        let v = w.triangles[i].v
+        let a = w.points[v[0]].sub(p)
+        let b = w.points[v[1]].sub(p)
+        let c = w.points[v[2]].sub(p)
+        let la = a.length()
+        let lb = b.length()
+        let lc = c.length()
+        sum += std.f64.atan2(a.dot(b.cross(c)), la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb)
+    }
+    sum / (2.0 * 3.14159265358979323846)
+}
+
+@derive(Copy, Eq)
+enum LiesOn { Nothing, Same, Opposite }
+
+/// Whether the point lies on the mesh, facing the same or the other way.
+priv fn Cutting.lies_on(w: Cutting, side: u64, p: Vec3d, normal: Vec3d) -> LiesOn {
+    for i in w.sides[side].first_triangle..w.sides[side].end_triangle {
+        let own = w.triangles[i].normal
+        let facing = normal.dot(own)
+        if facing.abs() < 0.999 || p.sub(w.points[w.triangles[i].v[0]]).dot(own).abs() > 2.0 * w.tolerance { continue }
+        let q = p.add(own)
+        if w.passes(p, q, i, 0) >= 0.0 && w.passes(p, q, i, 1) >= 0.0 && w.passes(p, q, i, 2) >= 0.0 {
+            return if facing > 0.0 { .Same } else { .Opposite }
+        }
+    }
+    .Nothing
+}
+
+@derive(Copy, Eq)
+pub enum BooleanType { Subtract, Union, Intersect }
+
+priv fn wanted_part(kind: BooleanType, side: u64, inside: bool, on: LiesOn) -> bool {
+    // Both have a surface here: keep one if they agree, and none if they cancel
+    // out.
+    if on != .Nothing { return side == 0 && on == .Same }
+    match kind {
+        .Union => !inside
+        .Intersect => inside
+        .Subtract => inside == (side == 1)
+    }
+}
+
+/// Pieces that are connected without crossing a cut are all on the same side, so
+/// only the largest of each patch is looked at.
+priv fn Cutting.judge(w: Cutting, mut shards: Vec<Shard>, kind: BooleanType) needs { std.tasks.Tasks } {
+    for side in 0..2u64 {
+        let half = PairMap.new()
+        for i in 0..shards.len() {
+            if (shards[i].triangle >= w.sides[1].first_triangle) != (side == 1) { continue }
+            for k in 0..3u64 {
+                let a = shards[i].v[k]
+                let b = shards[i].v[(k + 1) % 3]
+                let other = half.get(b, a)
+                if other != NONE && !w.walls.marked(a, b) {
+                    let from = shard_root(mut shards, i)
+                    let to = shard_root(mut shards, other)
+                    shards[from].root = to
+                }
+                half.set(a, b, i)
+            }
+        }
+    }
+    let largest: Vec<u64> = Vec.filled(shards.len(), 0)
+    let size: Vec<f64> = Vec.filled(shards.len(), -1.0)
+    for i in 0..shards.len() {
+        let root = shard_root(mut shards, i)
+        let v = shards[i].v
+        let area = w.points[v[1]].sub(w.points[v[0]]).cross(w.points[v[2]].sub(w.points[v[0]])).length()
+        if area > size[root] {
+            size[root] = area
+            largest[root] = i
+        }
+    }
+    let roots: Vec<u64> = []
+    for i in 0..shards.len() {
+        if shards[i].root == i { roots.push(i) }
+    }
+    let kept = std.tasks.par_map(roots) { i =>
+        let s = shards[largest[i]]
+        let side: u64 = if s.triangle >= w.sides[1].first_triangle { 1 } else { 0 }
+        let p = w.points[s.v[0]].add(w.points[s.v[1]]).add(w.points[s.v[2]]).mul(1.0 / 3.0)
+        let on = w.lies_on(1 - side, p, w.triangles[s.triangle].normal)
+        wanted_part(kind, side, on == .Nothing && w.winding(1 - side, p).abs() > 0.5, on)
+    }
+    for i in 0..roots.len() { shards[roots[i]].keep = kept[i] }
+    for i in 0..shards.len() {
+        let root = shard_root(mut shards, i)
+        shards[i].keep = shards[root].keep
+    }
+}
+
+@derive(Copy)
+struct CutBorder { from: u64, to: u64, group: u64 }
+
+/// Two borders that run through a point between the same two faces.
+@derive(Copy)
+struct Crossing { ins: [u64; 2], outs: [u64; 2], a: u64, b: u64 }
+
+priv fn crossing_at(borders: Vec<CutBorder>, p: u64, touch: [u64; 4]) -> Option<Crossing> {
+    let ins: [u64; 2] = [0, 0]
+    let outs: [u64; 2] = [0, 0]
+    let in_count: u64 = 0
+    let out_count: u64 = 0
+    for b in touch {
+        if borders[b].to == p && in_count < 2 {
+            ins[in_count] = b
+            in_count += 1
+        } else if borders[b].from == p && out_count < 2 {
+            outs[out_count] = b
+            out_count += 1
+        }
+    }
+    if in_count != 2 || out_count != 2 { return .None }
+    if borders[ins[0]].group != borders[outs[0]].group { outs = [outs[1], outs[0]] }
+    let a = borders[ins[0]].from
+    let b = borders[outs[0]].to
+    if borders[ins[0]].group != borders[outs[0]].group || borders[ins[1]].group != borders[outs[1]].group || borders[ins[0]].group == borders[ins[1]].group
+        || borders[ins[1]].from != b || borders[outs[1]].to != a || a == b { return .None }
+    .Some(Crossing { ins, outs, a, b })
+}
+
+/// Points in the middle of a straight line between two faces are left over from
+/// the cutting.
+priv fn Cutting.straighten(w: Cutting, mut borders: Vec<CutBorder>) {
+    let uses: Vec<u64> = Vec.filled(w.points.len(), 0)
+    let touch: Vec<[u64; 4]> = Vec.filled(w.points.len(), [0, 0, 0, 0])
+    let half = PairMap.new()
+    for i in 0..borders.len() {
+        half.set(borders[i].from, borders[i].to, i)
+        for end in [borders[i].from, borders[i].to] {
+            if uses[end] < 4 { touch[end][uses[end]] = i }
+            uses[end] += 1
+        }
+    }
+    for p in 0..w.points.len() {
+        if uses[p] != 4 { continue }
+        let c = match crossing_at(borders, p, touch[p]) {
+            .Some(found) => found
+            .None => { continue }
+        }
+        let d = w.points[c.b].sub(w.points[c.a])
+        let to = w.points[p].sub(w.points[c.a])
+        let long = d.length()
+        let along = if long > 0.0 { to.dot(d) / long } else { 0.0 }
+        if half.get(c.a, c.b) != NONE || half.get(c.b, c.a) != NONE || along <= 0.0 || along >= long
+            || to.sub(d.mul(along / long)).length() > 2.0 * w.tolerance { continue }
+        for k in 0..2u64 {
+            let kept = c.ins[k]
+            let dropped = c.outs[k]
+            let end = borders[dropped].to
+            half.set(borders[kept].from, p, NONE)
+            half.set(p, end, NONE)
+            borders[kept].to = end
+            borders[dropped].from = NONE
+            borders[dropped].to = NONE
+            half.set(borders[kept].from, end, kept)
+            if uses[end] == 4 {
+                for j in 0..4u64 {
+                    if touch[end][j] == dropped { touch[end][j] = kept }
+                }
+            }
+        }
+    }
+    borders.retain { b => b.from != NONE }
+}
+
+/// Which mesh a triangle comes from.
+priv fn Cutting.side_of(w: Cutting, triangle: u64) -> u64 { if triangle >= w.sides[1].first_triangle { 1 } else { 0 } }
+
+struct Sources { a: Mesh, b: Mesh }
+
+priv fn Cutting.source_face(w: Cutting, from: Sources, triangle: u64) -> Face {
+    let face = w.triangles[triangle].face
+    if w.side_of(triangle) == 0 { from.a.faces[face] } else { from.b.faces[face - w.sides[1].first_face] }
+}
+
+@derive(Copy)
+struct CutGroup {
+    /// A triangle of the original face.
+    source: u64
+    patch: u64
+    flat: bool
+}
+
+/// The imported texture position of a point on a face that was cut.
+priv fn Cutting.uv_at(w: Cutting, from: Sources, triangle: u64, p: Vec3d) -> Vec2 {
+    let face_id = w.triangles[triangle].face
+    let best = triangle
+    let best_inside = -std.f64.MAX
+    let weights: [f64; 3] = [1.0, 0.0, 0.0]
+    // Triangles of a face follow each other.
+    let i = triangle
+    while i > 0 && w.triangles[i - 1].face == face_id { i -= 1 }
+    while i < w.triangles.len() && w.triangles[i].face == face_id {
+        let v = w.triangles[i].v
+        let at: [f64; 3] = [0.0, 0.0, 0.0]
+        let total: f64 = 0.0
+        for k in 0..3u64 {
+            at[k] = w.points[v[(k + 1) % 3]].sub(p).cross(w.points[v[(k + 2) % 3]].sub(p)).dot(w.triangles[i].normal)
+            total += at[k]
+        }
+        if total > 0.0 {
+            let lowest = std.f64.min(at[0], std.f64.min(at[1], at[2])) / total
+            if lowest > best_inside {
+                best_inside = lowest
+                best = i
+                weights = [at[0] / total, at[1] / total, at[2] / total]
+            }
+        }
+        i += 1
+    }
+    let side = w.side_of(best)
+    let mesh: view Mesh = if side == 0 { from.a } else { from.b }
+    let face = w.source_face(from, best)
+    let uv = v2(0.0, 0.0)
+    for k in 0..3u64 {
+        for c in face.first..face.first + face.count {
+            if w.alias[w.sides[side].first_vertex + mesh.corners[c].vertex] == w.triangles[best].v[k] {
+                uv.x += mesh.corners[c].uv.x * weights[k].to_f32()
+                uv.y += mesh.corners[c].uv.y * weights[k].to_f32()
+                break
+            }
+        }
+    }
+    uv
+}
+
+priv fn Cutting.add_face(w: Cutting, from: Sources, mut out: Mesh, mut vertex: Vec<u64>, points: Vec<u64>, info: CutGroup) {
+    let like = w.source_face(from, info.source)
+    let ids: Vec<u64> = []
+    for p in points {
+        if vertex[p] == NONE { vertex[p] = out.vertex(v3(w.points[p].x.to_f32(), w.points[p].y.to_f32(), w.points[p].z.to_f32())) }
+        ids.push(vertex[p])
+    }
+    let face = out.face(ids, like)
+    if face == NONE { return }
+    out.faces[face].selected = like.selected
+    out.faces[face].patch = info.patch
+    let method = if w.side_of(info.source) == 0 { from.a.uv_method } else { from.b.uv_method }
+    if out.uv_method != .Imported || method != .Imported { return }
+    for c in out.faces[face].first..out.faces[face].first + out.faces[face].count { out.corners[c].uv = w.uv_at(from, info.source, wide(out.at(c))) }
+}
+
+/// Two outlines that share exactly one run of lines become one, if no point
+/// would be passed twice.
+priv fn merge_outlines(a: Vec<u64>, b: Vec<u64>) -> Option<Vec<u64>> {
+    let shared: u64 = 0
+    let start: u64 = 0
+    let common: u64 = 0
+    for i in 0..a.len() {
+        if has(b, a[i]) { common += 1 }
+        for j in 0..b.len() {
+            if b[j] == a[(i + 1) % a.len()] && b[(j + 1) % b.len()] == a[i] {
+                shared += 1
+                start = i
+            }
+        }
+    }
+    if shared != 1 || common != 2 { return .None }
+    let out: Vec<u64> = []
+    for i in 0..a.len() { out.push(a[(start + 1 + i) % a.len()]) }
+    let at: u64 = 0
+    while b[at] != a[start] { at += 1 }
+    for i in 1..b.len() - 1 { out.push(b[(at + i) % b.len()]) }
+    .Some(out)
+}
+
+/// Splits an area whose outline passes some points twice into few plain faces.
+priv fn Cutting.unpinch(w: Cutting, s: Flat, outline: Vec<u64>) -> Vec<Vec<u64>> {
+    let corners = w.outline_triangles(s, outline)
+    let parts: Vec<Vec<u64>> = []
+    for t in 0..corners.len() / 3 { parts.push([corners[3 * t], corners[3 * t + 1], corners[3 * t + 2]]) }
+    let again = true
+    while again {
+        again = false
+        for i in 0..parts.len() {
+            for j in i + 1..parts.len() {
+                if parts[i].is_empty() || parts[j].is_empty() { continue }
+                if merge_outlines(parts[i], parts[j]) is .Some(joined) {
+                    parts[i] = joined
+                    parts[j].clear()
+                    again = true
+                }
+            }
+        }
+    }
+    parts.retain { p => !p.is_empty() }
+    parts
+}
+
+priv fn Cutting.face_is_flat(w: Cutting, first: u64, end: u64) -> bool {
+    let normal = w.triangles[first].normal
+    let base = w.points[w.triangles[first].v[0]]
+    for i in first..end {
+        if w.triangles[i].normal.dot(normal) < 0.999 { return false }
+        for p in w.triangles[i].v {
+            if w.points[p].sub(base).dot(normal).abs() > 4.0 * w.tolerance { return false }
+        }
+    }
+    true
+}
+
+priv fn highest_patch(mesh: Mesh) -> u64 {
+    let highest: u64 = 0
+    for f in mesh.faces { highest = if f.patch > highest { f.patch } else { highest } }
+    highest
+}
+
+struct Groups { of: Vec<u64>, info: Vec<CutGroup> }
+
+/// One group per original face, or per triangle if the face is not flat.
+priv fn Cutting.group_faces(w: Cutting, from: Sources) -> Groups {
+    let highest = highest_patch(from.a)
+    let both = highest + highest_patch(from.b)
+    let out = Groups { of: [], info: [] }
+    let first: u64 = 0
+    while first < w.triangles.len() {
+        let end = first
+        while end < w.triangles.len() && w.triangles[end].face == w.triangles[first].face { end += 1 }
+        let flat = w.face_is_flat(first, end)
+        let own = w.source_face(from, first).patch
+        let patch = if !flat { 0 } else if own == 0 { both + first + 1 } else if w.side_of(first) == 1 { own + highest } else { own }
+        for i in first..end {
+            out.of.push(if flat { first } else { i })
+            out.info.push(CutGroup { source: i, patch, flat })
+        }
+        first = end
+    }
+    out
+}
+
+/// Where the two meshes are flush and look the same, no line should stay.
+priv fn Cutting.join_flush(w: Cutting, from: Sources, mut groups: Groups, shards: Vec<Shard>, half: PairMap) {
+    for s in shards {
+        if !s.keep { continue }
+        for k in 0..3u64 {
+            let other = half.get(s.v[(k + 1) % 3], s.v[k])
+            if other == NONE { continue }
+            let t = s.triangle
+            let u = shards[other].triangle
+            let g = groups.of[t]
+            let h = groups.of[u]
+            if w.side_of(t) == w.side_of(u) || g == h || !groups.info[g].flat || !groups.info[h].flat { continue }
+            let f = w.source_face(from, t)
+            let e = w.source_face(from, u)
+            if f.material != e.material || f.strip != e.strip || !same3(f.along, e.along) { continue }
+            let a = w.triangles[t].normal
+            let b = w.triangles[u].normal
+            if a.dot(b) < 0.5 || a.cross(b).length() > 1e-5 { continue }
+            for j in mut groups.of {
+                if j == h { j = g }
+            }
+        }
+    }
+}
+
+priv fn passes_twice(points: Vec<u64>) -> bool {
+    let sorted = points.clone()
+    sorted.sort()
+    for i in 1..sorted.len() {
+        if sorted[i] == sorted[i - 1] { return true }
+    }
+    false
+}
+
+priv fn Cutting.rebuild(w: Cutting, from: Sources, mut shards: Vec<Shard>, mut out: Mesh) -> bool {
+    let groups = w.group_faces(from)
+    let half = PairMap.new()
+    for i in 0..shards.len() {
+        if !shards[i].keep { continue }
+        for k in 0..3u64 { half.set(shards[i].v[k], shards[i].v[(k + 1) % 3], i) }
+    }
+    if out.uv_method != .Imported { w.join_flush(from, mut groups, shards, half) }
+    for s in mut shards { s.group = groups.of[s.triangle] }
+    let borders: Vec<CutBorder> = []
+    for s in shards {
+        if !s.keep { continue }
+        for k in 0..3u64 {
+            let a = s.v[k]
+            let b = s.v[(k + 1) % 3]
+            let other = half.get(b, a)
+            if other == NONE || shards[other].group != s.group { borders.push(CutBorder { from: a, to: b, group: s.group }) }
+        }
+    }
+    w.straighten(mut borders)
+    borders.sort_by { a, b => if a.group != b.group { a.group.cmp(b.group) } else if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
+    let vertex: Vec<u64> = Vec.filled(w.points.len(), NONE)
+    let first: u64 = 0
+    while first < borders.len() {
+        let end = first
+        let steps: Vec<CutStep> = []
+        while end < borders.len() && borders[end].group == borders[first].group {
+            steps.push(CutStep { from: borders[end].from, to: borders[end].to })
+            end += 1
+        }
+        let info = groups.info[borders[first].group]
+        let s = flat_for(w.triangles[info.source].normal)
+        match w.trace(s, steps) {
+            .Some(outlines) => {
+                for outline in outlines {
+                    if passes_twice(outline) {
+                        for part in w.unpinch(s, outline) { w.add_face(from, mut out, mut vertex, part, info) }
+                    } else { w.add_face(from, mut out, mut vertex, outline, info) }
+                }
+            }
+            .None => { return false }
+        }
+        first = end
+    }
+    true
+}
+
+/// Combines two meshes that do not cross themselves. Nothing if it cannot be
+/// done.
+priv fn combine(from: Sources, kind: BooleanType) -> Option<Mesh> needs { std.tasks.Tasks } {
+    let bounds = from.a.bounds()
+    bounds.join(from.b.bounds())
+    let reach: f64 = 0.0
+    for v in [bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z] { reach = std.f64.max(reach, v.to_f64().abs()) }
+    let nothing = CutSide { first_vertex: 0, first_triangle: 0, end_triangle: 0, first_face: 0 }
+    let w = Cutting {
+        sides: [nothing, nothing], points: [], alias: [], edges: [], triangles: [], pairs: [], walls: PairMap.new()
+        // A little more than positions can be trusted.
+        tolerance: 2e-6 * reach
+    }
+    w.load(0, from.a, 0)
+    w.load(1, from.b, from.a.faces.len())
+    w.find_pairs()
+    w.find_points()
+    w.draw_cuts()
+    let shards: Vec<Shard> = []
+    for i in 0..w.triangles.len() {
+        match w.split_triangle(i) {
+            .Some(v) => {
+                for k in 0..v.len() / 3 {
+                    shards.push(Shard { v: [v[3 * k], v[3 * k + 1], v[3 * k + 2]], triangle: i, root: shards.len(), group: 0, keep: false })
+                }
+            }
+            .None => { return .None }
+        }
+    }
+    w.judge(mut shards, kind)
+    let out = Mesh.new()
+    out.smooth_angle = from.a.smooth_angle
+    out.uv_method = from.a.uv_method
+    out.uv_scale = from.a.uv_scale
+    out.uv_axis = from.a.uv_axis
+    if !w.rebuild(from, mut shards, mut out) { return .None }
+    let check = out.check()
+    if check.open_edges > 0 || check.bad_edges > 0 { .None } else { .Some(out) }
+}
+
+/// Separates the unconnected pieces of a mesh, which may overlap each other. A
+/// mesh with a hollow inside, which is a piece facing inwards, stays whole.
+priv fn split_pieces(mesh: Mesh) -> Vec<Mesh> {
+    let parent: Vec<u64> = Vec.from_fn(mesh.verts.len()) { v => v }
+    for face in mesh.faces {
+        for i in 1..face.count {
+            let a = find_root(mut parent, mesh.corners[face.first].vertex)
+            let b = find_root(mut parent, mesh.corners[face.first + i].vertex)
+            parent[a] = b
+        }
+    }
+    let piece: Vec<u64> = Vec.filled(mesh.verts.len(), NONE)
+    let list: Vec<Vec<Face>> = []
+    for face in mesh.faces {
+        let root = find_root(mut parent, mesh.corners[face.first].vertex)
+        if piece[root] == NONE {
+            piece[root] = list.len()
+            list.push([])
+        }
+        list[piece[root]].push(face)
+    }
+    if list.len() == 1 { return [mesh.clone()] }
+    let pieces: Vec<Mesh> = []
+    for faces in list {
+        let part = mesh.clone()
+        part.faces = faces.clone()
+        part.remove_unused()
+        if part.volume() < 0.0 { return [mesh.clone()] }
+        pieces.push(part)
+    }
+    pieces
+}
+
+priv fn boxes_meet(a: Mesh, b: Mesh) -> bool {
+    let x = a.bounds()
+    let y = b.bounds()
+    for i in 0..3u64 {
+        let room = 1e-5 * (axis_of(x.min, i).abs() + axis_of(x.max, i).abs())
+        if axis_of(x.min, i) > axis_of(y.max, i) + room || axis_of(y.min, i) > axis_of(x.max, i) + room { return false }
+    }
+    true
+}
+
+priv fn apply_piece(a: Mesh, b: Mesh, kind: BooleanType) -> Mesh needs { std.tasks.Tasks } fails { Fail } {
+    if a.faces.is_empty() || b.faces.is_empty() || !boxes_meet(a, b) {
+        let out = a.clone()
+        if kind == .Union { out.append(b) }
+        if kind == .Intersect {
+            out.faces.clear()
+            out.remove_unused()
+        }
+        return out
+    }
+    match combine(Sources { a: a.clone(), b: b.clone() }, kind) {
+        .Some(out) => out
+        .None => {
+            fail Fail { msg: "could not make a closed shape; the shapes may only touch along an edge or at a corner, or cross at a very flat angle: move one by a millimetre or make it a little larger" }
+        }
+    }
+}
+
+priv fn check_usable(mesh: Mesh, which: str) fails { Fail } {
+    if mesh.has_cards() { fail Fail { msg: "the $which has leaves or decals on it; cut the solid shape first, and add those afterwards" } }
+    let check = mesh.check()
+    if check.open_edges > 0 || check.bad_edges > 0 { fail Fail { msg: "the $which is not a closed shape; 'inspect' lists what is wrong with it" } }
+    if check.volume <= 0.0 { fail Fail { msg: "the $which is inside out; use 'flip'" } }
+}
+
+/// Cuts or joins closed meshes, with the faces that came from `b` selected. On
+/// failure nothing changes. For a union, `b` may be missing, to join the
+/// overlapping pieces of `a` itself.
+pub fn Mesh.combine(mut a: Mesh, b: Option<Mesh>, kind: BooleanType) needs { std.tasks.Tasks } fails { Fail } {
+    check_usable(a, "object")?
+    let ours = split_pieces(a)
+    for piece in mut ours {
+        for f in mut piece.faces { f.selected = false }
+    }
+    let theirs: Vec<Mesh> = []
+    if b is .Some(other) {
+        check_usable(other, "other shape")?
+        theirs = split_pieces(other)
+        for piece in mut theirs {
+            for f in mut piece.faces { f.selected = true }
+        }
+    }
+    let result = a.clone()
+    result.faces.clear()
+    result.remove_unused()
+    match kind {
+        .Union => {
+            for piece in ours { result = apply_piece(result, piece, kind)? }
+            for piece in theirs { result = apply_piece(result, piece, kind)? }
+        }
+        .Subtract => {
+            // The walls of a cut are the cutter seen from inside.
+            for piece in mut theirs { piece.flip() }
+            for piece in ours {
+                let left = piece.clone()
+                for cutter in theirs { left = apply_piece(left, cutter, kind)? }
+                result.append(left)
+            }
+        }
+        .Intersect => {
+            let whole = theirs[0].clone()
+            for k in 1..theirs.len() { whole = apply_piece(whole, theirs[k], .Union)? }
+            for piece in ours { result.append(apply_piece(piece, whole, kind)?) }
+        }
+    }
+    if result.faces.is_empty() {
+        fail Fail { msg: if kind == .Subtract { "nothing would be left; the cutter covers the whole object" } else { "nothing would be left; the shapes do not overlap" } }
+    }
+    result.uv_valid = result.uv_method == .Imported
+    a = move result
+}
+
+priv fn moved_box(size: Vec3, at: Vec3) -> Mesh {
+    let m = shape_box(size)
+    for p in mut m.verts { p = add(p, at) }
+    m
+}
+
+test "a window cut in a wall" {
+    provide { std.tasks.PoolTasks } {
+        let wall = moved_box(v3(4.0, 3.0, 0.3), zero3())
+        wall.combine(.Some(moved_box(v3(1.0, 1.0, 1.0), zero3())), .Subtract)?
+        assert_solid(wall, 3.3)
+        let selected: u64 = 0
+        for f in wall.faces {
+            if f.selected { selected += 1 }
+        }
+        assert selected == 4
+        let pillar = shape_lathe([v2(0.6, -1.0), v2(0.6, 1.0)], 24, false)?
+        wall.combine(.Some(pillar), .Union)?
+        let check = wall.check()
+        assert check.open_edges == 0 && check.pieces == 1 && check.volume > 3.3
+    }
+}
+
+test "flush boxes join without a line" {
+    provide { std.tasks.PoolTasks } {
+        let a = moved_box(v3(1.0, 1.0, 1.0), zero3())
+        a.combine(.Some(moved_box(v3(1.0, 1.0, 1.0), v3(1.0, 0.0, 0.0))), .Union)?
+        assert_solid(a, 2.0)
+        assert a.faces.len() == 6 && a.verts.len() == 8
+        let b = moved_box(v3(1.0, 1.0, 1.0), zero3())
+        b.combine(.Some(moved_box(v3(1.0, 1.0, 1.0), v3(0.25, 0.25, 0.25))), .Intersect)?
+        assert_solid(b, 0.421875)
+    }
+}
+
+test "curved shapes cut cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let ball = shape_icosphere(1.0, 3)
+        ball.combine(.Some(shape_torus(1.0, 0.25, 32, 12)), .Subtract)?
+        let check = ball.check()
+        assert check.open_edges == 0 && check.bad_edges == 0 && check.volume < 4.0 && check.volume > 3.0
+        let message = try { ball.combine(.Some(moved_box(v3(9.0, 9.0, 9.0), zero3())), .Subtract)?; "" } catch { Fail { msg } => msg }
+        assert message.contains("nothing would be left")
+        let flat = try { ball.combine(.Some(shape_plane(1.0, 1.0)), .Subtract)?; "" } catch { Fail { msg } => msg }
+        assert flat.contains("not a closed shape")
+    }
+}

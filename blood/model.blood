@@ -1,0 +1,676 @@
+/// Triangles made from the scene, for rendering and export.
+namespace g3d
+
+@derive(Copy)
+pub struct Vertex {
+    pub position: Vec3
+    pub normal: Vec3
+    pub uv: Vec2
+    /// Zero unless the material has a normal map.
+    pub tangent: [f32; 4]
+    /// Baked soft shadow, 1 where there is none.
+    pub shade: f32
+    /// No weights if the object has no skeleton.
+    pub skin: Skin
+}
+
+/// Flags per triangle: bits 1, 2 and 4 tell which sides are real polygon edges.
+pub const TRI_SELECTED: u8 = 8
+
+/// One draw call.
+pub struct Part {
+    /// Position in the scene, or NONE.
+    pub material: u64
+    pub vertices: Vec<Vertex>
+    pub indices: Vec<u32>
+    /// Empty after simplifying or optimising.
+    pub flags: Vec<u8>
+}
+
+pub struct Model { pub parts: Vec<Part> }
+
+/// Updates UVs that are out of date first. `used` has a flag per object.
+pub fn Model.new(mut scene: Scene, used: [bool]) -> Model needs { Native, std.tasks.Tasks } {
+    let model = Model { parts: [] }
+    // Objects without a material come first.
+    let part_of: Vec<u64> = Vec.filled(scene.materials.len() + 1, NONE)
+    let wanted: Vec<bool> = Vec.filled(scene.materials.len() + 1, false)
+    for o in 0..scene.objects.len() {
+        if !used[o] { continue }
+        for face in scene.objects[o].mesh.faces { wanted[if face.material == NONE { 0 } else { face.material + 1 }] = true }
+    }
+    for i in 0..wanted.len() {
+        if !wanted[i] { continue }
+        part_of[i] = model.parts.len()
+        model.parts.push(Part { material: if i == 0 { NONE } else { i - 1 }, vertices: [], indices: [], flags: [] })
+    }
+    for o in 0..scene.objects.len() {
+        if !used[o] { continue }
+        scene.objects[o].mesh.update_uv(scene.strips)
+        let skin: Vec<Skin> = if scene.objects[o].root != NONE { skin_object(scene, scene.objects[o]) } else { [] }
+        add_mesh(mut model, scene.objects[o].mesh, part_of, skin)
+    }
+    for p in 0..model.parts.len() {
+        let material = model.parts[p].material
+        if material != NONE && scene.materials[material].maps[MAP_NORMAL] != NONE { model.parts[p].add_tangents() }
+    }
+    if scene.shadow > 0.0 { shade_vertices(scene, mut model, scene.shadow, scene.shadow_reach) }
+    model
+}
+
+priv fn add_mesh(mut model: Model, mesh: Mesh, part_of: Vec<u64>, skin: Vec<Skin>) {
+    let normals = mesh.normals()
+    let crown = mesh.crown()
+    for f in 0..mesh.faces.len() {
+        let face = mesh.faces[f]
+        let p = part_of[if face.material == NONE { 0 } else { face.material + 1 }]
+        let corners = mesh.triangulate(f)
+        for t in 0..corners.len() / 3 {
+            let flags: u8 = if face.selected { TRI_SELECTED } else { 0 }
+            for i in 0..3u64 {
+                let a = corners[3 * t + i]
+                if (a + 1) % face.count == corners[3 * t + (i + 1) % 3] { flags |= 1u8 << i.to_u8() }
+                let corner = mesh.corners[face.first + a]
+                let vertex = Vertex {
+                    position: mesh.verts[corner.vertex]
+                    normal: normals[face.first + a]
+                    uv: corner.uv
+                    tangent: [0.0, 0.0, 0.0, 0.0]
+                    shade: 1.0
+                    skin: if skin.is_empty() { no_skin() } else { skin[corner.vertex] }
+                }
+                if face.card == .Round && crown is .Some(k) {
+                    // Little light reaches the inside of a tree.
+                    let d = sub(vertex.position, k.center)
+                    let out = length(v3(d.x / k.half.x, d.y / k.half.y, d.z / k.half.z))
+                    vertex.shade = 0.4 + 0.6 * clamp((out - 0.25) / 0.6, 0.0, 1.0)
+                }
+                model.parts[p].indices.push(model.parts[p].vertices.len().to_u32())
+                model.parts[p].vertices.push(vertex)
+            }
+            model.parts[p].flags.push(flags)
+        }
+    }
+}
+
+/// Works out tangents the way every normal map tool does (MikkTSpace). Needs a
+/// part that shares no vertices yet.
+pub fn Part.add_tangents(mut part: Part) needs { Native } {
+    let corners: Vec<f32> = Vec.with_capacity(8 * part.vertices.len())
+    for v in part.vertices {
+        for value in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y] { corners.push(value) }
+    }
+    let out: Vec<f32> = Vec.filled(4 * part.vertices.len(), 0.0)
+    Native.tangents(corners, mut out)
+    for i in 0..part.vertices.len() { part.vertices[i].tangent = [out[4 * i], out[4 * i + 1], out[4 * i + 2], out[4 * i + 3]] }
+}
+
+pub fn Model.triangles(model: Model) -> u64 {
+    let sum: u64 = 0
+    for part in model.parts { sum += part.indices.len() / 3 }
+    sum
+}
+pub fn Model.vertices(model: Model) -> u64 {
+    let sum: u64 = 0
+    for part in model.parts { sum += part.vertices.len() }
+    sum
+}
+pub fn Model.bounds(model: Model) -> Bounds {
+    let bounds = no_bounds()
+    for part in model.parts {
+        for v in part.vertices { bounds.add(v.position) }
+    }
+    bounds
+}
+
+// ---- Sharing equal things ----
+
+/// Zero and minus zero count as the same.
+pub fn bits(value: f32) -> u32 { (value + 0.0).to_bits() }
+pub fn hash3(start: u32, v: Vec3) -> u32 { hash(hash(hash(start ^ bits(v.x)) ^ bits(v.y)) ^ bits(v.z)) }
+pub fn same3(a: Vec3, b: Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+pub fn same2(a: Vec2, b: Vec2) -> bool { a.x == b.x && a.y == b.y }
+
+/// For every item, the first item that is the same. Takes a hash for each.
+pub fn first_equal(hashes: Vec<u32>, same: |u64, u64| -> bool) -> Vec<u64> {
+    let size: u64 = 16
+    while size < 2 * hashes.len() { size *= 2 }
+    let slots: Vec<u64> = Vec.filled(size, NONE)
+    let out: Vec<u64> = Vec.with_capacity(hashes.len())
+    for i in 0..hashes.len() {
+        let slot = hashes[i].to_u64() & (size - 1)
+        while slots[slot] != NONE {
+            let other = slots[slot]
+            if hashes[other] == hashes[i] && same(other, i) { break }
+            slot = (slot + 1) & (size - 1)
+        }
+        if slots[slot] == NONE { slots[slot] = i }
+        out.push(slots[slot])
+    }
+    out
+}
+
+priv fn same_vertex(a: Vertex, b: Vertex) -> bool {
+    same3(a.position, b.position) && same3(a.normal, b.normal) && same2(a.uv, b.uv) && a.tangent == b.tangent && a.shade == b.shade
+        && a.skin.joint == b.skin.joint && a.skin.weight == b.skin.weight
+}
+
+/// Puts vertices in the order that triangles use them, and drops the others.
+priv fn order_vertices(mut part: Part) {
+    let place: Vec<u32> = Vec.filled(part.vertices.len(), std.u32.MAX)
+    let vertices: Vec<Vertex> = []
+    for i in mut part.indices {
+        if place[i] == std.u32.MAX {
+            place[i] = vertices.len().to_u32()
+            vertices.push(part.vertices[i])
+        }
+        i = place[i]
+    }
+    part.vertices = vertices
+}
+
+/// Shares equal vertices and orders the data for the graphics chip.
+pub fn Model.optimize(mut model: Model) needs { Native } {
+    for p in 0..model.parts.len() {
+        let hashes: Vec<u32> = []
+        for v in model.parts[p].vertices { hashes.push(hash(hash3(hash3(0, v.position), v.normal) ^ bits(v.uv.x) ^ hash(bits(v.uv.y)))) }
+        let first = first_equal(hashes) { a, b => same_vertex(model.parts[p].vertices[a], model.parts[p].vertices[b]) }
+        let old = std.mem.replace(mut model.parts[p].indices, [])
+        let indices: Vec<u32> = []
+        for t in 0..old.len() / 3 {
+            let a = first[old[3 * t]]
+            let b = first[old[3 * t + 1]]
+            let c = first[old[3 * t + 2]]
+            // Triangles without any area cost work and show nothing.
+            let at = model.parts[p].vertices[a].position
+            let area = cross(sub(model.parts[p].vertices[b].position, at), sub(model.parts[p].vertices[c].position, at))
+            if dot(area, area) <= 0.0 { continue }
+            indices.push(a.to_u32())
+            indices.push(b.to_u32())
+            indices.push(c.to_u32())
+        }
+        model.parts[p].indices = move indices
+        model.parts[p].flags.clear()
+        if model.parts[p].indices.is_empty() { continue }
+        order_vertices(mut model.parts[p])
+        let count = std.ffi.CSize.from_u64(model.parts[p].vertices.len())
+        Native.optimize_cache(mut model.parts[p].indices, count)
+        order_vertices(mut model.parts[p])
+    }
+    model.parts.retain { part => !part.indices.is_empty() }
+}
+
+// ---- Fewer triangles ----
+
+const SIMPLIFY_ABSOLUTE: u32 = 4
+const SIMPLIFY_PRUNE: u32 = 8
+const SIMPLIFY_PERMISSIVE: u32 = 32
+const LOCK_PROTECT: u8 = 2
+const LOCK_PRIORITY: u8 = 4
+
+priv fn textured(scene: Scene, material: u64) -> bool {
+    if material == NONE { return false }
+    for map in scene.materials[material].maps {
+        if map != NONE { return true }
+    }
+    false
+}
+
+/// Lets small loose pieces disappear at a distance. Without a limit on the
+/// change, that could remove the whole model.
+priv fn prune(max_error: f32) -> u32 { if max_error < 0.5 { SIMPLIFY_PRUNE } else { 0 } }
+
+/// Two poses with every joint bent. Simplifying keeps these as well as the shape
+/// at rest, so rows of vertices that a limb needs to bend stay, though they look
+/// useless while it is straight.
+struct Bends { forward: Vec<Matrix>, sideways: Vec<Matrix> }
+
+priv fn bend_poses(scene: Scene) -> Bends {
+    let pose = rest_pose(scene)
+    for p in mut pose { p.turn = quat_from_degrees(v3(35.0, 0.0, 0.0)) }
+    let forward = pose_matrices(scene, pose)
+    for p in mut pose { p.turn = quat_from_degrees(v3(0.0, 0.0, 35.0)) }
+    Bends { forward, sideways: pose_matrices(scene, pose) }
+}
+
+priv fn push3(mut list: Vec<f32>, v: Vec3) {
+    list.push(v.x)
+    list.push(v.y)
+    list.push(v.z)
+}
+
+struct Simplified { indices: Vec<u32>, error: f32 }
+
+priv fn simplify(indices: Vec<u32>, positions: Vec<f32>, extra: Vec<f32>, weights: Vec<f32>, lock: Vec<u8>, triangles: u64, max_error: f32, options: u32) -> Simplified needs { Native } {
+    let out = Simplified { indices: Vec.filled(indices.len(), 0), error: 0.0 }
+    if indices.is_empty() { return out }
+    let per_vertex = std.ffi.CSize.from_u64(weights.len())
+    let target = std.ffi.CSize.from_u64(3 * triangles)
+    let left = Native.simplify(mut out.indices, indices, positions, extra, weights, per_vertex, lock, target, max_error, options, mut out.error)
+    out.indices.truncate(left.to_u64())
+    out
+}
+
+pub struct Reduced { pub model: Model, pub error: f32 }
+
+priv fn simplify_model(model: Model, scene: Scene, triangles: u64, max_error: f32) -> Reduced needs { Native } {
+    // All parts go through together, so no cracks open between materials.
+    let vertices: Vec<Vertex> = []
+    let part_of: Vec<u64> = []
+    let indices: Vec<u32> = []
+    let starts: Vec<u32> = []
+    for p in 0..model.parts.len() {
+        let base = vertices.len().to_u32()
+        starts.push(base)
+        for i in model.parts[p].indices { indices.push(i + base) }
+        for v in model.parts[p].vertices {
+            part_of.push(p)
+            vertices.push(v)
+        }
+    }
+    // Hard edges may be softened, but not borders between materials or between
+    // separate pieces of a texture.
+    let hashes: Vec<u32> = []
+    for v in vertices { hashes.push(hash3(0, v.position)) }
+    let spot = first_equal(hashes) { a, b => same3(vertices[a].position, vertices[b].position) }
+    let seam: Vec<bool> = Vec.filled(vertices.len(), false)
+    let border: Vec<bool> = Vec.filled(vertices.len(), false)
+    for v in 0..vertices.len() {
+        if part_of[v] != part_of[spot[v]] { border[spot[v]] = true }
+        if part_of[v] != part_of[spot[v]] || !same2(vertices[v].uv, vertices[spot[v]].uv) { seam[spot[v]] = true }
+    }
+    let lock: Vec<u8> = []
+    let skinned = false
+    for v in 0..vertices.len() {
+        let split = border[spot[v]] || (seam[spot[v]] && textured(scene, model.parts[part_of[v]].material))
+        lock.push(if split { LOCK_PROTECT } else { 0 })
+        skinned = skinned || vertices[v].skin.weight[0] > 0
+    }
+    // Normals, then the bent poses in units of the model's size.
+    let bend = 0.7 / (length(model.bounds().size()) + 1e-9)
+    let weights: Vec<f32> = if skinned { [0.5, 0.5, 0.5, bend, bend, bend, bend, bend, bend] } else { [0.5, 0.5, 0.5] }
+    let bends = bend_poses(scene)
+    let positions: Vec<f32> = []
+    let extra: Vec<f32> = []
+    for v in vertices {
+        push3(mut positions, v.position)
+        push3(mut extra, v.normal)
+        if skinned {
+            push3(mut extra, skin_point(bends.forward, v.skin, v.position))
+            push3(mut extra, skin_point(bends.sideways, v.skin, v.position))
+        }
+    }
+    let result = simplify(indices, positions, extra, weights, lock, triangles, max_error, SIMPLIFY_PERMISSIVE | prune(max_error))
+    let out = Model { parts: [] }
+    for part in model.parts { out.parts.push(Part { material: part.material, vertices: part.vertices.clone(), indices: [], flags: [] }) }
+    for t in 0..result.indices.len() / 3 {
+        let p = part_of[result.indices[3 * t]]
+        // Cannot happen while material borders are protected.
+        if part_of[result.indices[3 * t + 1]] != p || part_of[result.indices[3 * t + 2]] != p { continue }
+        for k in 0..3u64 { out.parts[p].indices.push(result.indices[3 * t + k] - starts[p]) }
+    }
+    Reduced { model: out, error: result.error }
+}
+
+/// Whether a point lies above or below a face.
+priv fn covers(mesh: Mesh, f: u64, normal: Vec3, p: Vec3) -> bool {
+    let face = mesh.faces[f]
+    let ax = normal.x.abs()
+    let ay = normal.y.abs()
+    let az = normal.z.abs()
+    let u: u64 = if ax > ay && ax > az { 1 } else { 0 }
+    let v: u64 = if az >= ax && az >= ay { 1 } else { 2 }
+    let inside = false
+    let b = mesh.at(face.first + face.count - 1)
+    for i in 0..face.count {
+        let a = mesh.at(face.first + i)
+        let av = axis_of(a, v)
+        let bv = axis_of(b, v)
+        let pv = axis_of(p, v)
+        if (av > pv) != (bv > pv) && axis_of(p, u) < (axis_of(b, u) - axis_of(a, u)) * (pv - av) / (bv - av) + axis_of(a, u) { inside = !inside }
+        b = a
+    }
+    inside
+}
+
+/// The face of `mesh` that best stands for a new triangle: near, and turned the
+/// same way.
+priv fn source_face(mesh: Mesh, centers: Vec<Vec3>, normals: Vec<Vec3>, center: Vec3, normal: Vec3) -> u64 {
+    let best: u64 = 0
+    let best_score = HUGE
+    for f in 0..mesh.faces.len() {
+        let turn = 1.0 - dot(normals[f], normal)
+        if turn >= 1.0 { continue }
+        let offset = sub(center, centers[f])
+        // Large faces with cuts can lie right below a point far from their centre.
+        if covers(mesh, f, normals[f], center) { offset = mul(normals[f], dot(offset, normals[f])) }
+        let score = dot(offset, offset) * (1.0 + 8.0 * turn * turn)
+        if score < best_score {
+            best_score = score
+            best = f
+        }
+    }
+    best
+}
+
+/// Continues a face's texture to a point near it.
+priv fn extend_uv(mesh: Mesh, face: Face, normal: Vec3, p: Vec3) -> Vec2 {
+    // The widest triangle of the face describes its mapping best.
+    let a = mesh.at(face.first)
+    let e1 = zero3()
+    let e2 = zero3()
+    let widest: f32 = 0.0
+    let second = face.first + 1
+    let third = face.first + 2
+    for i in face.first + 1..face.first + face.count {
+        for j in i + 1..face.first + face.count {
+            let u = sub(mesh.at(i), a)
+            let v = sub(mesh.at(j), a)
+            let area = dot(normal, cross(u, v)).abs()
+            if area > widest {
+                widest = area
+                e1 = u
+                e2 = v
+                second = i
+                third = j
+            }
+        }
+    }
+    let from = mesh.corners[face.first].uv
+    if widest <= 1e-14 { return from }
+    let d = sub(p, a)
+    let area = dot(normal, cross(e1, e2))
+    let s = dot(normal, cross(d, e2)) / area
+    let t = dot(normal, cross(e1, d)) / area
+    let b = mesh.corners[second].uv
+    let c = mesh.corners[third].uv
+    v2(from.x + s * (b.x - from.x) + t * (c.x - from.x), from.y + s * (b.y - from.y) + t * (c.y - from.y))
+}
+
+struct SmallMesh { mesh: Mesh, error: f32 }
+
+/// Simplifies the bare shape, then puts materials and textures back on it. That
+/// keeps textures straight where simplifying finished triangles would tear or
+/// smear them at every seam.
+priv fn reduce_mesh(scene: Scene, mesh: Mesh, share: f32, max_error: f32, size: f32) -> SmallMesh needs { Native, std.tasks.Tasks } {
+    let indices: Vec<u32> = []
+    let lock: Vec<u8> = Vec.filled(mesh.verts.len(), 0)
+    let owner: Vec<u64> = Vec.filled(mesh.verts.len(), NONE)
+    let centers: Vec<Vec3> = []
+    let normals: Vec<Vec3> = []
+    for f in 0..mesh.faces.len() {
+        let face = mesh.faces[f]
+        centers.push(mesh.center(f))
+        normals.push(mesh.normal(f))
+        for c in mesh.triangulate(f) { indices.push(mesh.corners[face.first + c].vertex.to_u32()) }
+        for c in face.first..face.first + face.count {
+            let v = mesh.corners[c].vertex
+            if owner[v] != NONE {
+                let other = mesh.faces[owner[v]]
+                // Where materials meet.
+                if other.material != face.material || other.strip != face.strip { lock[v] = LOCK_PRIORITY }
+            }
+            owner[v] = f
+        }
+    }
+    let positions: Vec<f32> = []
+    let extra: Vec<f32> = []
+    let weights: Vec<f32> = []
+    for p in mesh.verts { push3(mut positions, p) }
+    if mesh.skinned {
+        let bends = bend_poses(scene)
+        for v in 0..mesh.verts.len() {
+            push3(mut extra, skin_point(bends.forward, mesh.skin[v], mesh.verts[v]))
+            push3(mut extra, skin_point(bends.sideways, mesh.skin[v], mesh.verts[v]))
+        }
+        weights = Vec.filled(6, 0.7 / (size + 1e-9))
+    }
+    let target = ((indices.len() / 3).to_f32() * share).to_u64()
+    let result = simplify(indices, positions, extra, weights, lock, target, max_error * size, SIMPLIFY_ABSOLUTE | prune(max_error))
+
+    let out = Mesh.new()
+    for p in mesh.verts { let _ = out.vertex(p) }
+    if mesh.skinned {
+        out.skinned = true
+        out.skin = mesh.skin.clone()
+    }
+    for t in 0..result.indices.len() / 3 {
+        let _ = out.face([result.indices[3 * t].to_u64(), result.indices[3 * t + 1].to_u64(), result.indices[3 * t + 2].to_u64()], Face {})
+    }
+    let list: Vec<u64> = Vec.from_fn(out.faces.len()) { f => f }
+    let sources = std.tasks.par_map(list) { f => source_face(mesh, centers, normals, out.center(f), out.normal(f)) }
+    for f in 0..out.faces.len() {
+        let source = mesh.faces[sources[f]]
+        out.faces[f].material = source.material
+        for c in out.faces[f].first..out.faces[f].first + 3 {
+            let uv = extend_uv(mesh, source, normals[sources[f]], out.at(c))
+            if source.strip != NONE { uv.y = clamp(uv.y, scene.strips[source.strip].top, scene.strips[source.strip].bottom) }
+            out.corners[c].uv = uv
+        }
+    }
+    out.remove_unused()
+    // Fewer faces meet at wider angles, so round shapes need a higher limit.
+    out.smooth_angle = least(mesh.smooth_angle * 1.6, 180.0)
+    out.uv_method = .Imported
+    out.uv_valid = true
+    SmallMesh { mesh: out, error: result.error }
+}
+
+/// Adds the parts of `from`, sharing draw calls where the material is the same.
+priv fn add_model(mut to: Model, move from: Model) {
+    for part in from.parts {
+        let known = NONE
+        for k in 0..to.parts.len() {
+            if to.parts[k].material == part.material { known = k }
+        }
+        if known == NONE {
+            to.parts.push(part.clone())
+            continue
+        }
+        let base = to.parts[known].vertices.len().to_u32()
+        for v in part.vertices { to.parts[known].vertices.push(v) }
+        for i in part.indices { to.parts[known].indices.push(i + base) }
+    }
+}
+
+/// Fewer leaves, each a little larger, look better than leaves with fewer
+/// corners, so cards are thinned out and the solid shape is simplified.
+priv fn reduce_with_cards(scene: Scene, used: [bool], triangles: u64, max_error: f32) -> Reduced needs { Native, std.tasks.Tasks } {
+    let solid = scene.clone()
+    let cards = scene.clone()
+    let total: u64 = 0
+    let left: u64 = 0
+    for o in 0..scene.objects.len() {
+        if used[o] { total += scene.objects[o].mesh.triangles() }
+    }
+    let share = clamp(triangles.to_f32() / (if total > 0 { total } else { 1 }).to_f32(), 0.0, 1.0)
+    for o in 0..scene.objects.len() {
+        solid.objects[o].mesh.update_uv(solid.strips)
+        cards.objects[o].mesh = solid.objects[o].mesh.take_cards(share)
+        cards.objects[o].mesh.uv_valid = true
+        solid.objects[o].mesh.uv_valid = solid.objects[o].mesh.uv_method == .Imported
+        if used[o] { left += solid.objects[o].mesh.triangles() }
+    }
+    let out = if left > 0 { reduce(mut solid, used, (left.to_f32() * share).to_u64(), max_error) } else { Reduced { model: Model { parts: [] }, error: 0.0 } }
+    let leaves = Model.new(mut cards, used)
+    leaves.optimize()
+    add_model(mut out.model, move leaves)
+    out
+}
+
+priv fn reduce(mut scene: Scene, used: [bool], triangles: u64, max_error: f32) -> Reduced needs { Native, std.tasks.Tasks } {
+    // A texture painted for one model has to keep its own seams.
+    let painted = false
+    let total: u64 = 0
+    let bounds = no_bounds()
+    for o in 0..scene.objects.len() {
+        if !used[o] { continue }
+        if scene.objects[o].mesh.has_cards() { return reduce_with_cards(scene, used, triangles, max_error) }
+    }
+    for o in 0..scene.objects.len() {
+        if !used[o] { continue }
+        let mesh: view Mesh = scene.objects[o].mesh
+        total += mesh.triangles()
+        for p in mesh.verts { bounds.add(p) }
+        if mesh.uv_method != .Imported { continue }
+        for face in mesh.faces { painted = painted || textured(scene, face.material) }
+    }
+    if painted {
+        let full = Model.new(mut scene, used)
+        full.optimize()
+        let small = simplify_model(full, scene, triangles, max_error)
+        small.model.optimize()
+        return small
+    }
+    let size = if total > 0 { length(bounds.size()) } else { 1.0 }
+    for o in 0..scene.objects.len() {
+        if used[o] { scene.objects[o].mesh.update_uv(scene.strips) }
+    }
+    let out = Reduced { model: Model { parts: [] }, error: 0.0 }
+    for attempt in 0..6u64 {
+        // Each piece rounds up a little, so aim lower until the sum fits.
+        let share = triangles.to_f32() / (if total > 0 { total } else { 1 }).to_f32() * (1.0 - 0.1 * attempt.to_f32())
+        let copy = scene.clone()
+        let reached: f32 = 0.0
+        for o in 0..scene.objects.len() {
+            if !used[o] { continue }
+            let small = reduce_mesh(scene, scene.objects[o].mesh, share, max_error, size)
+            reached = most(reached, small.error)
+            copy.objects[o].mesh = std.mem.replace(mut small.mesh, Mesh.new())
+        }
+        out.model = Model.new(mut copy, used)
+        out.model.optimize()
+        out.error = reached / (if size > 0.0 { size } else { 1.0 })
+        if out.model.triangles() <= triangles || reached >= 0.9 * max_error * size { break }
+    }
+    out
+}
+
+/// A version with fewer triangles, optimised. May stop above the target when
+/// going lower would move the surface by more than `max_error`, a fraction of
+/// the model's size.
+pub fn Model.reduced(scene: Scene, used: [bool], triangles: u64, max_error: f32) -> Reduced needs { Native, std.tasks.Tasks } {
+    // Every version uses the weights of the full shape, or they would bend
+    // differently and jump when one replaces another.
+    let fixed = scene.clone()
+    for o in 0..fixed.objects.len() {
+        if !used[o] || fixed.objects[o].root == NONE { continue }
+        let skin = skin_object(fixed, fixed.objects[o])
+        fixed.objects[o].mesh.skinned = true
+        fixed.objects[o].mesh.skin = move skin
+    }
+    reduce(mut fixed, used, triangles, max_error)
+}
+
+/// Moves the model from its rest pose, with a matrix per joint.
+pub fn Model.pose(mut model: Model, joints: Vec<Matrix>) {
+    for part in mut model.parts {
+        for v in mut part.vertices {
+            let tangent = normalize(skin_direction(joints, v.skin, v3(v.tangent[0], v.tangent[1], v.tangent[2])))
+            v.position = skin_point(joints, v.skin, v.position)
+            v.normal = normalize(skin_direction(joints, v.skin, v.normal))
+            v.tangent = [tangent.x, tangent.y, tangent.z, v.tangent[3]]
+        }
+    }
+}
+
+// ---- Collision ----
+
+/// The furthest of some points in each of 26 directions.
+priv fn hull_corners(points: [Vec3], tolerance: f32) -> Vec<Vec3> {
+    let corners: Vec<Vec3> = []
+    if points.len() == 0 { return corners }
+    for i in 0..27u64 {
+        if i == 13 { continue }
+        // Slightly uneven, so that ties break the same way everywhere.
+        let d = v3((i % 3).to_f32() - 1.0, ((i / 3 % 3).to_f32() - 1.0) * 1.001, ((i / 9).to_f32() - 1.0) * 1.002)
+        let best = points[0]
+        for p in points {
+            if dot(p, d) > dot(best, d) { best = p }
+        }
+        let known = false
+        for c in corners { known = known || length(sub(c, best)) <= tolerance }
+        if !known { corners.push(best) }
+    }
+    corners
+}
+
+/// A closed, convex mesh around the points, with at most 26 corners.
+pub fn convex_hull(points: [Vec3]) -> Mesh fails { Fail } {
+    let bounds = no_bounds()
+    for p in points { bounds.add(p) }
+    let size = if points.len() > 0 { length(bounds.size()) } else { 0.0 }
+    let tolerance = 1e-4 * size
+    let corner = hull_corners(points, tolerance)
+    let count = corner.len()
+    // Start from the largest tetrahedron, then add the other corners.
+    let start: [u64; 4] = [0, 0, 0, 0]
+    let largest: f32 = 0.0
+    for a in 0..count {
+        for b in a + 1..count {
+            for c in b + 1..count {
+                let up = cross(sub(corner[b], corner[a]), sub(corner[c], corner[a]))
+                for d in c + 1..count {
+                    let volume = dot(sub(corner[d], corner[a]), up)
+                    if volume.abs() > largest {
+                        largest = volume.abs()
+                        start = if volume < 0.0 { [a, b, c, d] } else { [a, c, b, d] }
+                    }
+                }
+            }
+        }
+    }
+    if largest <= 1e-6 * size * size * size { fail Fail { msg: "the shape is flat, so it has no collision hull; use collision 'box' or 'none'" } }
+    let faces: Vec<[u64; 3]> = [
+        [start[0], start[1], start[2]], [start[0], start[3], start[1]], [start[1], start[3], start[2]], [start[2], start[3], start[0]]
+    ]
+    for p in 0..count {
+        let edge: Vec<bool> = Vec.filled(count * count, false)
+        let outside = false
+        let kept: Vec<[u64; 3]> = []
+        for t in faces {
+            let normal = normalize(cross(sub(corner[t[1]], corner[t[0]]), sub(corner[t[2]], corner[t[0]])))
+            if dot(normal, sub(corner[p], corner[t[0]])) > tolerance {
+                outside = true
+                for k in 0..3u64 { edge[t[k] * count + t[(k + 1) % 3]] = true }
+            } else { kept.push(t) }
+        }
+        if outside {
+            for a in 0..count {
+                for b in 0..count {
+                    if edge[a * count + b] && !edge[b * count + a] { kept.push([a, b, p]) }
+                }
+            }
+        }
+        faces = move kept
+    }
+    let out = Mesh.new()
+    for p in corner { let _ = out.vertex(p) }
+    for t in faces { let _ = out.face([t[0], t[1], t[2]], Face {}) }
+    out.remove_unused()
+    out
+}
+
+test "a hull closes around its points" {
+    let hull = convex_hull(shape_icosphere(1.0, 2).verts)?
+    let check = hull.check()
+    assert check.open_edges == 0 && check.bad_edges == 0 && check.volume > 2.5 && check.volume < 4.19
+    assert convex_hull(shape_box(v3(1.0, 2.0, 3.0)).verts)?.check().volume == 6.0
+    let message = try { convex_hull(shape_plane(1.0, 1.0).verts)?; "" } catch { Fail { msg } => msg }
+    assert message.contains("flat")
+}
+
+test "fewer triangles keep the shape" {
+    provide { Native, std.tasks.PoolTasks } {
+        let scene = Scene.new()
+        let _ = scene.add_object("ball", shape_icosphere(1.0, 4))
+        let full = Model.new(mut scene, [true])
+        assert full.triangles() == 5120
+        full.optimize()
+        // One per corner of the shape, and some more along texture seams.
+        assert full.vertices() >= 2562 && full.vertices() < 3200
+        let small = Model.reduced(scene, [true], 1000, 0.1)
+        assert small.model.triangles() <= 1000 && small.model.triangles() > 500
+        assert length(small.model.bounds().size()) > 3.4
+    }
+}

@@ -1,0 +1,401 @@
+/// Sketch see-through images: leaves, needles, grass, cracks, stains, markings.
+namespace g3d
+
+@derive(Copy, Eq)
+pub enum CutoutPattern { Leaves, Needles, Grass, Cracks, Stain, Stripes, Arrow }
+
+@derive(Copy)
+pub struct Cutout {
+    pub pattern: CutoutPattern
+    pub color: u32
+    pub color2: u32
+    pub roughness: f32
+    /// Paint that has come off stripes and arrows.
+    pub wear: f32
+    pub seed: u64
+    /// Other plants, for the lower half of the image.
+    pub other: Option<CutoutPattern>
+    pub other_color: u32
+    pub other_color2: u32
+}
+
+/// Different drawings along each side of the image: 2 for plants, 1 for others.
+pub fn CutoutPattern.cells(pattern: CutoutPattern) -> u64 {
+    match pattern {
+        .Leaves | .Needles | .Grass => 2
+        _ => 1
+    }
+}
+
+@derive(Copy)
+struct Ink { color: Vec3, nx: f32, ny: f32, light: f32, cover: f32, mark: u32 }
+
+/// One drawing, larger than its cell so that edges come out smooth. X goes right
+/// and Y up, both from 0 to 1.
+struct Sketch { inks: Vec<Ink>, size: u64, color: Vec3, color2: Vec3, random: u32, strokes: u32 }
+
+priv fn Sketch.between(mut d: Sketch, low: f32, high: f32) -> f32 { low + (high - low) * random_unit(mut d.random) }
+
+priv fn toward(from: Vec2, degrees: f32, length: f32) -> Vec2 {
+    v2(from.x + sin(radians(degrees)) * length, from.y + cos(radians(degrees)) * length)
+}
+
+@derive(Copy, Eq)
+enum StrokeKind { Leaf, Blade, Needle, Stem, Crack }
+
+priv fn stroke_width(kind: StrokeKind, s: f32) -> f32 {
+    match kind {
+        .Leaf => sin(PI * s.pow(0.75)) * (1.0 - 0.25 * s)
+        .Blade => most(1.0 - s, 0.0).pow(0.6)
+        .Needle => 1.0 - 0.6 * s
+        .Crack => 1.0 - 0.85 * s
+        .Stem => 1.0 - 0.5 * s
+    }
+}
+
+priv fn Sketch.index(d: Sketch, x: f32, y: f32) -> u64 {
+    let px = (x * d.size.to_f32()).floor()
+    let py = (y * d.size.to_f32()).floor()
+    let margin = (d.size / 64).to_f32()
+    let end = d.size.to_f32() - margin
+    if !(px >= margin && py >= margin && px < end && py < end) { return NONE }
+    py.to_u64() * d.size + px.to_u64()
+}
+
+/// How one dot of a stroke looks: the mix of the two colours, the light, and how
+/// far it leans to the side.
+@derive(Copy)
+struct Touch { mix: f32, side: f32, light: f32 }
+
+priv fn touch_at(kind: StrokeKind, s: f32, across: f32, tone: f32) -> Touch {
+    match kind {
+        .Leaf => {
+            // A pale rib in the middle, side veins, and two halves that fold up.
+            let vein = sin((s * 7.0 - across.abs() * 1.4) * PI).abs()
+            let mix = tone + 0.25 * (s - 0.5)
+            if vein < 0.35 { mix += 0.18 * (1.0 - vein) }
+            if across.abs() < 0.07 { mix += 0.3 }
+            Touch { mix, side: if across < 0.0 { -0.35 } else { 0.35 }, light: 0.88 + 0.12 * vein }
+        }
+        .Blade => Touch { mix: tone + 0.45 * s, side: 0.5 * across, light: 0.45 + 0.55 * clamp(s * 2.5, 0.0, 1.0) }
+        .Crack => Touch { mix: tone, side: -0.7 * across, light: 0.55 + 0.45 * across.abs() }
+        _ => Touch { mix: tone, side: 0.6 * across, light: 1.0 }
+    }
+}
+
+/// Draws along a curve that bends towards `middle`. `tone` mixes the two
+/// colours; `half` is half the width.
+priv fn Sketch.stroke(mut d: Sketch, kind: StrokeKind, from: Vec2, middle: Vec2, to: Vec2, half: f32, tone: f32) {
+    let long = (middle.x - from.x).hypot(middle.y - from.y) + (to.x - middle.x).hypot(to.y - middle.y)
+    let steps = (long * d.size.to_f32() * 1.5).to_u64() + 2
+    d.strokes += 1
+    let id = d.strokes
+    let pixel = 1.0 / d.size.to_f32()
+    // First the shade that leaves cast on what is below.
+    for pass in (if kind == .Leaf { 0u64 } else { 1u64 })..2 {
+        for i in 0..=steps {
+            let s = i.to_f32() / steps.to_f32()
+            let p = on_curve(from, middle, to, s)
+            let tx = (1.0 - s) * (middle.x - from.x) + s * (to.x - middle.x)
+            let ty = (1.0 - s) * (middle.y - from.y) + s * (to.y - middle.y)
+            let tl = tx.hypot(ty) + 1e-9
+            tx /= tl
+            ty /= tl
+            let width = half * stroke_width(kind, s)
+            let reach = if pass == 1 { width } else { width + 0.012 }
+            let along = if kind == .Leaf { 0.5 * (s - 0.35) } else { 0.0 }
+            let off = -reach
+            while off <= reach {
+                let at = d.index(p.x + ty * off, p.y - tx * off)
+                if at == NONE {
+                    off += 0.6 * pixel
+                    continue
+                }
+                if pass == 0 {
+                    if d.inks[at].cover > 0.0 && d.inks[at].mark != id { d.inks[at].light *= 0.72 }
+                    d.inks[at].mark = id
+                } else {
+                    let t = touch_at(kind, s, if half > 0.0 { off / half } else { 0.0 }, tone)
+                    let mark = d.inks[at].mark
+                    d.inks[at] = Ink {
+                        color: mix3(d.color, d.color2, clamp(t.mix, 0.0, 1.0))
+                        nx: ty * t.side + tx * along, ny: -tx * t.side + ty * along, light: t.light, cover: 1.0, mark
+                    }
+                }
+                off += 0.6 * pixel
+            }
+        }
+    }
+}
+
+/// The point part of the way along the same kind of curve.
+priv fn on_curve(from: Vec2, middle: Vec2, to: Vec2, s: f32) -> Vec2 {
+    let a = (1.0 - s) * (1.0 - s)
+    let b = 2.0 * s * (1.0 - s)
+    let c = s * s
+    v2(a * from.x + b * middle.x + c * to.x, a * from.y + b * middle.y + c * to.y)
+}
+
+priv fn Sketch.leaf(mut d: Sketch, at: Vec2, degrees: f32, long: f32) {
+    let end = toward(at, degrees + d.between(-14.0, 14.0), long)
+    let tone = d.between(0.05, 0.65)
+    let half = long * d.between(0.24, 0.3)
+    d.stroke(.Leaf, at, toward(at, degrees, long * 0.5), end, half, tone)
+}
+
+priv fn Sketch.leaves(mut d: Sketch) {
+    let root = v2(0.5, 0.02)
+    let lean: [f32; 5] = [-46.0, 46.0, -24.0, 24.0, 0.0]
+    for i in 0..5u64 {
+        let angle = lean[i] + d.between(-7.0, 7.0)
+        let long = (if i == 4 { 0.74 } else if i > 1 { 0.62 } else { 0.44 }) * d.between(0.92, 1.05)
+        let middle = toward(root, angle * 0.7, long * 0.5)
+        let end = toward(root, angle, long)
+        d.stroke(.Stem, root, middle, end, 0.007, 0.1)
+        let count: u64 = if i > 1 { 10 } else { 8 }
+        for k in 0..count {
+            let s = 0.25 + 0.7 * k.to_f32() / (count - 1).to_f32()
+            let turn = (if k % 2 == 1 { 1.0 } else { -1.0 }) * d.between(38.0, 68.0)
+            let size = d.between(0.15, 0.2) * (1.1 - 0.25 * s)
+            d.leaf(on_curve(root, middle, end, s), angle + turn, size)
+        }
+        d.leaf(end, angle, 0.17)
+    }
+}
+
+priv fn Sketch.twig(mut d: Sketch, from: Vec2, degrees: f32, long: f32) {
+    let middle = toward(from, degrees - 4.0, long * 0.5)
+    let end = toward(from, degrees, long)
+    let count = (long * 110.0).to_u64() * 2
+    let thin = most(0.0055, 2.0 / d.size.to_f32())
+    for k in 0..count {
+        let s = k.to_f32() / count.to_f32()
+        let side: f32 = if k % 2 == 1 { 1.0 } else { -1.0 }
+        let at = on_curve(from, middle, end, s)
+        let angle = degrees + side * d.between(35.0, 60.0)
+        let size = d.between(0.055, 0.085) * (1.1 - 0.5 * s)
+        let tip = toward(at, angle, size)
+        let tone = d.between(0.0, 0.8)
+        d.stroke(.Needle, at, on_curve(at, at, tip, 0.7), tip, thin, tone)
+    }
+    d.stroke(.Stem, from, middle, end, 0.006, 0.0)
+}
+
+priv fn Sketch.needles(mut d: Sketch) {
+    let root = v2(0.5, 0.02)
+    let middle = v2(0.5 + d.between(-0.05, 0.05), 0.5)
+    let end = v2(0.5, 0.86)
+    d.stroke(.Stem, root, middle, end, 0.011, 0.0)
+    for k in 0..14u64 {
+        let s = 0.08 + 0.84 * k.to_f32() / 13.0
+        let side: f32 = if k % 2 == 1 { 1.0 } else { -1.0 }
+        let long = d.between(0.42, 0.5) * (1.05 - 0.75 * s)
+        let degrees = side * d.between(48.0, 62.0)
+        d.twig(on_curve(root, middle, end, s), degrees, long)
+    }
+    d.twig(on_curve(root, middle, end, 0.5), 0.0, 0.42)
+}
+
+priv fn Sketch.grass(mut d: Sketch) {
+    for k in 0..26u64 {
+        // Tall blades behind, short ones in front.
+        let height = 0.95 - 0.5 * k.to_f32() / 25.0 * d.between(0.7, 1.0)
+        let from = v2(0.5 + d.between(-0.3, 0.3), 0.0)
+        let lean = (from.x - 0.5) * 55.0 + d.between(-14.0, 14.0)
+        let tone = d.between(0.0, 0.45)
+        let half = d.between(0.013, 0.021)
+        d.stroke(.Blade, from, toward(from, lean * 0.3, height * 0.6), toward(from, lean, height), half, tone)
+    }
+}
+
+priv fn Sketch.crack(mut d: Sketch, start: Vec2, degrees: f32, long: f32, half: f32, depth: u64) {
+    let from = start
+    let angle = degrees
+    for i in 0..5u64 {
+        angle += d.between(-38.0, 38.0)
+        let to = toward(from, angle, long / 5.0)
+        let left = 1.0 - i.to_f32() / 5.0
+        d.stroke(.Crack, from, on_curve(from, from, to, 0.7), to, half * (0.25 + 0.75 * left), 0.0)
+        if depth > 0 && random_unit(mut d.random) < 0.55 {
+            let side: f32 = if random_unit(mut d.random) < 0.5 { -1.0 } else { 1.0 }
+            let turn = side * d.between(35.0, 70.0)
+            d.crack(to, angle + turn, long * 0.45 * left + 0.05, half * 0.6 * left, depth - 1)
+        }
+        from = to
+    }
+}
+
+priv fn Sketch.cracks(mut d: Sketch) {
+    let turn = d.between(0.0, 360.0)
+    for i in 0..4u64 {
+        let long = d.between(0.38, 0.5)
+        let angle = turn + i.to_f32() * 90.0 + d.between(-25.0, 25.0)
+        d.crack(v2(0.5, 0.5), angle, long, 0.013, 2)
+    }
+}
+
+priv fn two_layers(x: f32, y: f32, scale: f32, seed: i64) -> f32 {
+    0.6 * noise(v3(x * scale, y * scale, 0.5), seed) + 0.4 * noise(v3(x * scale * 2.7, y * scale * 2.7, 0.5), seed + 1)
+}
+
+priv fn in_arrow(x: f32, y: f32) -> bool {
+    if y > 0.52 { return y < 0.92 && (x - 0.5).abs() < 0.36 * (0.92 - y) / 0.4 }
+    y > 0.08 && (x - 0.5).abs() < 0.13
+}
+
+/// Patterns that cover an area instead of following lines.
+priv fn area_ink(o: Cutout, x: f32, y: f32, color: Vec3, color2: Vec3) -> Ink {
+    let seed = o.seed.to_i64()
+    let grain = two_layers(x, y, 9.0, seed + 5)
+    let mix: f32 = 0.0
+    let cover: f32 = 0.0
+    if o.pattern == .Stain {
+        // Thick at the top, running down in streaks.
+        let streak = 0.5 + 0.35 * noise(v3(x * 9.0, y * 1.2, 0.0), seed) + 0.35 * noise(v3(x * 31.0, y * 2.0, 0.0), seed + 9)
+        let edge = clamp(least(x, 1.0 - x) * 4.0, 0.0, 1.0) * clamp((1.0 - y) * 12.0, 0.0, 1.0)
+        let down = clamp((y - 0.05) * 1.5 + 0.75 * (streak - 0.5), 0.0, 1.0)
+        cover = 0.85 * edge * clamp(down * (0.7 + 0.7 * streak) + 0.35 * grain * down, 0.0, 1.0)
+        mix = clamp(0.5 + grain, 0.0, 1.0)
+    } else {
+        let inside = o.pattern == .Stripes || in_arrow(x, y)
+        let chips = 0.5 + 0.5 * two_layers(x, y, 14.0, seed)
+        let border = least(least(x, 1.0 - x), least(y, 1.0 - y)) * 8.0
+        if inside && border > 0.1 && chips + 0.1 * clamp(border, 0.0, 1.0) > 0.25 + 0.5 * o.wear { cover = 1.0 }
+        let along = (x + y) * 4.0
+        if o.pattern == .Stripes && along - along.floor() >= 0.5 { mix = 1.0 }
+    }
+    Ink { color: mix3(color, color2, mix), nx: 0.0, ny: 0.0, light: 1.0 + 0.12 * grain, cover, mark: 0 }
+}
+
+priv fn Sketch.area(mut d: Sketch, o: Cutout) needs { std.tasks.Tasks } {
+    let size = d.size
+    let color = d.color
+    let color2 = d.color2
+    let list: Vec<u64> = Vec.from_fn(size) { y => y }
+    let rows = std.tasks.par_map(list) { py =>
+        let row: Vec<Ink> = Vec.with_capacity(size)
+        for px in 0..size { row.push(area_ink(o, (px.to_f32() + 0.5) / size.to_f32(), (py.to_f32() + 0.5) / size.to_f32(), color, color2)) }
+        row
+    }
+    d.inks.clear()
+    for row in rows { d.inks.append_copy(row) }
+}
+
+/// Copies colours outwards into the empty space, which shows up at the edges
+/// when a texture is filtered or shrunk.
+priv fn PictureSet.bleed(mut set: PictureSet, size: u64) {
+    let filled: Vec<bool> = Vec.filled(size * size, false)
+    let edge: Vec<u64> = []
+    for i in 0..size * size {
+        if set.color.pixels[4 * i + 3] > 0 {
+            filled[i] = true
+            edge.push(i)
+        }
+    }
+    while !edge.is_empty() {
+        let next: Vec<u64> = []
+        for from in edge {
+            let x = from % size
+            let y = from / size
+            for to in [if x + 1 < size { from + 1 } else { NONE }, if x > 0 { from - 1 } else { NONE }, if y + 1 < size { from + size } else { NONE }, if y > 0 { from - size } else { NONE }] {
+                if to == NONE || filled[to] { continue }
+                filled[to] = true
+                for k in 0..3u64 {
+                    set.color.pixels[4 * to + k] = set.color.pixels[4 * from + k]
+                    set.normal.pixels[4 * to + k] = set.normal.pixels[4 * from + k]
+                    set.surface.pixels[4 * to + k] = set.surface.pixels[4 * from + k]
+                }
+                next.push(to)
+            }
+        }
+        edge = move next
+    }
+}
+
+priv fn rgb(color: u32) -> Vec3 {
+    v3(((color >> 16) & 255).to_f32() / 255.0, ((color >> 8) & 255).to_f32() / 255.0, (color & 255).to_f32() / 255.0)
+}
+
+/// Shrinks a drawing into its cell of the images.
+priv fn Sketch.print(d: Sketch, mut set: PictureSet, left: u64, top: u64, cell: u64, fine: u64, roughness: f32) {
+    let size = set.color.width
+    for y in 0..cell {
+        for x in 0..cell {
+            let sum = zero3()
+            let nx: f32 = 0.0
+            let ny: f32 = 0.0
+            let cover: f32 = 0.0
+            for j in 0..fine * fine {
+                let row = d.size - 1 - (y * fine + j / fine)
+                let at = d.inks[row * d.size + x * fine + j % fine]
+                cover += at.cover
+                nx += at.nx * at.cover
+                ny += at.ny * at.cover
+                sum = add(sum, mul(at.color, at.light * at.cover))
+            }
+            let p = 4 * ((top + y) * size + left + x)
+            set.color.pixels[p + 3] = to_byte(cover / (fine * fine).to_f32())
+            if cover <= 0.0 { continue }
+            let n = normalize(v3(nx / cover, ny / cover, 1.0))
+            for k in 0..3u64 {
+                set.color.pixels[p + k] = to_byte(axis_of(sum, k) / cover)
+                set.normal.pixels[p + k] = to_byte(axis_of(n, k) * 0.5 + 0.5)
+            }
+            set.surface.pixels[p] = 255
+            set.surface.pixels[p + 1] = to_byte(roughness)
+        }
+    }
+}
+
+/// The drawings start at the middle of the bottom of their cell.
+pub fn cutout_pictures(name: str, o: Cutout, size: u64) -> PictureSet needs { std.tasks.Tasks } {
+    let cells = o.pattern.cells()
+    let cell = size / cells
+    let fine: u64 = if cell > 512 { 2 } else { 3 }
+    let set = PictureSet {
+        color: Picture.blank(set_name(name, "color"), size, size)
+        normal: Picture.blank(set_name(name, "normal"), size, size)
+        surface: Picture.blank(set_name(name, "surface"), size, size)
+    }
+    let across = cell * fine
+    let empty = Ink { color: zero3(), nx: 0.0, ny: 0.0, light: 0.0, cover: 0.0, mark: 0 }
+    let d = Sketch { inks: [], size: across, color: zero3(), color2: zero3(), random: 0, strokes: 0 }
+    for c in 0..cells * cells {
+        d.inks = Vec.filled(across * across, empty)
+        d.random = hash((o.seed * 97 + c).to_u32())
+        d.strokes = 0
+        let pattern = o.pattern
+        d.color = rgb(o.color)
+        d.color2 = rgb(o.color2)
+        if o.other is .Some(other) && c / cells > 0 {
+            pattern = other
+            d.color = rgb(o.other_color)
+            d.color2 = rgb(o.other_color2)
+        }
+        match pattern {
+            .Leaves => d.leaves()
+            .Needles => d.needles()
+            .Grass => d.grass()
+            .Cracks => d.cracks()
+            _ => d.area(o)
+        }
+        d.print(mut set, c % cells * cell, c / cells * cell, cell, fine, o.roughness)
+    }
+    set.bleed(size)
+    set
+}
+
+test "plants are see-through with solid colours around them" {
+    provide { std.tasks.PoolTasks } {
+        for pattern in [CutoutPattern.Leaves, CutoutPattern.Needles, CutoutPattern.Grass, CutoutPattern.Cracks, CutoutPattern.Stain, CutoutPattern.Stripes, CutoutPattern.Arrow] {
+            let o = Cutout { pattern, color: 0x40602a, color2: 0x8aa050, roughness: 0.7, wear: 0.2, seed: 3, other: .None, other_color: 0, other_color2: 0 }
+            let set = cutout_pictures("x", o, 64)
+            let solid: u64 = 0
+            for p in 0..4096u64 {
+                if set.color.pixels[4 * p + 3] > 127 { solid += 1 }
+                assert set.color.pixels[4 * p] > 0
+            }
+            assert solid > 60 && solid < 4000
+        }
+    }
+}

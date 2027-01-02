@@ -1,0 +1,561 @@
+/// Clips: moving joints over time, from keys or ready-made motions.
+namespace g3d
+
+pub const FRAMES_PER_SECOND: f32 = 30.0
+/// The longest clip that can be made.
+pub const CLIP_SECONDS: f32 = 120.0
+
+// ---- Tracks ----
+
+priv fn Clip.find_track(clip: Clip, joint: u64, channel: Channel) -> u64 {
+    for t in 0..clip.tracks.len() {
+        if clip.tracks[t].joint == joint && clip.tracks[t].channel == channel { return t }
+    }
+    NONE
+}
+
+/// Adds a key at the end of the track for this joint and channel.
+pub fn Clip.key(mut clip: Clip, joint: u64, channel: Channel, time: f32, value: [f32; 4]) {
+    let t = clip.find_track(joint, channel)
+    if t == NONE {
+        t = clip.tracks.len()
+        clip.tracks.push(Track { joint, channel, keys: [] })
+    }
+    clip.tracks[t].keys.push(Key { time, value })
+}
+
+pub fn Clip.turn(mut clip: Clip, joint: u64, time: f32, turn: Quat) { clip.key(joint, .Turn, time, [turn.x, turn.y, turn.z, turn.w]) }
+
+pub fn Clip.move_to(mut clip: Clip, joint: u64, time: f32, by: Vec3) { clip.key(joint, .Move, time, [by.x, by.y, by.z, 0.0]) }
+
+pub fn Clip.drop_track(mut clip: Clip, joint: u64, channel: Channel) {
+    let t = clip.find_track(joint, channel)
+    if t != NONE { let _ = clip.tracks.try_remove(t) }
+}
+
+priv fn as_quat(v: [f32; 4]) -> Quat { Quat { x: v[0], y: v[1], z: v[2], w: v[3] } }
+
+priv fn blend_keys(channel: Channel, a: Key, b: Key, time: f32) -> [f32; 4] {
+    let t = if b.time > a.time { clamp((time - a.time) / (b.time - a.time), 0.0, 1.0) } else { 1.0 }
+    if channel == .Turn {
+        let q = as_quat(a.value).blend(as_quat(b.value), t)
+        return [q.x, q.y, q.z, q.w]
+    }
+    let out = a.value
+    for i in 0..3u64 { out[i] = a.value[i] + t * (b.value[i] - a.value[i]) }
+    out
+}
+
+priv fn Track.sample(track: Track, time: f32) -> [f32; 4] {
+    // The keys around this moment.
+    let low: u64 = 0
+    let high = track.keys.len() - 1
+    while high > low + 1 {
+        let middle = (low + high) / 2
+        if track.keys[middle].time <= time { low = middle } else { high = middle }
+    }
+    if time <= track.keys[low].time { high = low }
+    blend_keys(track.channel, track.keys[low], track.keys[high], time)
+}
+
+/// Changes `pose` to what the clip does at a moment. Joints without a track stay
+/// as they are.
+pub fn Clip.sample(clip: Clip, time: f32, mut pose: Vec<Pose>) {
+    for t in clip.tracks {
+        if t.keys.is_empty() { continue }
+        let v = t.sample(time)
+        match t.channel {
+            .Turn => { pose[t.joint].turn = as_quat(v) }
+            .Move => { pose[t.joint].move_by = v3(v[0], v[1], v[2]) }
+            .Scale => { pose[t.joint].scale = v3(v[0], v[1], v[2]) }
+        }
+    }
+}
+
+pub fn Clip.matrices(clip: Clip, scene: Scene, time: f32) -> Vec<Matrix> {
+    let pose = rest_pose(scene)
+    clip.sample(time, mut pose)
+    pose_matrices(scene, pose)
+}
+
+/// The furthest any joint is, in metres, between the start and the end.
+pub fn Clip.jump(clip: Clip, scene: Scene) -> f32 {
+    let start = clip.matrices(scene, 0.0)
+    let end = clip.matrices(scene, clip.length)
+    let furthest: f32 = 0.0
+    for j in 0..scene.joints.len() {
+        // A bone's far end also shows how it turned.
+        let joint: view Joint = scene.joints[j]
+        let reach: f32 = 0.0
+        if joint.tail is .Some(tail) { reach = length(sub(tail, joint.at)) }
+        if reach <= 0.0 { reach = if joint.parent != NONE { length(sub(joint.at, scene.joints[joint.parent].at)) } else { 1.0 } }
+        let whole = Skin { joint: [j.to_u8(), 0, 0, 0], weight: [255, 0, 0, 0] }
+        for p in [joint.at, add(joint.at, v3(reach, 0.0, 0.0)), add(joint.at, v3(0.0, reach, 0.0)), add(joint.at, v3(0.0, 0.0, reach))] {
+            furthest = most(furthest, length(sub(skin_point(start, whole, p), skin_point(end, whole, p))))
+        }
+    }
+    furthest
+}
+
+/// Small enough that nobody sees the difference.
+priv fn close_enough(channel: Channel, a: [f32; 4], b: [f32; 4], size: f32) -> bool {
+    if channel == .Turn { return as_quat(a).angle(as_quat(b)) < 0.1 }
+    let limit = if channel == .Move { 2e-4 * size } else { 1e-3 }
+    (a[0] - b[0]).abs() <= limit && (a[1] - b[1]).abs() <= limit && (a[2] - b[2]).abs() <= limit
+}
+
+pub fn Track.is_rest(track: Track, size: f32) -> bool {
+    let rest: [f32; 4] = match track.channel {
+        .Turn => [0.0, 0.0, 0.0, 1.0]
+        .Move => [0.0, 0.0, 0.0, 0.0]
+        .Scale => [1.0, 1.0, 1.0, 0.0]
+    }
+    for k in track.keys {
+        if !close_enough(track.channel, k.value, rest, size) { return false }
+    }
+    true
+}
+
+/// A copy without the keys that make no visible difference. `size` is that of
+/// the model.
+pub fn Track.reduced(track: Track, size: f32) -> Track {
+    let out = Track { joint: track.joint, channel: track.channel, keys: [] }
+    let keys: view Vec<Key> = track.keys
+    if keys.is_empty() { return out }
+    out.keys.push(keys[0])
+    let still = true
+    for k in keys { still = still && close_enough(track.channel, k.value, keys[0].value, size) }
+    let from: u64 = 0
+    while !still && from + 1 < keys.len() {
+        // As far as a straight blend still passes by every key between.
+        let to = from + 1
+        let fits = true
+        while fits && to + 1 < keys.len() && to - from < 200 {
+            for k in from + 1..=to {
+                if !close_enough(track.channel, blend_keys(track.channel, keys[from], keys[to + 1], keys[k].time), keys[k].value, size) {
+                    fits = false
+                    break
+                }
+            }
+            if fits { to += 1 }
+        }
+        out.keys.push(keys[to])
+        from = to
+    }
+    out
+}
+
+// ---- Curves ----
+
+priv fn limited_slope(before: f32, after: f32) -> f32 {
+    if before * after <= 0.0 { 0.0 } else { 2.0 * before * after / (before + after) }
+}
+
+/// A smooth curve through (time, value) points that never swings past them. With
+/// `repeats` the slope at both ends is the same.
+pub fn curve(points: [Vec2], repeats: bool, time: f32) -> f32 {
+    let count = points.len()
+    if count > 0 && time >= points[count - 1].x { return points[count - 1].y }
+    if count < 2 || time <= points[0].x { return points[0].y }
+    let i: u64 = 0
+    while points[i + 1].x < time { i += 1 }
+    let slope: [f32; 2] = [0.0, 0.0]
+    let step = points[i + 1].x - points[i].x
+    let own = (points[i + 1].y - points[i].y) / step
+    for side in 0..2u64 {
+        let edge = if side == 1 { i + 2 >= count } else { i == 0 }
+        if edge && !repeats { continue }
+        // The piece before this point, and after it.
+        let before = if i + side == 0 { count - 2 } else { i + side - 1 }
+        let after = if i + side >= count - 1 { 0 } else { i + side }
+        slope[side] = limited_slope((points[before + 1].y - points[before].y) / (points[before + 1].x - points[before].x)
+            , (points[after + 1].y - points[after].y) / (points[after + 1].x - points[after].x))
+    }
+    let t = (time - points[i].x) / step
+    points[i].y + t * t * (3.0 - 2.0 * t) * own * step + step * t * (1.0 - t) * ((1.0 - t) * slope[0] - t * slope[1])
+}
+
+// ---- Bodies ----
+
+pub const HIPS: u64 = 0
+pub const SPINE: u64 = 1
+pub const CHEST: u64 = 2
+pub const NECK: u64 = 3
+pub const HEAD: u64 = 4
+/// The right one follows the left one, here and below.
+pub const ARM_L: u64 = 5
+pub const ELBOW_L: u64 = 7
+pub const HAND_L: u64 = 9
+pub const LEG_L: u64 = 11
+pub const KNEE_L: u64 = 13
+pub const FOOT_L: u64 = 15
+pub const ROLE_COUNT: u64 = 17
+
+pub fn role_name(role: u64) -> str {
+    let names = ["hips", "spine", "chest", "neck", "head", "arm_l", "arm_r", "elbow_l", "elbow_r", "hand_l", "hand_r", "leg_l", "leg_r", "knee_l", "knee_r", "foot_l", "foot_r"]
+    names[role].clone()
+}
+
+priv fn is_letter_or_digit(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+struct PlainName { name: str, side: u64 }
+
+/// A name without its side, in small letters. The side is 1 for left, 2 for
+/// right.
+priv fn plain_name(full: str) -> PlainName {
+    // "mixamorig:LeftArm"
+    let bytes: Vec<u8> = []
+    let all = std.bytes.of_str(full)
+    for c in all {
+        if c == 58 { bytes.clear() } else if is_letter_or_digit(c) { bytes.push(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    }
+    let name = std.Vec.into_str_lossy(bytes.clone())
+    if name.contains("left") { return PlainName { name: name.replace("left", ""), side: 1 } }
+    if name.contains("right") { return PlainName { name: name.replace("right", ""), side: 2 } }
+    let n = all.len()
+    if bytes.len() > 1 && n > 1 && !is_letter_or_digit(all[n - 2]) {
+        let last = all[n - 1]
+        let side: u64 = if last == 108 || last == 76 { 1 } else if last == 114 || last == 82 { 2 } else { 0 }
+        if side > 0 { return PlainName { name: name[0..name.len() - 1].clone(), side } }
+    }
+    PlainName { name, side: 0 }
+}
+
+/// Finds the parts of a body by the usual names of their joints; NONE if missing.
+pub fn Scene.find_roles(scene: Scene, root: u64) -> [u64; 17] {
+    // Best first. In many skeletons "leg" is the lower one, if there is an upper
+    // leg.
+    let known: Vec<(u64, Vec<str>)> = [
+        (HIPS, ["hips", "hip", "pelvis"])
+        , (SPINE, ["spine", "spine1", "spine01", "abdomen", "torso"])
+        , (CHEST, ["chest", "upperchest", "spine2", "spine02", "spine03", "spine3"])
+        , (NECK, ["neck", "neck01"])
+        , (HEAD, ["head"])
+        , (ARM_L, ["upperarm", "uparm", "arm"])
+        , (ELBOW_L, ["elbow", "forearm", "lowerarm"])
+        , (HAND_L, ["hand", "wrist"])
+        , (LEG_L, ["thigh", "upperleg", "upleg", "leg"])
+        , (KNEE_L, ["knee", "shin", "calf", "lowerleg", "leg"])
+        , (FOOT_L, ["foot", "ankle"])
+    ]
+    let roles: [u64; 17] = [NONE; 17]
+    let plain: Vec<PlainName> = []
+    for j in scene.joints { plain.push(plain_name(j.name)) }
+    for k in known {
+        let pair = k.0 >= ARM_L
+        for side in (if pair { 1u64 } else { 0u64 })..(if pair { 3u64 } else { 1u64 }) {
+            let role = k.0 + (if side == 2 { 1 } else { 0 })
+            for name in k.1 {
+                for j in 0..scene.joints.len() {
+                    if roles[role] != NONE { break }
+                    let taken = false
+                    for r in roles { taken = taken || r == j }
+                    if !taken && plain[j].side == side && plain[j].name == name && scene.is_under(j, root) { roles[role] = j }
+                }
+            }
+        }
+    }
+    roles
+}
+
+@derive(Copy)
+struct Leg {
+    /// Lengths, seen from the side.
+    thigh: f32
+    shin: f32
+    /// Angles at rest: 0 hangs down, forward is positive.
+    thigh_at: f32
+    shin_at: f32
+    hip: Vec3
+    ankle: Vec3
+    /// Of the sole; heel and toe compared with the ankle.
+    ground: f32
+    heel: f32
+    toe: f32
+}
+
+priv fn swing_angle(v: Vec3) -> f32 { std.f32.atan2(v.z, -v.y) }
+
+/// The part of the model that touches the ground tells how the foot rolls.
+priv fn measure_leg(scene: Scene, root: u64, hip: u64, knee: u64, foot: u64) -> Leg fails { Fail } {
+    let h: view Joint = scene.joints[hip]
+    let k: view Joint = scene.joints[knee]
+    let f: view Joint = scene.joints[foot]
+    let thigh = sub(k.at, h.at)
+    let shin = sub(f.at, k.at)
+    let out = Leg {
+        thigh: thigh.y.hypot(thigh.z), shin: shin.y.hypot(shin.z), thigh_at: swing_angle(thigh), shin_at: swing_angle(shin)
+        hip: h.at, ankle: f.at, ground: f.at.y, heel: 0.0, toe: 0.0
+    }
+    if out.thigh < 1e-5 || out.shin < 1e-5 || h.at.y <= f.at.y {
+        fail Fail { msg: "the legs must stand upright in the rest pose, from '${h.name}' down to '${f.name}'" }
+    }
+    let long = out.thigh + out.shin
+    out.heel = -0.05 * long
+    out.toe = 0.2 * long
+    if f.tail is .Some(tail) {
+        out.ground = least(f.at.y, tail.y)
+        out.toe = tail.z - f.at.z
+    }
+    let sole: Vec<Vec3> = []
+    for object in scene.objects {
+        if object.root != root { continue }
+        let skin = skin_object(scene, object)
+        for v in 0..object.mesh.verts.len() {
+            if scene.is_under(skin[v].joint[0].to_u64(), foot) { sole.push(object.mesh.verts[v]) }
+        }
+    }
+    if sole.is_empty() { return out }
+    out.ground = HUGE
+    for p in sole { out.ground = least(out.ground, p.y) }
+    out.heel = HUGE
+    out.toe = -HUGE
+    for p in sole {
+        if p.y >= out.ground + 0.04 * long { continue }
+        out.heel = least(out.heel, p.z - f.at.z)
+        out.toe = most(out.toe, p.z - f.at.z)
+    }
+    out
+}
+
+/// The ankle's place when the foot is pitched and still touches the ground. `at`
+/// is where the ankle would be with a flat foot.
+priv fn Leg.rolled(l: Leg, at: f32, pitch: f32, lift: f32) -> Vec3 {
+    let height = l.ankle.y - l.ground
+    let c = cos(pitch)
+    let s = sin(pitch)
+    let edge = if pitch < 0.0 { l.heel } else { l.toe }
+    // Where that edge of the sole ends up, seen from the ankle.
+    let down = -height * c - edge * s
+    let along = -height * s + edge * c
+    v3(l.ankle.x, l.ground - down + lift, at + edge - along)
+}
+
+priv fn Leg.reach(l: Leg, ankle: Vec3, hips_y: f32) -> f32 { (ankle.y - l.hip.y - hips_y).hypot(ankle.z - l.hip.z) / (l.thigh + l.shin) }
+
+/// The angles of the hip, knee and ankle, in that order.
+priv fn Leg.bend(l: Leg, ankle: Vec3, hips_y: f32, pitch: f32) -> Vec3 {
+    let to = sub(ankle, v3(ankle.x, l.hip.y + hips_y, l.hip.z))
+    let longest = (l.thigh + l.shin) * 0.9995
+    let shortest = (l.thigh - l.shin).abs() * 1.001 + 1e-6
+    let far = clamp(to.y.hypot(to.z), shortest, longest)
+    let at_hip = clamp((l.thigh * l.thigh + far * far - l.shin * l.shin) / (2.0 * l.thigh * far), -1.0, 1.0).acos()
+    // The knee points forward.
+    let thigh = swing_angle(to) + at_hip
+    let end = mul(normalize(v3(0.0, to.y, to.z)), far)
+    let shin = sub(end, v3(0.0, -cos(thigh) * l.thigh, sin(thigh) * l.thigh))
+    // Turning around X by an angle swings a bone back by the same.
+    let thigh_turn = l.thigh_at - thigh
+    let shin_turn = l.shin_at - swing_angle(shin)
+    v3(thigh_turn, shin_turn - thigh_turn, pitch - shin_turn)
+}
+
+priv fn about_x(angle: f32) -> Quat { quat_from_degrees(v3(angle * 180.0 / PI, 0.0, 0.0)) }
+
+@derive(Copy, Eq)
+pub enum Gait { Idle, Walk, Run }
+
+struct GaitStyle {
+    /// Share of the cycle a foot is on the ground.
+    stance: f32 = 1.0
+    /// Metres per cycle, for a leg of one metre.
+    stride: f32 = 0.0
+    /// Seconds, for a leg of one metre.
+    length: f32
+    /// How far behind the hips the foot is halfway, for a leg of one metre.
+    back: f32 = 0.0
+    bob: f32 = 0.0
+    lean: f32 = 0.0
+    twist: f32 = 0.0
+    swing: f32 = 0.0
+    elbow: f32
+    /// Over the cycle; degrees, and metres for a leg of one metre.
+    pitch: Vec<Vec2> = []
+    lift: Vec<Vec2> = []
+}
+
+priv fn style_of(gait: Gait) -> GaitStyle {
+    match gait {
+        .Idle => GaitStyle { length: 3.2, elbow: 14.0 }
+        .Walk => GaitStyle {
+            stance: 0.6, stride: 1.35, length: 1.2, back: 0.08, bob: 0.026, lean: 3.0, twist: 6.0, swing: 22.0, elbow: 20.0
+            pitch: [v2(0.0, -16.0), v2(0.09, 0.0), v2(0.36, 0.0), v2(0.6, 38.0), v2(0.68, 42.0), v2(0.86, -8.0), v2(0.95, -17.0), v2(1.0, -16.0)]
+            lift: [v2(0.0, 0.0), v2(0.6, 0.0), v2(0.76, 0.05), v2(0.9, 0.03), v2(1.0, 0.0)]
+        }
+        .Run => GaitStyle {
+            stance: 0.36, stride: 2.6, length: 0.78, back: 0.2, bob: 0.04, lean: 16.0, twist: 10.0, swing: 42.0, elbow: 85.0
+            pitch: [v2(0.0, -6.0), v2(0.06, 0.0), v2(0.2, 4.0), v2(0.36, 42.0), v2(0.5, 75.0), v2(0.72, 25.0), v2(0.92, -8.0), v2(1.0, -6.0)]
+            lift: [v2(0.0, 0.0), v2(0.36, 0.0), v2(0.62, 0.3), v2(0.84, 0.16), v2(1.0, 0.0)]
+        }
+    }
+}
+
+@derive(Copy)
+struct FootPlace { ankle: Vec3, pitch: f32 }
+
+/// The foot at a moment of its own cycle, which starts when the heel lands.
+priv fn GaitStyle.foot_at(style: GaitStyle, l: Leg, moment: f32, stride: f32) -> FootPlace {
+    if style.stance >= 1.0 { return FootPlace { ankle: l.ankle, pitch: 0.0 } }
+    let phase = moment - moment.floor()
+    let size = l.thigh + l.shin
+    let on = style.stance
+    let range = stride * on
+    let along = if phase < on { range * (0.5 - phase / on) } else {
+        // Leaves and lands at the speed of the ground, so nothing jerks.
+        let t = (phase - on) / (1.0 - on)
+        let slope = -stride * (1.0 - on)
+        let t2 = t * t
+        let t3 = t2 * t
+        range * (-0.5 * (2.0 * t3 - 3.0 * t2 + 1.0) + 0.5 * (3.0 * t2 - 2.0 * t3)) + slope * (t3 - 2.0 * t2 + t + t3 - t2)
+    }
+    let pitch = radians(curve(style.pitch, true, phase))
+    FootPlace { ankle: l.rolled(l.ankle.z + along - style.back * size, pitch, size * curve(style.lift, true, phase)), pitch }
+}
+
+priv fn GaitStyle.hips_height(style: GaitStyle, size: f32, phase: f32) -> f32 {
+    // Walking is highest over the standing foot, running in the air.
+    let top = if style.stance > 0.5 { style.stance / 2.0 } else { style.stance + (0.5 - style.stance) / 2.0 }
+    style.bob * size * cos(4.0 * PI * (phase - top))
+}
+
+/// Turns an arm from wherever the rest pose holds it down to the side.
+priv fn Clip.hang_arm(mut clip: Clip, scene: Scene, roles: [u64; 17], side: u64, swing: f32, elbow: f32, time: f32) {
+    let arm = roles[ARM_L + side]
+    let fore = roles[ELBOW_L + side]
+    let hand = roles[HAND_L + side]
+    if arm == NONE { return }
+    let a = scene.joints[arm].at
+    let out: f32 = if a.x < 0.0 { -1.0 } else { 1.0 }
+    let next = if fore != NONE { fore } else { hand }
+    let end = if next != NONE { scene.joints[next].at } else { scene.joints[arm].tail ?? a }
+    if next == NONE && scene.joints[arm].tail is .None { return }
+    let upper = quat_between(sub(end, a), v3(0.2 * out, -cos(swing), sin(swing)))
+    clip.turn(arm, time, upper)
+    if fore == NONE || (hand == NONE && scene.joints[fore].tail is .None) { return }
+    let f = scene.joints[fore].at
+    let lower = sub(if hand != NONE { scene.joints[hand].at } else { scene.joints[fore].tail ?? f }, f)
+    let bend = swing + elbow
+    // A bent arm comes in front of the body.
+    let whole = quat_between(upper.turn(lower), v3((0.08 - 0.25 * sin(elbow)) * out, -cos(bend), sin(bend)))
+    // The bend is known in the scene's axes, and has to be told in the arm's.
+    clip.turn(fore, time, upper.inverse().times(whole.times(upper)))
+}
+
+/// The chest turns against the legs, and the head looks ahead.
+priv fn Clip.turn_body(mut clip: Clip, style: GaitStyle, roles: [u64; 17], hips: u64, turn: f32, breath: f32, time: f32) {
+    let twist = style.twist * -cos(turn)
+    let roll = 0.25 * style.twist * sin(turn)
+    let spine = if roles[SPINE] == hips { NONE } else { roles[SPINE] }
+    // How far the neck has been turned.
+    let above = zero3()
+    let parts: f32 = if spine != NONE && roles[CHEST] != NONE { 2.0 } else { 1.0 }
+    for joint in [spine, roles[CHEST]] {
+        if joint == NONE { continue }
+        let d = v3((style.lean - 2.0 * breath) / parts, twist / parts, roll / parts)
+        above = add(above, d)
+        clip.turn(joint, time, quat_from_degrees(d))
+    }
+    let share: f32 = if roles[NECK] != NONE && roles[HEAD] != NONE { 0.5 } else { 1.0 }
+    for joint in [roles[NECK], roles[HEAD]] {
+        if joint != NONE { clip.turn(joint, time, quat_from_degrees(mul(above, -share))) }
+    }
+}
+
+pub struct MadeGait { pub clip: Clip, pub stride: f32 }
+
+/// A body with two legs that faces +Z. It moves on the spot and the game moves
+/// it. The length, and the metres of one cycle, are chosen when 0.
+pub fn Scene.make_gait(scene: Scene, root: u64, roles: [u64; 17], gait: Gait, wanted_length: f32, wanted_stride: f32, name: str) -> MadeGait fails { Fail } {
+    let style = style_of(gait)
+    let legs: Vec<Leg> = []
+    let has_legs = true
+    for r in LEG_L..ROLE_COUNT {
+        if roles[r] != NONE { continue }
+        has_legs = false
+        if gait != .Idle {
+            fail Fail { msg: "no joint for '${role_name(r)}' was found; tell which one it is with 'joints', like {\"${role_name(r)}\": \"name\"}" }
+        }
+    }
+    let size: f32 = 1.0
+    if has_legs {
+        for s in 0..2u64 { legs.push(measure_leg(scene, root, roles[LEG_L + s], roles[KNEE_L + s], roles[FOOT_L + s])?) }
+        size = legs[0].thigh + legs[0].shin
+    }
+    let hips = if roles[HIPS] != NONE { roles[HIPS] } else { root }
+    if has_legs && (!scene.is_under(roles[LEG_L], hips) || !scene.is_under(roles[LEG_L + 1], hips)) { hips = root }
+    // Longer legs swing more slowly.
+    let long = if wanted_length > 0.0 { wanted_length } else if gait == .Idle { style.length } else { style.length * clamp(size, 0.01, 100.0).sqrt() }
+    long = clamp(long, 0.1, CLIP_SECONDS)
+    let stride = if wanted_stride > 0.0 { wanted_stride } else { style.stride * size }
+
+    let frames = (long * FRAMES_PER_SECOND).ceil().to_u64()
+    if frames < 12 { frames = 12 }
+    // Lower the hips until the legs reach the ground all the time.
+    let drop: f32 = 0.0
+    let reached = !has_legs
+    while !reached && drop < 0.4 * size {
+        reached = true
+        drop += 0.004 * size
+        for i in 0..192u64 {
+            let phase = (i / 2).to_f32() / 96.0
+            let s = i % 2
+            let foot = style.foot_at(legs[s], phase + 0.5 * s.to_f32(), stride)
+            if legs[s].reach(foot.ankle, style.hips_height(size, phase) - drop) >= 0.998 {
+                reached = false
+                break
+            }
+        }
+    }
+    if drop >= 0.4 * size { fail Fail { msg: "a stride of ${short(stride)} metres is too long for legs of ${short(size)} metres" } }
+
+    let clip = Clip { name: name.clone(), length: long, loops: true, tracks: [] }
+    for i in 0..=frames {
+        let phase = i.to_f32() / frames.to_f32()
+        let time = phase * long
+        let turn = 2.0 * PI * phase
+        let breath = if gait == .Idle { 0.5 - 0.5 * cos(turn) } else { 0.0 }
+        let hips_y = style.hips_height(size, phase) - drop - 0.004 * size * breath
+        if has_legs {
+            for s in 0..2u64 {
+                let foot = style.foot_at(legs[s], phase + 0.5 * s.to_f32(), stride)
+                let turns = legs[s].bend(foot.ankle, hips_y, foot.pitch)
+                clip.turn(roles[LEG_L + s], time, about_x(turns.x))
+                clip.turn(roles[KNEE_L + s], time, about_x(turns.y))
+                clip.turn(roles[FOOT_L + s], time, about_x(turns.z))
+            }
+            clip.move_to(hips, time, v3(0.0, hips_y, 0.0))
+        }
+        clip.turn_body(style, roles, hips, turn, breath, time)
+        for s in 0..2u64 {
+            // The left foot lands at the start of the cycle, with the left arm
+            // back.
+            let forward = (if s == 1 { 1.0 } else { -1.0 }) * cos(turn)
+            let swing = style.swing * forward + 2.0 * breath
+            let elbow = style.elbow + 0.4 * style.swing * (0.5 + 0.5 * forward) + 3.0 * breath
+            clip.hang_arm(scene, roles, s, radians(swing - 0.35 * style.lean), radians(elbow), time)
+        }
+    }
+    if clip.tracks.is_empty() {
+        fail Fail { msg: "no joints with known names were found; tell which they are with 'joints', like {\"chest\": \"name\"}" }
+    }
+    MadeGait { clip, stride }
+}
+
+
+test "curves never swing past a point" {
+    let points = [v2(0.0, 0.0), v2(1.0, 1.0), v2(2.0, 1.0), v2(3.0, 5.0)]
+    assert (curve(points, false, 1.5) - 1.0).abs() < 1e-6
+    assert (curve(points, false, 0.5) - 0.5).abs() < 1e-6
+    assert curve(points, false, 9.0) == 5.0
+}
+
+test "joints are found by their usual names" {
+    let scene = Scene.new()
+    let _ = scene.add_joint(Joint { name: "mixamorig:Hips", parent: NONE, at: zero3(), tail: .None, bone: true })?
+    let _ = scene.add_joint(Joint { name: "mixamorig:LeftUpLeg", parent: 0, at: zero3(), tail: .None, bone: true })?
+    let _ = scene.add_joint(Joint { name: "mixamorig:LeftLeg", parent: 1, at: zero3(), tail: .None, bone: true })?
+    let _ = scene.add_joint(Joint { name: "Thigh.R", parent: 0, at: zero3(), tail: .None, bone: true })?
+    let roles = scene.find_roles(0)
+    assert roles[HIPS] == 0 && roles[LEG_L] == 1 && roles[KNEE_L] == 2 && roles[LEG_L + 1] == 3
+    assert short(1.35) == "1.35" && short(0.0125) == "0.0125" && short(240.0) == "240" && short(0.0) == "0"
+}

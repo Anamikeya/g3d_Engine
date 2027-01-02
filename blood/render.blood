@@ -1,0 +1,381 @@
+/// Software renderer for previews: no window and no graphics card.
+namespace g3d
+
+@derive(Copy, Eq)
+pub enum RenderMode { Shaded, Wireframe, UvChecker, Normals, Density, Weights }
+
+pub struct RenderView {
+    /// Width and height in pixels.
+    pub size: u64
+    pub mode: RenderMode
+    /// Camera position in degrees. 0, 0 is the front.
+    pub azimuth: f32
+    pub elevation: f32
+    /// 1 fits the model.
+    pub zoom: f32
+    /// Drawn as green lines, for collision.
+    pub overlay: Mesh
+    /// The same in orange.
+    pub bones: Mesh
+    /// What to look at, so that several images can match.
+    pub center: Vec3
+    pub radius: f32
+}
+
+/// Samples per pixel, each way.
+const SAMPLES: u64 = 2
+/// Rows of pixels drawn together by one thread.
+const BAND: u64 = 16
+
+@derive(Copy)
+struct Camera { right: Vec3, up: Vec3, back: Vec3, eye: Vec3, focal: f32, near: f32, size: u64 }
+
+/// `w` is 1 / distance.
+@derive(Copy)
+struct ScreenPoint { x: f32, y: f32, w: f32 }
+
+priv fn Camera.to_screen(c: Camera, p: Vec3) -> ScreenPoint {
+    let d = sub(p, c.eye)
+    let distance = -dot(d, c.back)
+    if distance <= c.near { return ScreenPoint { x: 0.0, y: 0.0, w: -1.0 } }
+    let half = c.size.to_f32() / 2.0
+    let w = 1.0 / distance
+    ScreenPoint { x: half + dot(d, c.right) * c.focal * w * half, y: half - dot(d, c.up) * c.focal * w * half, w }
+}
+
+priv fn square(v: f32) -> f32 { v * v }
+
+/// How much a surface mirrors, seen along its normal.
+priv fn mirror_color(s: Sample) -> Vec3 { mix3(v3(0.04, 0.04, 0.04), s.color, s.metallic) }
+
+priv fn light_from(s: Sample, n: Vec3, eye: Vec3, direction: Vec3, strength: f32) -> Vec3 {
+    let nl = dot(n, direction)
+    if nl <= 0.0 { return zero3() }
+    let half = normalize(add(eye, direction))
+    let nv = most(dot(n, eye), 0.05)
+    let nh = most(dot(n, half), 0.0)
+    let a = most(s.roughness * s.roughness, 0.02)
+    let a2 = a * a
+    let d = nh * nh * (a2 - 1.0) + 1.0
+    let k = a / 2.0
+    let specular = least(a2 / (4.0 * d * d * (nl * (1.0 - k) + k) * (nv * (1.0 - k) + k)), 40.0)
+    let away = 1.0 - most(dot(half, eye), 0.0)
+    let fresnel = square(square(away)) * away
+    let f = mix3(mirror_color(s), v3(1.0, 1.0, 1.0), fresnel)
+    let soft = times3(v3(1.0 - f.x, 1.0 - f.y, 1.0 - f.z), mul(s.color, 1.0 - s.metallic))
+    mul(add(soft, mul(f, specular)), nl * strength)
+}
+
+/// A simple studio: bright above, dim below, with a soft window in front.
+priv fn surroundings(c: Camera, direction: Vec3, roughness: f32) -> f32 {
+    let sky = 0.35 + 0.55 * clamp(direction.y * (1.6 - roughness) + 0.35, 0.0, 1.0)
+    let window = dot(direction, normalize(add(c.back, v3(0.0, 0.8, 0.0))))
+    sky + (1.0 - roughness) * 1.2 * clamp((window - 0.75) * 6.0, 0.0, 1.0)
+}
+
+priv fn light_up(c: Camera, s: Sample, n: Vec3, eye: Vec3) -> Vec3 {
+    let key = normalize(add(add(c.back, mul(c.right, -0.8)), v3(0.0, 1.1, 0.0)))
+    let rim = normalize(add(c.right, v3(0.0, 0.3, 0.0)))
+    let sum = add(light_from(s, n, eye, key, 2.0), light_from(s, n, eye, rim, 0.5))
+    let mirror = sub(mul(n, 2.0 * dot(n, eye)), eye)
+    let ambient = (0.3 + 0.25 * n.y) * s.occlusion
+    let reflected = surroundings(c, mirror, s.roughness) * s.occlusion
+    let away = 1.0 - most(dot(n, eye), 0.0)
+    let edge = square(square(away)) * away * (1.0 - s.roughness)
+    let f = mix3(mirror_color(s), v3(1.0, 1.0, 1.0), edge)
+    let soft = mul(times3(v3(1.0 - f.x, 1.0 - f.y, 1.0 - f.z), s.color), (1.0 - s.metallic) * ambient)
+    add(sum, add(add(soft, mul(f, reflected)), s.emissive))
+}
+
+/// A triangle placed on the screen.
+@derive(Copy)
+struct Placed {
+    part: u32
+    triangle: u32
+    p: [ScreenPoint; 3]
+    area: f32
+    side: [f32; 3]
+    /// Texture pixels per metre.
+    density: f32
+    front: bool
+    blend: bool
+    distance: f32
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
+
+priv fn place(c: Camera, scene: Scene, pictures: Pictures, model: Model, mode: RenderMode, part_index: u64, t: u64) -> Option<Placed> {
+    let part: view Part = model.parts[part_index]
+    let known = part.material != NONE
+    let v0 = part.vertices[part.indices[3 * t]]
+    let v1 = part.vertices[part.indices[3 * t + 1]]
+    let v2_ = part.vertices[part.indices[3 * t + 2]]
+    let p = [c.to_screen(v0.position), c.to_screen(v1.position), c.to_screen(v2_.position)]
+    if p[0].w <= 0.0 || p[1].w <= 0.0 || p[2].w <= 0.0 { return .None }
+    let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x)
+    // Screen Y points down.
+    let front = area < 0.0
+    if area.abs() < 1e-9 || (!front && !(known && scene.materials[part.material].double_sided)) { return .None }
+    let density: f32 = 0.0
+    if mode == .Density {
+        let e = v2(v1.uv.x - v0.uv.x, v1.uv.y - v0.uv.y)
+        let f = v2(v2_.uv.x - v0.uv.x, v2_.uv.y - v0.uv.y)
+        let surface = length(cross(sub(v1.position, v0.position), sub(v2_.position, v0.position)))
+        if surface > 0.0 { density = scene.material_size(pictures, part.material).to_f32() * ((e.x * f.y - e.y * f.x).abs() / surface).sqrt() }
+    }
+    let limit = c.size.to_f32()
+    .Some(Placed {
+        part: part_index.to_u32()
+        triangle: t.to_u32()
+        p
+        area
+        side: [std.f32.hypot(p[1].x - p[0].x, p[1].y - p[0].y), std.f32.hypot(p[2].x - p[1].x, p[2].y - p[1].y), std.f32.hypot(p[0].x - p[2].x, p[0].y - p[2].y)]
+        density
+        front
+        blend: mode == .Shaded && known && scene.materials[part.material].alpha == .Blend
+        distance: length(sub(v0.position, c.eye))
+        x0: most(least(p[0].x, least(p[1].x, p[2].x)).floor(), 0.0).to_u64()
+        y0: most(least(p[0].y, least(p[1].y, p[2].y)).floor(), 0.0).to_u64()
+        x1: clamp(most(p[0].x, most(p[1].x, p[2].x)).ceil(), 0.0, limit).to_u64()
+        y1: clamp(most(p[0].y, most(p[1].y, p[2].y)).ceil(), 0.0, limit).to_u64()
+    })
+}
+
+struct Band { first: u64, rows: u64, depth: Vec<f32>, color: Vec<Vec3> }
+
+priv fn checker(uv: Vec2) -> Vec3 {
+    let odd = ((uv.x * 16.0).floor().to_i64() + (uv.y * 16.0).floor().to_i64()) & 1
+    let k = if odd == 1 { 1.0 } else { 0.45 }
+    v3((0.15 + 0.75 * (uv.x - uv.x.floor())) * k, (0.15 + 0.75 * (uv.y - uv.y.floor())) * k, 0.35 * k)
+}
+
+/// Blue to green to red, one step per doubling around 512.
+priv fn density_color(density: f32) -> Vec3 {
+    if density <= 0.0 { return v3(0.4, 0.4, 0.4) }
+    let level = clamp((density / 512.0).log2(), -1.5, 1.5) / 1.5
+    v3(0.05 + 0.8 * most(level, 0.0), 0.05 + 0.7 * (1.0 - level.abs()), 0.05 + 0.8 * most(-level, 0.0))
+}
+
+/// A colour per joint, mixed the way the joints are.
+priv fn joint_colors(part: Part, t: u64, b: [f32; 3]) -> Vec3 {
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        let skin = part.vertices[part.indices[3 * t + i]].skin
+        for j in 0..4u64 {
+            let hue = skin.joint[j].to_f32() * 0.61803399
+            let share = b[i] * skin.weight[j].to_f32() / 255.0
+            for k in 0..3u64 {
+                let h = hue + k.to_f32() / 3.0
+                sum[k] += share * (0.02 + 0.7 * clamp((6.0 * (h - h.floor()) - 3.0).abs() - 1.0, 0.0, 1.0))
+            }
+        }
+    }
+    v3(sum[0], sum[1], sum[2])
+}
+
+priv fn draw_triangle(mut band: Band, c: Camera, scene: Scene, pictures: Pictures, model: Model, mode: RenderMode, t: Placed) {
+    let y0 = if t.y0 > band.first { t.y0 } else { band.first }
+    let y1 = if t.y1 < band.first + band.rows { t.y1 } else { band.first + band.rows }
+    if y0 >= y1 { return }
+    let part: view Part = model.parts[t.part]
+    let index = t.triangle.to_u64()
+    let flags: u8 = if part.flags.is_empty() { 7 } else { part.flags[index] }
+    let p = t.p
+    let v = [part.vertices[part.indices[3 * index]], part.vertices[part.indices[3 * index + 1]], part.vertices[part.indices[3 * index + 2]]]
+    let cutoff: f32 = if mode == .Shaded && part.material != NONE && scene.materials[part.material].alpha == .Mask { scene.materials[part.material].alpha_cutoff } else { -1.0 }
+    for y in y0..y1 {
+        let py = y.to_f32() + 0.5
+        for x in t.x0..t.x1 {
+            let px = x.to_f32() + 0.5
+            let b0 = ((p[2].x - p[1].x) * (py - p[1].y) - (p[2].y - p[1].y) * (px - p[1].x)) / t.area
+            let b1 = ((p[0].x - p[2].x) * (py - p[2].y) - (p[0].y - p[2].y) * (px - p[2].x)) / t.area
+            let b2 = ((p[1].x - p[0].x) * (py - p[0].y) - (p[1].y - p[0].y) * (px - p[0].x)) / t.area
+            if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 { continue }
+            let w = b0 * p[0].w + b1 * p[1].w + b2 * p[2].w
+            let at = (y - band.first) * c.size + x
+            if w <= band.depth[at] { continue }
+            let line = HUGE
+            if mode == .Wireframe {
+                let size = t.area.abs()
+                if flags & 1 != 0 { line = least(line, b2 * size / t.side[0]) }
+                if flags & 2 != 0 { line = least(line, b0 * size / t.side[1]) }
+                if flags & 4 != 0 { line = least(line, b1 * size / t.side[2]) }
+            }
+            let b = [b0 * p[0].w / w, b1 * p[1].w / w, b2 * p[2].w / w]
+            let position = add(mul(v[0].position, b[0]), add(mul(v[1].position, b[1]), mul(v[2].position, b[2])))
+            let uv = v2(v[0].uv.x * b[0] + v[1].uv.x * b[1] + v[2].uv.x * b[2], v[0].uv.y * b[0] + v[1].uv.y * b[1] + v[2].uv.y * b[2])
+            let s = sample_material(scene, pictures, if mode == .Shaded { part.material } else { NONE }, uv)
+            if s.alpha < cutoff { continue }
+            let n = sample_normal(scene, pictures, part, index, b, uv, mode == .Shaded)
+            if !t.front { n = mul(n, -1.0) }
+            match mode {
+                .Shaded => { s.color = mul(s.color, v[0].shade * b[0] + v[1].shade * b[1] + v[2].shade * b[2]) }
+                .UvChecker => { s.color = checker(uv) }
+                .Density => { s.color = density_color(t.density) }
+                .Weights => { s.color = joint_colors(part, index, b) }
+                .Wireframe => {
+                    if flags & TRI_SELECTED != 0 { s.color = v3(0.9, 0.25, 0.03) }
+                }
+                .Normals => {}
+            }
+            let color = if mode == .Normals {
+                v3(to_linear(n.x * 0.5 + 0.5), to_linear(n.y * 0.5 + 0.5), to_linear(n.z * 0.5 + 0.5))
+            } else { light_up(c, s, n, normalize(sub(c.eye, position))) }
+            if mode == .Wireframe { color = mul(color, 0.08 + 0.92 * clamp(line / SAMPLES.to_f32() - 0.4, 0.0, 1.0)) }
+            if t.blend { band.color[at] = mix3(band.color[at], color, clamp(s.alpha, 0.0, 1.0)) } else {
+                band.color[at] = color
+                band.depth[at] = w
+            }
+        }
+    }
+}
+
+priv fn draw_line(mut band: Band, c: Camera, from: Vec3, to: Vec3, color: Vec3) {
+    let a = c.to_screen(from)
+    let b = c.to_screen(to)
+    if a.w <= 0.0 || b.w <= 0.0 { return }
+    let steps = least(std.f32.hypot(b.x - a.x, b.y - a.y) + 1.0, 20000.0).to_u64()
+    for i in 0..=steps {
+        let t = i.to_f32() / steps.to_f32()
+        let x = (a.x + (b.x - a.x) * t).to_i64()
+        let y = (a.y + (b.y - a.y) * t).to_i64()
+        for k in 0..SAMPLES * SAMPLES {
+            let px = x + (k % SAMPLES).to_i64()
+            let py = y + (k / SAMPLES).to_i64()
+            if px < 0 || px >= c.size.to_i64() || py < band.first.to_i64() || py >= (band.first + band.rows).to_i64() { continue }
+            band.color[(py.to_u64() - band.first) * c.size + px.to_u64()] = color
+        }
+    }
+}
+
+priv fn draw_outline(mut band: Band, c: Camera, mesh: Mesh, color: Vec3) {
+    for face in mesh.faces {
+        for i in 0..face.count { draw_line(mut band, c, mesh.at(face.first + i), mesh.at(face.first + (i + 1) % face.count), color) }
+    }
+}
+
+/// Looks at everything in these models together.
+pub fn RenderView.fit(mut view_: RenderView, models: Vec<Model>) {
+    let bounds = no_bounds()
+    for model in models { bounds.join(model.bounds()) }
+    for p in view_.overlay.verts { bounds.add(p) }
+    view_.center = bounds.center()
+    view_.radius = 1e-4
+    for model in models {
+        for part in model.parts {
+            for v in part.vertices { view_.radius = most(view_.radius, length(sub(v.position, view_.center))) }
+        }
+    }
+}
+
+priv fn camera_for(look: RenderView) -> Camera {
+    let azimuth = radians(look.azimuth)
+    let elevation = radians(clamp(look.elevation, -90.0, 90.0))
+    let back = v3(sin(azimuth) * cos(elevation), sin(elevation), cos(azimuth) * cos(elevation))
+    let right = v3(cos(azimuth), 0.0, -sin(azimuth))
+    let half_view = radians(15.0)
+    let distance = look.radius / sin(half_view) * 1.02
+    Camera {
+        right, back, up: cross(back, right), eye: add(look.center, mul(back, distance))
+        focal: look.zoom / half_view.tan(), near: distance * 0.01, size: look.size * SAMPLES
+    }
+}
+
+/// Draws one band of rows and returns its pixels as RGB.
+priv fn draw_band(c: Camera, look: RenderView, scene: Scene, pictures: Pictures, model: Model, placed: Vec<Placed>, first_row: u64) -> Vec<u8> {
+    let rows = if first_row + BAND < look.size { BAND } else { look.size - first_row }
+    let band = Band { first: first_row * SAMPLES, rows: rows * SAMPLES, depth: Vec.filled(rows * SAMPLES * c.size, 0.0), color: Vec.with_capacity(rows * SAMPLES * c.size) }
+    for y in band.first..band.first + band.rows {
+        let t = y.to_f32() / c.size.to_f32()
+        for _ in 0..c.size { band.color.push(v3(0.55 - 0.25 * t, 0.55 - 0.25 * t, 0.58 - 0.25 * t)) }
+    }
+    for t in placed { draw_triangle(mut band, c, scene, pictures, model, look.mode, t) }
+    draw_outline(mut band, c, look.overlay, v3(0.02, 0.6, 0.1))
+    draw_outline(mut band, c, look.bones, v3(1.0, 0.25, 0.01))
+    let out: Vec<u8> = Vec.with_capacity(3 * rows * look.size)
+    for y in 0..rows {
+        for x in 0..look.size {
+            let sum = zero3()
+            for j in 0..SAMPLES {
+                for i in 0..SAMPLES {
+                    let p = band.color[(y * SAMPLES + j) * c.size + x * SAMPLES + i]
+                    sum = add(sum, v3(to_srgb(clamp(p.x, 0.0, 1.0)), to_srgb(clamp(p.y, 0.0, 1.0)), to_srgb(clamp(p.z, 0.0, 1.0))))
+                }
+            }
+            let share = 255.0 / (SAMPLES * SAMPLES).to_f32()
+            out.push((sum.x * share + 0.5).to_u8())
+            out.push((sum.y * share + 0.5).to_u8())
+            out.push((sum.z * share + 0.5).to_u8())
+        }
+    }
+    out
+}
+
+/// Draws into a square of an RGBA image, whose top left corner is at `left`,
+/// `top`. The view must have been fitted.
+pub fn render(model: Model, scene: Scene, pictures: Pictures, look: RenderView, mut sheet: Picture, left: u64, top: u64) needs { std.tasks.Tasks } {
+    let c = camera_for(look)
+    let solid: Vec<Placed> = []
+    let blended: Vec<Placed> = []
+    for p in 0..model.parts.len() {
+        for t in 0..model.parts[p].indices.len() / 3 {
+            if place(c, scene, pictures, model, look.mode, p, t) is .Some(item) {
+                if item.blend { blended.push(item) } else { solid.push(item) }
+            }
+        }
+    }
+    blended.sort_by { a, b => compare(b.distance, a.distance) }
+    for item in blended { solid.push(item) }
+    let bands: Vec<u64> = Vec.from_fn((look.size + BAND - 1) / BAND) { i => i * BAND }
+    let drawn = std.tasks.par_map_dynamic(bands, 1) { first => draw_band(c, look, scene, pictures, model, solid, first) }
+    for b in 0..drawn.len() {
+        for i in 0..drawn[b].len() / 3 {
+            let to = 4 * ((top + bands[b] + i / look.size) * sheet.width + left + i % look.size)
+            for k in 0..3u64 { sheet.pixels[to + k] = drawn[b][3 * i + k] }
+        }
+    }
+}
+
+test "a render shows the model in the middle" {
+    provide { Native, std.tasks.PoolTasks } {
+        let scene = Scene.new()
+        let pictures = Pictures.new()
+        let _ = scene.add_object("ball", shape_icosphere(1.0, 3))
+        let model = Model.new(mut scene, [true])
+        let look = RenderView { size: 64, mode: .Shaded, azimuth: 30.0, elevation: 20.0, zoom: 1.0, overlay: Mesh.new(), bones: Mesh.new(), center: zero3(), radius: 1.0 }
+        let sheet = Picture.blank("sheet", 64, 64)
+        render(model, scene, pictures, look, mut sheet, 0, 0)
+        let middle = sheet.pixels[4 * (32 * 64 + 32)]
+        let corner = sheet.pixels[0]
+        assert corner > 180 && corner < 205
+        assert middle != corner
+        // The light comes from the upper left.
+        assert sheet.pixels[4 * (20 * 64 + 22)] > sheet.pixels[4 * (48 * 64 + 44)]
+    }
+}
+
+test "soft shadows darken the inside of a corner" {
+    provide { Native, std.tasks.PoolTasks } {
+        let scene = Scene.new()
+        scene.shadow = 1.0
+        scene.shadow_reach = 2.0
+        let floor = shape_box(v3(4.0, 0.2, 4.0))
+        floor.subdivide(false)?
+        floor.subdivide(false)?
+        let wall = shape_box(v3(4.0, 2.0, 0.2))
+        for p in mut wall.verts { p.y += 1.1 }
+        let _ = scene.add_object("floor", move floor)
+        let _ = scene.add_object("wall", move wall)
+        let model = Model.new(mut scene, [true, true])
+        let near: f32 = 1.0
+        let far: f32 = 0.0
+        for v in model.parts[0].vertices {
+            if v.normal.y < 0.9 || v.position.y > 0.5 { continue }
+            if v.position.z.abs() == 1.0 { near = least(near, v.shade) }
+            if v.position.z.abs() == 2.0 { far = most(far, v.shade) }
+        }
+        assert far > 0.9 && near < far - 0.05
+    }
+}
