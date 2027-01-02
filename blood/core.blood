@@ -1,0 +1,235 @@
+/// Shared basics: vector maths, smooth noise, and how problems are reported.
+namespace g3d
+
+pub const VERSION: str = "0.1.0"
+pub const PI: f32 = 3.1415927
+pub const HUGE: f32 = 3.4028235e38
+/// Stands for "no material", "no face" and so on.
+pub const NONE: u64 = 18446744073709551615
+pub const NAME_MAX: u64 = 63
+
+/// Why something could not be done, in words that help an agent do better.
+@derive(Eq, Show)
+pub struct Fail { pub msg: str }
+
+@derive(Copy, Eq, Show)
+pub struct Vec2 { pub x: f32, pub y: f32 }
+@derive(Copy, Eq, Show)
+pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
+
+pub fn v2(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+pub fn zero3() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+pub fn add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn mul(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+pub fn length(a: Vec3) -> f32 { dot(a, a).sqrt() }
+/// Returns the zero vector when the input has no direction.
+pub fn normalize(a: Vec3) -> Vec3 {
+    let len = length(a)
+    if len > 1e-20 { mul(a, 1.0 / len) } else { zero3() }
+}
+pub fn mix3(a: Vec3, b: Vec3, t: f32) -> Vec3 { add(a, mul(sub(b, a), t)) }
+pub fn axis_of(v: Vec3, axis: u64) -> f32 {
+    if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z }
+}
+pub fn with_axis(v: Vec3, axis: u64, value: f32) -> Vec3 {
+    if axis == 0 { v3(value, v.y, v.z) } else if axis == 1 { v3(v.x, value, v.z) } else { v3(v.x, v.y, value) }
+}
+
+pub fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+pub fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+/// For sorting from small to large.
+pub fn compare(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+/// A cell number that repeats every `period` cells.
+pub fn wrap(value: f32, period: u64) -> u64 {
+    let rest = value.to_i64() % period.to_i64()
+    (if rest < 0 { rest + period.to_i64() } else { rest }).to_u64()
+}
+pub fn radians(degrees: f32) -> f32 { degrees * (PI / 180.0) }
+pub fn cos(a: f32) -> f32 { a.cos() }
+pub fn sin(a: f32) -> f32 { a.sin() }
+/// A share of 255, rounded.
+pub fn to_byte(value: f32) -> u8 { (255.0 * clamp(value, 0.0, 1.0) + 0.5).to_u8() }
+
+/// Rotation by angles in degrees, applied around X, then Y, then Z.
+pub fn rotate(p: Vec3, degrees: Vec3) -> Vec3 {
+    let c = cos(radians(degrees.x))
+    let s = sin(radians(degrees.x))
+    let v = v3(p.x, c * p.y - s * p.z, s * p.y + c * p.z)
+    c = cos(radians(degrees.y))
+    s = sin(radians(degrees.y))
+    v = v3(c * v.x + s * v.z, v.y, c * v.z - s * v.x)
+    c = cos(radians(degrees.z))
+    s = sin(radians(degrees.z))
+    v3(c * v.x - s * v.y, s * v.x + c * v.y, v.z)
+}
+
+/// A rotation as a unit quaternion, which blends without surprises.
+@derive(Copy, Eq, Show)
+pub struct Quat { pub x: f32, pub y: f32, pub z: f32, pub w: f32 }
+
+pub fn no_turn() -> Quat { Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+/// Turns by `b` first, then by `a`.
+pub fn Quat.times(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+pub fn Quat.inverse(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+pub fn Quat.unit(q: Quat) -> Quat {
+    let len = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
+    if len > 1e-10 && len.is_finite() {
+        Quat { x: q.x / len, y: q.y / len, z: q.z / len, w: q.w / len }
+    } else {
+        no_turn()
+    }
+}
+
+pub fn quat_from_degrees(degrees: Vec3) -> Quat {
+    let x = radians(degrees.x) / 2.0
+    let y = radians(degrees.y) / 2.0
+    let z = radians(degrees.z) / 2.0
+    let about_x = Quat { x: sin(x), y: 0.0, z: 0.0, w: cos(x) }
+    let about_y = Quat { x: 0.0, y: sin(y), z: 0.0, w: cos(y) }
+    let about_z = Quat { x: 0.0, y: 0.0, z: sin(z), w: cos(z) }
+    about_z.times(about_y.times(about_x))
+}
+
+/// The shortest turn from one direction to another.
+pub fn quat_between(a: Vec3, b: Vec3) -> Quat {
+    let from_unit = normalize(a)
+    let to_unit = normalize(b)
+    let along = dot(from_unit, to_unit)
+    let axis = cross(from_unit, to_unit)
+    if along < -0.9999 {
+        // Opposite: any axis across will do.
+        let helper = if from_unit.x.abs() < 0.7 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) }
+        axis = normalize(cross(from_unit, helper))
+        along = -1.0
+    }
+    Quat { x: axis.x, y: axis.y, z: axis.z, w: 1.0 + along }.unit()
+}
+
+pub fn Quat.blend(a: Quat, b: Quat, t: f32) -> Quat {
+    let along = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let side: f32 = if along < 0.0 { -1.0 } else { 1.0 }
+    let angle = clamp(along.abs(), 0.0, 1.0).acos()
+    let p = 1.0 - t
+    let q = t
+    if angle > 1e-3 {
+        p = sin((1.0 - t) * angle) / sin(angle)
+        q = sin(t * angle) / sin(angle)
+    }
+    q *= side
+    Quat { x: p * a.x + q * b.x, y: p * a.y + q * b.y, z: p * a.z + q * b.z, w: p * a.w + q * b.w }.unit()
+}
+
+/// Degrees from one to the other.
+pub fn Quat.angle(a: Quat, b: Quat) -> f32 {
+    let d = a.inverse().times(b)
+    2.0 * std.f32.atan2((d.x * d.x + d.y * d.y + d.z * d.z).sqrt(), d.w.abs()) * (180.0 / PI)
+}
+
+pub fn Quat.turn(q: Quat, v: Vec3) -> Vec3 {
+    let u = v3(q.x, q.y, q.z)
+    let t = mul(cross(u, v), 2.0)
+    add(v, add(mul(t, q.w), cross(u, t)))
+}
+
+pub fn hash(value: u32) -> u32 {
+    let x = value
+    x ^= x >> 16
+    x = x.wrapping_mul(0x7feb352d)
+    x ^= x >> 15
+    x = x.wrapping_mul(0x846ca68b)
+    x ^ (x >> 16)
+}
+
+/// The next number from 0 up to 1 of a repeatable series.
+pub fn random_unit(mut state: u32) -> f32 {
+    state = hash(state.wrapping_add(0x9e3779b9))
+    (state >> 8).to_f32() / 16777216.0
+}
+
+priv fn lattice(x: i64, y: i64, z: i64, seed: i64) -> f32 {
+    let h = hash(seed.to_u32())
+    h = hash(h ^ x.to_u32())
+    h = hash(h ^ y.to_u32())
+    h = hash(h ^ z.to_u32())
+    (h >> 8).to_f32() / 8388607.5 - 1.0
+}
+
+/// Smooth noise from -1 to 1, the same on every system for the same seed.
+pub fn noise(p: Vec3, seed: i64) -> f32 {
+    let fx = p.x.floor()
+    let fy = p.y.floor()
+    let fz = p.z.floor()
+    let u = p.x - fx
+    let v = p.y - fy
+    let w = p.z - fz
+    u = u * u * (3.0 - 2.0 * u)
+    v = v * v * (3.0 - 2.0 * v)
+    w = w * w * (3.0 - 2.0 * w)
+    let sum: f32 = 0.0
+    for i in 0..8i64 {
+        let dx = i & 1
+        let dy = i >> 1 & 1
+        let dz = i >> 2 & 1
+        let share = (if dx == 1 { u } else { 1.0 - u }) * (if dy == 1 { v } else { 1.0 - v }) * (if dz == 1 { w } else { 1.0 - w })
+        sum += share * lattice(fx.to_i32().to_i64() + dx, fy.to_i32().to_i64() + dy, fz.to_i32().to_i64() + dz, seed)
+    }
+    sum
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bounds { pub min: Vec3, pub max: Vec3 }
+
+pub fn no_bounds() -> Bounds { Bounds { min: v3(HUGE, HUGE, HUGE), max: v3(-HUGE, -HUGE, -HUGE) } }
+pub fn Bounds.add(mut b: Bounds, p: Vec3) {
+    b.min = v3(least(b.min.x, p.x), least(b.min.y, p.y), least(b.min.z, p.z))
+    b.max = v3(most(b.max.x, p.x), most(b.max.y, p.y), most(b.max.z, p.z))
+}
+pub fn Bounds.join(mut b: Bounds, other: Bounds) {
+    b.add(other.min)
+    b.add(other.max)
+}
+pub fn Bounds.size(b: Bounds) -> Vec3 { sub(b.max, b.min) }
+pub fn Bounds.center(b: Bounds) -> Vec3 { mul(add(b.min, b.max), 0.5) }
+
+/// True when a relative path cannot lead out of its folder.
+pub fn path_is_inside(path: str) -> bool {
+    if path.starts_with("/") || path.starts_with("\\") || path.contains(":") { return false }
+    for piece in path.replace("\\", "/").split("/") {
+        // Windows ignores trailing dots and spaces, so ".. " is ".." too.
+        if piece.starts_with("..") && piece.replace(".", "").replace(" ", "").is_empty() { return false }
+    }
+    true
+}
+
+test "turns and noise" {
+    let q = quat_from_degrees(v3(20.0, 50.0, -70.0))
+    let p = v3(0.3, 1.0, -2.0)
+    assert length(sub(q.turn(p), rotate(p, v3(20.0, 50.0, -70.0)))) < 1e-5
+    assert length(sub(quat_between(p, v3(0.0, 1.0, 0.0)).turn(normalize(p)), v3(0.0, 1.0, 0.0))) < 1e-5
+    assert noise(v3(1.5, 2.25, -7.75), 3) == noise(v3(1.5, 2.25, -7.75), 3)
+    assert noise(v3(1.5, 2.25, -7.75), 3).abs() <= 1.0
+}
+
+test "paths stay inside their folder" {
+    assert path_is_inside("a/b.glb") && path_is_inside("..a/b") && path_is_inside(".")
+    assert !path_is_inside("../a") && !path_is_inside("a/.. /b") && !path_is_inside("C:x") && !path_is_inside("/a")
+}

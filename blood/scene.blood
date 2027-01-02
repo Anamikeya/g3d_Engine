@@ -1,0 +1,229 @@
+/// What an agent is working on: named objects, materials and images.
+namespace g3d
+
+pub struct Object {
+    pub name: str
+    pub mesh: Mesh
+    /// First joint of the skeleton that moves it, or NONE.
+    pub root: u64
+    /// How wide it bends around joints, up to 1.
+    pub softness: f32
+}
+
+pub const MAX_JOINTS: u64 = 255
+
+pub struct Joint {
+    pub name: str
+    /// Earlier in the list, or NONE.
+    pub parent: u64
+    pub at: Vec3
+    /// For the last joint of a chain: where its bone ends.
+    pub tail: Option<Vec3>
+    /// Moves the vertices near it.
+    pub bone: bool
+}
+
+/// What a clip changes about a joint, compared with the rest pose.
+@derive(Copy, Eq)
+pub enum Channel {
+    /// The value is a quaternion.
+    Turn
+    /// Metres.
+    Move
+    /// Factors.
+    Scale
+}
+
+@derive(Copy)
+pub struct Key { pub time: f32, pub value: [f32; 4] }
+
+pub struct Track {
+    pub joint: u64
+    pub channel: Channel
+    /// In order of time, with straight blends between them.
+    pub keys: Vec<Key>
+}
+
+pub struct Clip {
+    pub name: str
+    /// Seconds.
+    pub length: f32
+    pub loops: bool
+    /// At most one per joint and channel.
+    pub tracks: Vec<Track>
+}
+
+pub const MAP_COLOR: u64 = 0
+/// Roughness in green, metallic in blue.
+pub const MAP_SURFACE: u64 = 1
+pub const MAP_NORMAL: u64 = 2
+pub const MAP_OCCLUSION: u64 = 3
+pub const MAP_EMISSIVE: u64 = 4
+pub const MAP_COUNT: u64 = 5
+
+@derive(Copy, Eq)
+pub enum Alpha { Opaque, Mask, Blend }
+
+pub struct Material {
+    pub name: str
+    /// Linear, with alpha.
+    pub color: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    pub emissive: [f32; 3] = [0.0, 0.0, 0.0]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.8
+    /// Positions in the scene's list of images, or NONE.
+    pub maps: [u64; 5] = [NONE, NONE, NONE, NONE, NONE]
+    pub alpha: Alpha = .Opaque
+    pub alpha_cutoff: f32 = 0.5
+    pub double_sided: bool = false
+    /// Pattern in the upper and lower half, counted from 1. 0 is unknown.
+    pub plants: [u64; 2] = [0, 0]
+    /// Drawings along each side of a see-through image.
+    pub cells: u64 = 0
+}
+
+/// Images never change once made. They live outside the scene, so that the
+/// copies kept for undo stay small.
+pub struct Pictures { pub all: Vec<Picture> }
+
+pub struct Scene {
+    pub objects: Vec<Object>
+    pub materials: Vec<Material>
+    /// Positions in `Pictures`.
+    pub images: Vec<u64>
+    pub strips: Vec<Strip>
+    pub joints: Vec<Joint>
+    pub clips: Vec<Clip>
+    /// Soft shadows stored in the vertices. 0 for none.
+    pub shadow: f32
+    pub shadow_reach: f32
+}
+
+pub fn Scene.new() -> Scene {
+    Scene { objects: [], materials: [], images: [], strips: [], joints: [], clips: [], shadow: 0.0, shadow_reach: 0.0 }
+}
+
+pub fn Pictures.new() -> Pictures { Pictures { all: [] } }
+pub fn Pictures.add(mut pictures: Pictures, move picture: Picture) -> u64 {
+    pictures.all.push(move picture)
+    pictures.all.len() - 1
+}
+/// The image at a place in the scene's list.
+pub fn Pictures.at(pictures: Pictures, scene: Scene, image: u64) -> view Picture from { pictures } { pictures.all[scene.images[image]] }
+
+pub fn Scene.find_object(scene: Scene, name: str) -> u64 {
+    for i in 0..scene.objects.len() {
+        if scene.objects[i].name == name { return i }
+    }
+    NONE
+}
+pub fn Scene.find_material(scene: Scene, name: str) -> u64 {
+    for i in 0..scene.materials.len() {
+        if scene.materials[i].name == name { return i }
+    }
+    NONE
+}
+pub fn Scene.find_image(scene: Scene, pictures: Pictures, name: str) -> u64 {
+    for i in 0..scene.images.len() {
+        if pictures.at(scene, i).name == name { return i }
+    }
+    NONE
+}
+pub fn Scene.find_joint(scene: Scene, name: str) -> u64 {
+    for i in 0..scene.joints.len() {
+        if scene.joints[i].name == name { return i }
+    }
+    NONE
+}
+pub fn Scene.find_clip(scene: Scene, name: str) -> u64 {
+    for i in 0..scene.clips.len() {
+        if scene.clips[i].name == name { return i }
+    }
+    NONE
+}
+pub fn Scene.find_strip(scene: Scene, material: u64, name: str) -> u64 {
+    for i in 0..scene.strips.len() {
+        if scene.strips[i].material == material && scene.strips[i].name == name { return i }
+    }
+    NONE
+}
+
+/// Names must be new. Returns the object's position.
+pub fn Scene.add_object(mut scene: Scene, name: str, move mesh: Mesh) -> u64 {
+    scene.objects.push(Object { name: name.clone(), mesh, root: NONE, softness: 0.5 })
+    scene.objects.len() - 1
+}
+pub fn Scene.add_material(mut scene: Scene, move material: Material) -> u64 {
+    scene.materials.push(move material)
+    scene.materials.len() - 1
+}
+pub fn Scene.add_image(mut scene: Scene, mut pictures: Pictures, move picture: Picture) -> u64 {
+    scene.images.push(pictures.add(move picture))
+    scene.images.len() - 1
+}
+pub fn Scene.add_joint(mut scene: Scene, move joint: Joint) -> u64 fails { Fail } {
+    if scene.joints.len() == MAX_JOINTS { fail Fail { msg: "there can be at most $MAX_JOINTS joints" } }
+    scene.joints.push(move joint)
+    scene.joints.len() - 1
+}
+/// Replaces a clip with the same name.
+pub fn Scene.put_clip(mut scene: Scene, move clip: Clip) {
+    let known = scene.find_clip(clip.name)
+    if known == NONE { scene.clips.push(move clip) } else { scene.clips[known] = move clip }
+}
+
+/// Width of the image that carries a material's detail. 0 without one.
+pub fn Scene.material_size(scene: Scene, pictures: Pictures, material: u64) -> u64 {
+    if material == NONE { return 0 }
+    let maps = scene.materials[material].maps
+    let image = if maps[MAP_COLOR] != NONE { maps[MAP_COLOR] } else { maps[MAP_NORMAL] }
+    if image == NONE { 0 } else { pictures.at(scene, image).width }
+}
+
+pub fn to_linear(s: f32) -> f32 { if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).pow(2.4) } }
+pub fn to_srgb(l: f32) -> f32 { if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.pow(1.0 / 2.4) - 0.055 } }
+
+/// A material at one point, without its normal. Colours are linear.
+@derive(Copy)
+pub struct Sample {
+    pub color: Vec3
+    pub alpha: f32
+    pub metallic: f32
+    pub roughness: f32
+    pub occlusion: f32
+    pub emissive: Vec3
+}
+
+fn linear3(c: [f32; 4]) -> Vec3 { v3(to_linear(c[0]), to_linear(c[1]), to_linear(c[2])) }
+fn times3(a: Vec3, b: Vec3) -> Vec3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+/// Shared by the preview renderer and baking. Material NONE is plain grey.
+pub fn sample_material(scene: Scene, pictures: Pictures, material: u64, uv: Vec2) -> Sample {
+    if material == NONE {
+        return Sample { color: v3(0.5, 0.5, 0.5), alpha: 1.0, metallic: 0.0, roughness: 0.8, occlusion: 1.0, emissive: zero3() }
+    }
+    let m: view Material = scene.materials[material]
+    let s = Sample {
+        color: v3(m.color[0], m.color[1], m.color[2])
+        alpha: m.color[3]
+        metallic: m.metallic
+        roughness: m.roughness
+        occlusion: 1.0
+        emissive: v3(m.emissive[0], m.emissive[1], m.emissive[2])
+    }
+    if m.maps[MAP_COLOR] != NONE {
+        let texel = pictures.at(scene, m.maps[MAP_COLOR]).sample(uv)
+        s.color = times3(s.color, linear3(texel))
+        s.alpha *= texel[3]
+    }
+    if m.maps[MAP_SURFACE] != NONE {
+        let texel = pictures.at(scene, m.maps[MAP_SURFACE]).sample(uv)
+        s.roughness *= texel[1]
+        s.metallic *= texel[2]
+    }
+    if m.maps[MAP_OCCLUSION] != NONE { s.occlusion = pictures.at(scene, m.maps[MAP_OCCLUSION]).sample(uv)[0] }
+    if m.maps[MAP_EMISSIVE] != NONE {
+        s.emissive = times3(s.emissive, linear3(pictures.at(scene, m.maps[MAP_EMISSIVE]).sample(uv)))
+    }
+    s
+}
